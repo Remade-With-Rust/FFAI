@@ -152,4 +152,8 @@ tokenizers-v022 = { git = "https://github.com/Remade-With-Rust/tokenizers", bran
 # every flate2 user in our graph (rusty_pdf_core, rusty_png, rusty_tiff, png)
 # inflates through rusty_zlib. Byte-identical output to zlib-rs; on the pdf.js
 # corpus Flate streams took 11.2% fewer instructions (~2% wall). Pinned to a tag.
-zlib-rs = { git = "https://github.com/Remade-With-Rust/rusty_zlib", tag = "v0.1.2" }
+zlib-rs = { git = "https://github.com/Remade-With-Rust/rusty_zlib", tag = "v0.1.3" }
+# The shim reaches rusty_zlib by path inside the git repo; patch the crates.io
+# name to the same tag so a direct rusty_zlib dependency (rusty_pdf_core's next
+# release drops flate2 for it) links ONE copy, not the git and registry copies.
+rusty_zlib = { git = "https://github.com/Remade-With-Rust/rusty_zlib", tag = "v0.1.3" }
