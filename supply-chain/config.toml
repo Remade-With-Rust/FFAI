@@ -97,6 +97,9 @@ audit-as-crates-io = false
 [policy.tokenizers]
 audit-as-crates-io = true
 
+[policy."zlib-rs:0.6.9@git:86f1a195f1da85f6689ddbb3ff94cdbea363fd3b"]
+audit-as-crates-io = false
+
 [[exemptions.aes]]
 version = "0.9.3"
 criteria = "safe-to-deploy"
