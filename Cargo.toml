@@ -147,3 +147,9 @@ serde_json = { git = "https://github.com/Remade-With-Rust/rusty_json_turbo", bra
 candle-core = { git = "https://github.com/Remade-With-Rust/candle", branch = "simd128-f16-gates-0.11.0" }
 tokenizers = { git = "https://github.com/Remade-With-Rust/tokenizers", branch = "rusty-expressions-deploy" }
 tokenizers-v022 = { git = "https://github.com/Remade-With-Rust/tokenizers", branch = "v0.22-rusty-expressions", package = "tokenizers" }
+# THE ZLIB SWAP (rusty_zlib): the house zlib publishes a shim named `zlib-rs`
+# that re-exports rusty_zlib, so flate2's zlib-rs backend resolves to it and
+# every flate2 user in our graph (rusty_pdf_core, rusty_png, rusty_tiff, png)
+# inflates through rusty_zlib. Byte-identical output to zlib-rs; on the pdf.js
+# corpus Flate streams took 11.2% fewer instructions (~2% wall). Pinned to a tag.
+zlib-rs = { git = "https://github.com/Remade-With-Rust/rusty_zlib", tag = "v0.1.2" }

@@ -4138,6 +4138,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusty_zlib"
+version = "0.1.2"
+source = "git+https://github.com/Remade-With-Rust/rusty_zlib?tag=v0.1.2#86f1a195f1da85f6689ddbb3ff94cdbea363fd3b"
+
+[[package]]
 name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6196,8 +6201,10 @@ dependencies = [
 [[package]]
 name = "zlib-rs"
 version = "0.6.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
+source = "git+https://github.com/Remade-With-Rust/rusty_zlib?tag=v0.1.2#86f1a195f1da85f6689ddbb3ff94cdbea363fd3b"
+dependencies = [
+ "rusty_zlib",
+]
 
 [[package]]
 name = "zmij"

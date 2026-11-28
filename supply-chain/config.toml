@@ -88,6 +88,9 @@ audit-as-crates-io = true
 [policy.rusty_json_turbo-accel]
 audit-as-crates-io = true
 
+[policy.rusty_zlib]
+audit-as-crates-io = true
+
 [policy."serde_json:1.0.151@git:77a58ed4c8e281f66e2d6b3a5b9ccd979ebec05b"]
 audit-as-crates-io = false
 
@@ -1204,6 +1207,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.rusty_tiff]]
 version = "0.1.9"
+criteria = "safe-to-deploy"
+
+[[exemptions.rusty_zlib]]
+version = "0.1.2@git:86f1a195f1da85f6689ddbb3ff94cdbea363fd3b"
 criteria = "safe-to-deploy"
 
 [[exemptions.safe-transmute]]
