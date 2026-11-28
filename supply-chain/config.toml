@@ -97,7 +97,7 @@ audit-as-crates-io = false
 [policy.tokenizers]
 audit-as-crates-io = true
 
-[policy."zlib-rs:0.6.9@git:70577c569f9fa88412cfe959605e62c3e269d1c5"]
+[policy."zlib-rs:0.6.9@git:f79c32d23aac0f507120259c323c537ca1d89af5"]
 audit-as-crates-io = false
 
 [[exemptions.aes]]
@@ -1213,7 +1213,7 @@ version = "0.1.9"
 criteria = "safe-to-deploy"
 
 [[exemptions.rusty_zlib]]
-version = "0.1.3@git:70577c569f9fa88412cfe959605e62c3e269d1c5"
+version = "0.1.4@git:f79c32d23aac0f507120259c323c537ca1d89af5"
 criteria = "safe-to-deploy"
 
 [[exemptions.safe-transmute]]
