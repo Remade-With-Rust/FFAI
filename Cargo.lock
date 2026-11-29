@@ -1377,7 +1377,7 @@ dependencies = [
  "rff-format-mp4",
  "rff-format-ts",
  "rusty_h264",
- "rusty_jpeg",
+ "rusty_jpeg 0.5.2",
  "rusty_pdf_core",
  "rusty_png",
 ]
@@ -4071,6 +4071,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e14595f8d6be7c650e6ccc5aa73f8ecd42368e975516c1f46e11ccde91675972"
 
 [[package]]
+name = "rusty_jpeg"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e892a21baa9df0b933988425a2dab75824ae9add63906fca2eb739318956e3f5"
+
+[[package]]
 name = "rusty_jpx"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4106,7 +4112,7 @@ dependencies = [
  "md-5",
  "rc4",
  "rusty_jbig2",
- "rusty_jpeg",
+ "rusty_jpeg 0.4.15",
  "rusty_jpx",
  "rusty_tiff",
  "sha2 0.11.0",
