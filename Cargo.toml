@@ -69,7 +69,7 @@ png = "0.18"
 # declares its own. They are kept in step with what the tree actually resolves
 # so that wiring them up later cannot silently pull an older decoder.
 rusty_png = "0.3.2"
-rusty_jpeg = "0.4.12"
+rusty_jpeg = "0.5.2"
 
 # ---- remade_ffmpeg_rs: the rest of our ffmpeg (Principle 7) ----
 # NO LONGER git, and the lesson stays because it cost this project a
