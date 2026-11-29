@@ -4066,15 +4066,15 @@ checksum = "4ae8c93186b4d6dfe523304a29fb336e33bc6e96d25bdc0a2dde7ddd97214af5"
 
 [[package]]
 name = "rusty_jpeg"
-version = "0.4.15"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e14595f8d6be7c650e6ccc5aa73f8ecd42368e975516c1f46e11ccde91675972"
+checksum = "e892a21baa9df0b933988425a2dab75824ae9add63906fca2eb739318956e3f5"
 
 [[package]]
 name = "rusty_jpx"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d7514e8cdc80a7e2210bb7052421c0f057bce2509126f724ecc0ebbfdf778fc"
+checksum = "4229b873c6faa45f7eb55710f4507e365a105947328bf7170b48da204fd88922"
 
 [[package]]
 name = "rusty_json_turbo"
@@ -4096,19 +4096,19 @@ source = "git+https://github.com/Remade-With-Rust/rusty_json_turbo?branch=master
 
 [[package]]
 name = "rusty_pdf_core"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a814ee14f65488bbeaac0b3a9cbd3c9542df741d8713944c1d84a2cbabf7d4c"
+checksum = "30538f7394fbf97e60b79233e4fd14c2ccddc6867a736a9c73f7b5fa849be164"
 dependencies = [
  "aes",
  "cbc",
- "flate2",
  "md-5",
  "rc4",
  "rusty_jbig2",
  "rusty_jpeg",
  "rusty_jpx",
  "rusty_tiff",
+ "rusty_zlib",
  "sha2 0.11.0",
  "stringprep",
 ]
@@ -4129,12 +4129,12 @@ dependencies = [
 
 [[package]]
 name = "rusty_tiff"
-version = "0.1.9"
+version = "0.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b42486193d4b253b64c62ad780500e13a6c0a851fc9186180222db8eb54bd166"
+checksum = "7d286c7680236306e5f27907d135cdf01dcc11f3551f31d874e9a7fe08353156"
 dependencies = [
  "bytemuck",
- "flate2",
+ "rusty_zlib",
 ]
 
 [[package]]

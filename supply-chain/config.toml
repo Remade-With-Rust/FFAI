@@ -1185,11 +1185,11 @@ version = "0.4.14"
 criteria = "safe-to-deploy"
 
 [[exemptions.rusty_jpeg]]
-version = "0.4.15"
+version = "0.5.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.rusty_jpx]]
-version = "0.1.1"
+version = "0.1.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.rusty_json_turbo]]
@@ -1201,7 +1201,7 @@ version = "0.2.0@git:77a58ed4c8e281f66e2d6b3a5b9ccd979ebec05b"
 criteria = "safe-to-deploy"
 
 [[exemptions.rusty_pdf_core]]
-version = "0.2.0"
+version = "0.2.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.rusty_png]]
@@ -1209,7 +1209,7 @@ version = "0.3.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.rusty_tiff]]
-version = "0.1.9"
+version = "0.1.13"
 criteria = "safe-to-deploy"
 
 [[exemptions.rusty_zlib]]
