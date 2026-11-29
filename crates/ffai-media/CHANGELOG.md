@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.4](https://github.com/Remade-With-Rust/FFAI/compare/ffai-media-v0.7.3...ffai-media-v0.7.4) - 2026-11-29
+
+### Other
+
+- *(media)* rusty_pdf_core 0.2.1, rusty_jpeg 0.5.2 ([#85](https://github.com/Remade-With-Rust/FFAI/pull/85))
+- *(media)* rusty_pdf_core 0.2 ([#80](https://github.com/Remade-With-Rust/FFAI/pull/80))
+
 ## [0.7.3](https://github.com/Remade-With-Rust/FFAI/compare/ffai-media-v0.7.2...ffai-media-v0.7.3) - 2026-11-28
 
 ### Added
