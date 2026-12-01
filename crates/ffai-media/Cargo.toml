@@ -98,7 +98,7 @@ pdf = ["dep:rusty_pdf_core"]
 # transitively (via zip/rand under the codec stack), so it must be named here
 # even though nothing in this crate asks for randomness directly.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom = { version = "0.3", features = ["wasm_js"] }
+getrandom = { version = "0.4", features = ["wasm_js"] }
 
 [lints.rust]
 # Mirrors [workspace.lints.rust]; restated because this crate needs its own
