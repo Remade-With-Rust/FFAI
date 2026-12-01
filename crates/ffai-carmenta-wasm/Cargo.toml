@@ -82,7 +82,7 @@ rusty-alloc = ["dep:rusty_alloc-api", "dep:rusty_alloc"]
 wasm-candle-conv = ["ffai-carmenta/wasm-candle-conv"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom = { version = "0.3", features = ["wasm_js"] }
+getrandom = { version = "0.4", features = ["wasm_js"] }
 
 [lints.rust]
 # Mirrors [workspace.lints.rust]; restated because this crate needs its own
