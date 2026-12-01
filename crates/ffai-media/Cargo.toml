@@ -130,6 +130,6 @@ too_long_first_doc_paragraph = "allow"
 # The pdf tests write their fixture PDFs with lopdf (and CCITT data with fax),
 # so the reader is checked against files a different implementation wrote.
 fax = "0.3"
-lopdf = { version = "0.44", default-features = false }
+lopdf = { version = "0.47", default-features = false }
 # Upstream png: the ORACLE rusty_png (a fork of it) is tested against.
 png = { workspace = true }
