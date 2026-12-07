@@ -1259,7 +1259,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.0",
  "toml",
 ]
 
@@ -1420,7 +1420,7 @@ dependencies = [
  "ffai-core",
  "hf-hub",
  "serde",
- "sha2 0.10.9",
+ "sha2 0.11.0",
  "toml",
 ]
 
