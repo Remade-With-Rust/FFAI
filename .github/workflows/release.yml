@@ -164,7 +164,7 @@ jobs:
       attestations: write    # record the attestation
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with: { path: dist }
       - run: find dist -type f | sort
       # SLSA-style build provenance: a signed statement of WHAT built these
