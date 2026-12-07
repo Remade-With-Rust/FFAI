@@ -1225,7 +1225,7 @@ dependencies = [
  "ffai-media",
  "ffai-models",
  "gemm 0.19.0",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "rayon",
  "rusty_alloc-api",
  "serde",
@@ -1240,7 +1240,7 @@ dependencies = [
  "ffai-argus",
  "ffai-core",
  "gemm 0.19.0",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "rusty_alloc-api",
  "wasm-bindgen",
 ]
@@ -1287,7 +1287,7 @@ version = "0.5.1"
 dependencies = [
  "ffai-carmenta",
  "ffai-core",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "rusty_alloc",
  "rusty_alloc-api",
  "serde",
@@ -1349,7 +1349,7 @@ dependencies = [
  "ffai-media",
  "ffai-models",
  "gemm 0.19.0",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "libmimalloc-sys",
  "mimalloc",
  "rayon",
@@ -1365,7 +1365,7 @@ version = "0.7.4"
 dependencies = [
  "fax",
  "ffai-core",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "hound",
  "lopdf",
  "png",
@@ -1393,7 +1393,7 @@ dependencies = [
  "ffai-media",
  "ffai-models",
  "gemm-common 0.19.0",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "half",
  "proptest",
  "rayon",
@@ -1408,7 +1408,7 @@ version = "0.4.1"
 dependencies = [
  "ffai-core",
  "ffai-mercury",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "rusty_alloc-api",
  "wasm-bindgen",
 ]
@@ -1441,7 +1441,7 @@ version = "0.5.2"
 dependencies = [
  "ffai-core",
  "ffai-diana",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "rusty_alloc-api",
  "wasm-bindgen",
 ]
@@ -1930,11 +1930,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
 dependencies = [
  "cfg-if 1.0.4",
- "js-sys",
  "libc",
  "r-efi 5.3.0",
  "wasip2",
- "wasm-bindgen",
 ]
 
 [[package]]
