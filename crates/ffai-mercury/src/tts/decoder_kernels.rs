@@ -458,44 +458,110 @@ pub fn conv_transpose1d_flat(
     let l_out = (len - 1) * stride + k - 2 * pad;
     // Vein 6: each output row is written straight into the flat result —
     // no per-row `Vec`, no `Vec<Vec>` and no second pass flattening it.
+    let shape = TransposeShape {
+        c_in,
+        len,
+        c_out,
+        k,
+        pad,
+        stride,
+    };
+    #[cfg(target_arch = "x86_64")]
+    let wide = std::arch::is_x86_feature_detected!("avx2");
     let out = crate::buf::filled_f32(c_out * l_out, |out| {
         out.par_chunks_mut(l_out).enumerate().for_each(|(co, row)| {
             row.fill(bv.map_or(0.0, |b| b[co]));
-            let mut phase_acc = vec![0f32; l_out / stride + 1];
-            for phase in 0..stride {
-                // Output positions t = phase, phase+s, ... : n_phase of them.
-                let n_phase = (l_out + stride - 1 - phase) / stride;
-                phase_acc[..n_phase].iter_mut().for_each(|a| *a = 0.0);
-                for ci in 0..c_in {
-                    let xrow = &xv[ci * len..(ci + 1) * len];
-                    let wrow = &wv[(ci * c_out + co) * k..(ci * c_out + co + 1) * k];
-                    for j in 0..k {
-                        if (j + stride * k).wrapping_sub(pad) % stride != phase % stride {
-                            continue;
-                        }
-                        let wcoef = wrow[j];
-                        // i = n + d with d = (phase + pad − j)/s (integer by
-                        // the phase condition; may be negative).
-                        let d = (phase as isize + pad as isize - j as isize) / stride as isize;
-                        let n_lo = (-d).max(0) as usize;
-                        let n_hi = n_phase.min(((len as isize) - d).max(0) as usize);
-                        if n_lo >= n_hi {
-                            continue;
-                        }
-                        let src = &xrow[(n_lo as isize + d) as usize..(n_hi as isize + d) as usize];
-                        let dst = &mut phase_acc[n_lo..n_hi];
-                        for (a, &s) in dst.iter_mut().zip(src) {
-                            *a += wcoef * s;
-                        }
-                    }
+            #[cfg(target_arch = "x86_64")]
+            if wide {
+                // SAFETY: `wide` is the AVX2 probe above, and the feature is
+                // the only thing the function asks for.
+                #[allow(unsafe_code)]
+                unsafe {
+                    transpose_channel_avx2(xv, wv, shape, co, row);
                 }
-                for (n, &v) in phase_acc[..n_phase].iter().enumerate() {
-                    row[n * stride + phase] += v;
-                }
+                return;
             }
+            transpose_channel(xv, wv, shape, co, row);
         });
     });
     (out, l_out)
+}
+
+/// The sizes of one transposed convolution (see [`conv_transpose1d_flat`]).
+#[derive(Clone, Copy)]
+struct TransposeShape {
+    c_in: usize,
+    len: usize,
+    c_out: usize,
+    k: usize,
+    pad: usize,
+    stride: usize,
+}
+
+/// Adds output channel `co` of a transposed convolution to `row`, which holds
+/// that channel's bias already.
+///
+/// The one body behind every architecture: the inner loop is a plain product
+/// and sum per element, so the compiler lays it out in whatever lanes the
+/// calling function's features allow, four with NEON, wasm SIMD or SSE2.
+#[inline(always)]
+fn transpose_channel(xv: &[f32], wv: &[f32], shape: TransposeShape, co: usize, row: &mut [f32]) {
+    let TransposeShape {
+        c_in,
+        len,
+        c_out,
+        k,
+        pad,
+        stride,
+    } = shape;
+    let l_out = row.len();
+    let mut phase_acc = vec![0f32; l_out / stride + 1];
+    for phase in 0..stride {
+        // Output positions t = phase, phase+s, ... : n_phase of them.
+        let n_phase = (l_out + stride - 1 - phase) / stride;
+        phase_acc[..n_phase].iter_mut().for_each(|a| *a = 0.0);
+        for ci in 0..c_in {
+            let xrow = &xv[ci * len..(ci + 1) * len];
+            let wrow = &wv[(ci * c_out + co) * k..(ci * c_out + co + 1) * k];
+            for j in 0..k {
+                if (j + stride * k).wrapping_sub(pad) % stride != phase % stride {
+                    continue;
+                }
+                let wcoef = wrow[j];
+                // i = n + d with d = (phase + pad − j)/s (integer by
+                // the phase condition; may be negative).
+                let d = (phase as isize + pad as isize - j as isize) / stride as isize;
+                let n_lo = (-d).max(0) as usize;
+                let n_hi = n_phase.min(((len as isize) - d).max(0) as usize);
+                if n_lo >= n_hi {
+                    continue;
+                }
+                let src = &xrow[(n_lo as isize + d) as usize..(n_hi as isize + d) as usize];
+                let dst = &mut phase_acc[n_lo..n_hi];
+                for (a, &s) in dst.iter_mut().zip(src) {
+                    *a += wcoef * s;
+                }
+            }
+        }
+        for (n, &v) in phase_acc[..n_phase].iter().enumerate() {
+            row[n * stride + phase] += v;
+        }
+    }
+}
+
+/// [`transpose_channel`] in eight lanes. A product, then a sum, each rounded,
+/// in the scalar's order: the same bits (Rust never joins the two into a fused
+/// operation).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn transpose_channel_avx2(
+    xv: &[f32],
+    wv: &[f32],
+    shape: TransposeShape,
+    co: usize,
+    row: &mut [f32],
+) {
+    transpose_channel(xv, wv, shape, co, row);
 }
 
 // ---------------------------------------------------------------------------
@@ -1360,6 +1426,46 @@ mod tests {
             .zip(&bv)
             .map(|(x, y)| (x - y).abs())
             .fold(0f32, f32::max)
+    }
+
+    /// Whatever lanes the dispatcher picks, a transposed conv gives the bits of
+    /// the plain loop: the three upsampler shapes, and lengths that leave a
+    /// tail behind the lanes.
+    #[test]
+    fn transpose_channel_matches_scalar() {
+        let wave =
+            |n: usize, f: f32| -> Vec<f32> { (0..n).map(|i| ((i as f32) * f).sin()).collect() };
+        for (c_in, c_out, k, pad, stride) in [
+            (24, 12, 16, 4, 8),
+            (12, 8, 16, 4, 8),
+            (8, 4, 8, 2, 4),
+            (3, 2, 5, 1, 3),
+        ] {
+            for len in [1usize, 2, 7, 8, 9, 41, 130] {
+                let (x, w, b) = (
+                    wave(c_in * len, 0.37),
+                    wave(c_in * c_out * k, 0.71),
+                    wave(c_out, 1.3),
+                );
+                let (got, l_out) =
+                    conv_transpose1d_flat(&x, c_in, len, &w, Some(&b), c_out, k, pad, stride);
+                let shape = TransposeShape {
+                    c_in,
+                    len,
+                    c_out,
+                    k,
+                    pad,
+                    stride,
+                };
+                for (co, row) in got.chunks(l_out).enumerate() {
+                    let mut want = vec![b[co]; l_out];
+                    transpose_channel(&x, &w, shape, co, &mut want);
+                    for (t, (g, w)) in row.iter().zip(&want).enumerate() {
+                        assert_eq!(g.to_bits(), w.to_bits(), "k{k} s{stride} len {len} at {t}");
+                    }
+                }
+            }
+        }
     }
 
     /// A transposed conv holds no packed copy and never needed one; a plain
