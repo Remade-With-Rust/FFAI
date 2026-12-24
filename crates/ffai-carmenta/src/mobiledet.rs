@@ -191,28 +191,118 @@ fn conv_fast(conv: &Conv2d, x: &Tensor) -> Result<Tensor> {
 /// `kh x kw` block. That is one matmul, `(oc*kh*kw, ic) x (ic, h*w)`, and an
 /// interleave, where candle's conv-transpose walks every tap with a dot
 /// product per output pixel.
-fn conv_transpose_fast(conv: &ConvTranspose2d, x: &Tensor) -> Result<Tensor> {
-    let cfg = conv.config();
-    let w = conv.weight();
-    let (ic, oc, kh, kw) = w.dims4()?;
-    let tiles = cfg.padding == 0
-        && cfg.output_padding == 0
-        && cfg.dilation == 1
-        && kh == cfg.stride
-        && kw == cfg.stride;
-    if !fast() || !tiles {
-        return conv.forward(x);
+struct TiledTranspose {
+    conv: ConvTranspose2d,
+    /// The weight as the matmul's `(oc*kh*kw, ic)` left side, laid out once at
+    /// load; `None` when the layer does not tile and candle runs it.
+    matrix: Option<Tensor>,
+}
+
+impl TiledTranspose {
+    fn new(conv: ConvTranspose2d) -> Result<Self> {
+        let cfg = conv.config();
+        let w = conv.weight();
+        let (ic, oc, kh, kw) = w.dims4()?;
+        let tiles = cfg.padding == 0
+            && cfg.output_padding == 0
+            && cfg.dilation == 1
+            && kh == cfg.stride
+            && kw == cfg.stride;
+        let matrix = if tiles {
+            Some(w.permute((1, 2, 3, 0))?.reshape((oc * kh * kw, ic))?)
+        } else {
+            None
+        };
+        Ok(Self { conv, matrix })
     }
-    let (n, _, h, wd) = x.dims4()?;
-    let wt = w.permute((1, 2, 3, 0))?.reshape((oc * kh * kw, ic))?;
-    let y = wt.broadcast_matmul(&x.reshape((n, ic, h * wd))?)?; // (n, oc*kh*kw, h*w)
-    let y = y
-        .reshape((n, oc, kh, kw, h, wd))?
-        .permute((0, 1, 4, 2, 5, 3))? // (n, oc, h, kh, w, kw)
-        .reshape((n, oc, h * kh, wd * kw))?;
-    match conv.bias() {
-        Some(b) => y.broadcast_add(&b.reshape((1, oc, 1, 1))?),
-        None => Ok(y),
+
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let Some(matrix) = self.matrix.as_ref().filter(|_| fast()) else {
+            return self.conv.forward(x);
+        };
+        let (ic, oc, kh, kw) = self.conv.weight().dims4()?;
+        let (n, _, h, wd) = x.dims4()?;
+        let y = matrix.broadcast_matmul(&x.reshape((n, ic, h * wd))?)?; // (n, oc*kh*kw, h*w)
+        let y = y.contiguous()?.apply_op1_no_bwd(&Interleave { oc, kh, kw, h, w: wd })?;
+        match self.conv.bias() {
+            Some(b) => y.broadcast_add(&b.reshape((1, oc, 1, 1))?),
+            None => Ok(y),
+        }
+    }
+}
+
+/// `(n, oc*kh*kw, h*w)` to `(n, oc, h*kh, w*kw)`: sub-map `(ky, kx)` of a
+/// channel holds the pixels at `(y*kh + ky, x*kw + kx)` of the output.
+///
+/// The same rearrangement as a six-axis permute and a reshape, which candle
+/// copies one element at a time through a strided index because no axis of the
+/// permuted layout is contiguous. Walked by output row instead, each row is
+/// `kw` source rows laced together.
+struct Interleave {
+    oc: usize,
+    kh: usize,
+    kw: usize,
+    h: usize,
+    w: usize,
+}
+
+impl candle_core::CustomOp1 for Interleave {
+    fn name(&self) -> &'static str {
+        "ffai-mobiledet-interleave"
+    }
+
+    fn cpu_fwd(
+        &self,
+        st: &candle_core::CpuStorage,
+        l: &candle_core::Layout,
+    ) -> Result<(candle_core::CpuStorage, candle_core::Shape)> {
+        let candle_core::CpuStorage::F32(inp) = st else {
+            candle_core::bail!("ffai-mobiledet-interleave: f32 only")
+        };
+        let Some((o0, o1)) = l.contiguous_offsets() else {
+            candle_core::bail!("ffai-mobiledet-interleave: non-contiguous input")
+        };
+        let inp = &inp[o0..o1];
+        let &Self { oc, kh, kw, h, w } = self;
+        let (n, maps, px) = l.shape().dims3()?;
+        if maps != oc * kh * kw || px != h * w || inp.is_empty() {
+            candle_core::bail!("ffai-mobiledet-interleave: {:?} is not {oc} channels of {kh}x{kw} maps of {h}x{w}", l.shape())
+        }
+        // SAFETY: the rows of `w * kw` partition the output (its length is
+        // `n * oc * kh * kw * h * w`), and `interleave_row` writes all of the
+        // row it is given.
+        #[allow(unsafe_code)]
+        let out = unsafe {
+            crate::uninit::vec_filled_by(inp.len(), |out| {
+                for (i, orow) in out.chunks_exact_mut(w * kw).enumerate() {
+                    // Row `i` is row `y*kh + ky` of plane `i / (h*kh)`.
+                    let (plane, oy) = (i / (h * kh), i % (h * kh));
+                    let (y, ky) = (oy / kh, oy % kh);
+                    let first = (plane * kh + ky) * kw * px + y * w;
+                    interleave_row(orow, &inp[first..], px, kw);
+                }
+            })
+        };
+        Ok((candle_core::CpuStorage::F32(out), (n, oc, h * kh, w * kw).into()))
+    }
+}
+
+/// Lace `kw` source rows, `gap` apart in `src`, into `out` (all of it).
+fn interleave_row(out: &mut [std::mem::MaybeUninit<f32>], src: &[f32], gap: usize, kw: usize) {
+    use std::mem::MaybeUninit;
+    let w = out.len() / kw;
+    if kw == 2 {
+        // Both of the detector's layers: a plain two-way lace, which the
+        // baseline instruction set unpacks four pixels at a time.
+        let (a, b) = (&src[..w], &src[gap..][..w]);
+        let (pairs, _) = out.as_chunks_mut::<2>();
+        for ((o, &a), &b) in pairs.iter_mut().zip(a).zip(b) {
+            *o = [MaybeUninit::new(a), MaybeUninit::new(b)];
+        }
+        return;
+    }
+    for (x, o) in out.iter_mut().enumerate() {
+        o.write(src[(x % kw) * gap + x / kw]);
     }
 }
 
@@ -344,8 +434,8 @@ pub struct MobileDet {
     ins: Vec<RseLayer>,
     inp: Vec<RseLayer>,
     head1: Conv2d,
-    head2: ConvTranspose2d,
-    head3: ConvTranspose2d,
+    head2: TiledTranspose,
+    head3: TiledTranspose,
 }
 
 impl MobileDet {
@@ -390,8 +480,8 @@ impl MobileDet {
             ins,
             inp,
             head1: conv2d(96, 24, 3, Conv2dConfig { padding: 1, ..Default::default() }, hb.pp("conv1"))?,
-            head2: conv_transpose2d(24, 24, 2, tcfg, hb.pp("conv2"))?,
-            head3: conv_transpose2d(24, 1, 2, tcfg, hb.pp("conv3"))?,
+            head2: TiledTranspose::new(conv_transpose2d(24, 24, 2, tcfg, hb.pp("conv2"))?)?,
+            head3: TiledTranspose::new(conv_transpose2d(24, 1, 2, tcfg, hb.pp("conv3"))?)?,
         })
     }
 
@@ -445,8 +535,8 @@ impl MobileDet {
         )?;
 
         let y = conv_fast(&self.head1, &fused)?.relu()?;
-        let y = conv_transpose_fast(&self.head2, &y)?.relu()?;
-        candle_nn::ops::sigmoid(&conv_transpose_fast(&self.head3, &y)?)
+        let y = self.head2.forward(&y)?.relu()?;
+        candle_nn::ops::sigmoid(&self.head3.forward(&y)?)
     }
 }
 
@@ -978,4 +1068,51 @@ fn split_internal_gutters(
     }
     let _ = (prob, h, sy, bin_thr);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::Device;
+
+    fn bits(t: &Tensor) -> Vec<u32> {
+        t.flatten_all().unwrap().to_vec1::<f32>().unwrap().iter().map(|v| v.to_bits()).collect()
+    }
+
+    /// The direct interleave against the permute-and-reshape it replaces.
+    #[test]
+    fn interleave_matches_permute() {
+        for (n, oc, kh, kw, h, w) in
+            [(1, 24, 2, 2, 7, 13), (1, 1, 2, 2, 5, 8), (2, 3, 2, 2, 1, 1), (2, 3, 3, 3, 4, 5), (1, 2, 1, 4, 3, 3)]
+        {
+            let y = Tensor::randn(0f32, 1.0, (n, oc * kh * kw, h * w), &Device::Cpu).unwrap();
+            let want = y
+                .reshape((n, oc, kh, kw, h, w))
+                .unwrap()
+                .permute((0, 1, 4, 2, 5, 3))
+                .unwrap()
+                .reshape((n, oc, h * kh, w * kw))
+                .unwrap();
+            let got = y.apply_op1_no_bwd(&Interleave { oc, kh, kw, h, w }).unwrap();
+            assert_eq!(got.dims(), want.dims());
+            assert_eq!(bits(&got), bits(&want), "{n} {oc} {kh}x{kw} {h}x{w}");
+        }
+    }
+
+    /// The matmul form against candle's own transposed convolution.
+    #[test]
+    fn tiled_transpose_matches_candle() {
+        let d = Device::Cpu;
+        let w = Tensor::randn(0f32, 1.0, (6, 4, 2, 2), &d).unwrap();
+        let b = Tensor::randn(0f32, 1.0, 4, &d).unwrap();
+        let conv = ConvTranspose2d::new(w, Some(b), ConvTranspose2dConfig { stride: 2, ..Default::default() });
+        let x = Tensor::randn(0f32, 1.0, (1, 6, 9, 11), &d).unwrap();
+        let want = conv.forward(&x).unwrap();
+        let ours = TiledTranspose::new(conv).unwrap();
+        assert!(ours.matrix.is_some());
+        let got = ours.forward(&x).unwrap();
+        assert_eq!(got.dims(), want.dims());
+        let diff = (got - want).unwrap().abs().unwrap().max_all().unwrap().to_scalar::<f32>().unwrap();
+        assert!(diff < 1e-5, "max abs diff {diff}");
+    }
 }
