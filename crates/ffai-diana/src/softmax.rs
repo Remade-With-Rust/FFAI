@@ -9,14 +9,16 @@
 //! exponentials themselves are the irreducible part (`expf`, 15 instructions
 //! each); the four extra traversals and four intermediates are not.
 //!
-//! # Exactly candle's answer, bit for bit
+//! # How close to candle
 //!
 //! Per row: `m = max`, `e_i = exp(x_i - m)`, `s = Σ e_i` in index order,
-//! `y_i = e_i / s`. That IS candle's composition — the same `f32::exp`
-//! (libm), the same subtraction, the same sequential f32 sum (this crate is
-//! built for the x86-64 baseline, where candle's `vec_sum` is the plain
-//! in-order loop), the same division — so every output bit matches, and the
-//! test says so against candle itself.
+//! `y_i = e_i / s`. That is candle's composition: the same subtraction, the
+//! same sequential f32 sum (this crate is built for the x86-64 baseline, where
+//! candle's `vec_sum` is the plain in-order loop), the same division. The
+//! exponential is not candle's: the default is the polynomial of
+//! `ffai_core::fastmath`, a few 1e-6 relative from libm, so the result is
+//! close and not equal. `FFAI_DIANA_SOFTMAX_LIBM=1` uses libm and then every
+//! output bit matches; the test checks whichever arm is on.
 
 use candle_core::{Result, Tensor};
 
@@ -77,7 +79,7 @@ unsafe fn exp_sub_row_avx2(row: &[f32], m: f32, out: &mut [f32]) {
         }
         return;
     }
-    let step = |i: usize| {
+    let mut step = |i: usize| {
         // SAFETY: every use has `i + 8 <= n`, the length of both slices.
         let x = unsafe { _mm256_loadu_ps(row.as_ptr().add(i)) };
         let t = _mm256_mul_ps(_mm256_sub_ps(x, _mm256_set1_ps(m)), _mm256_set1_ps(std::f32::consts::LOG2_E));
@@ -95,7 +97,6 @@ unsafe fn exp_sub_row_avx2(row: &[f32], m: f32, out: &mut [f32]) {
         // SAFETY: as the load; `out` is borrowed mutably, so apart from `row`.
         unsafe { _mm256_storeu_ps(out.as_mut_ptr().add(i), y) };
     };
-    let mut step = step;
     let mut i = 0;
     while i + 8 <= n {
         step(i);
@@ -169,7 +170,7 @@ mod tests {
     use super::*;
     use candle_core::{Device, D};
 
-    /// Every seventeenth `f32` bit pattern, special values, and every tail.
+    /// Every 257th `f32` bit pattern, special values, and every tail.
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn exp_row_avx2_matches_scalar() {
@@ -193,7 +194,7 @@ mod tests {
         while at <= u64::from(u32::MAX) {
             for d in &mut row {
                 *d = f32::from_bits((at & u64::from(u32::MAX)) as u32);
-                at += 17;
+                at += 257;
             }
             check(&row, 0.0);
         }

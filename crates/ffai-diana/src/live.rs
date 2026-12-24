@@ -354,7 +354,7 @@ mod tests {
         s.process(&base).unwrap();
         let mut noisy = base.clone();
         for (i, p) in noisy.data.iter_mut().enumerate() {
-            *p = if i % 2 == 0 { 100 + 4 } else { 100 - 4 }; // ±4, under delta 8
+            *p = if i % 2 == 0 { 100 + 4 } else { 100 - 4 }; // ±4, far under DEFAULT_PIXEL_DELTA
         }
         s.process(&noisy).unwrap();
         assert_eq!(s.stats().processed, 1, "sub-delta noise defeated the gate");

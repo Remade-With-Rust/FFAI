@@ -1,11 +1,10 @@
 //! Letterbox preprocessing: `ImageBuffer` → the network's input tensor.
 //!
-//! Reproduces Ultralytics' `LetterBox` in the **square** geometry M-D0
-//! pinned (`--rect off`): scale to fit, centre-pad with 114, `/255`, CHW,
-//! RGB. The rectangular default is deliberately not implemented — M-D0
-//! measured the two geometries disagreeing by 1.5–1.8 pp mAP in opposite
-//! directions by tier (mission plan §8.1), so which one this engine
-//! implements is a recorded decision, not an accident.
+//! Reproduces Ultralytics' `LetterBox`: scale to fit, centre-pad with 114,
+//! `/255`, CHW, RGB. Both of its geometries are here, as [`Geometry`]. M-D0
+//! measured them disagreeing by 1.5–1.8 pp mAP in opposite directions by tier
+//! (mission plan §8.1), so a caller that compares numbers has to say which one
+//! it ran.
 //!
 //! The inverse transform is returned with the tensor rather than
 //! recomputed by the caller, and travels onward in

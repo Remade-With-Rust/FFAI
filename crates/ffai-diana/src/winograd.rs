@@ -30,9 +30,10 @@
 //!
 //! The transforms cost ~10 instructions per input element per channel and
 //! ~8 per output element per channel, independent of the other channel count,
-//! while the GEMM saving scales with `Ci * Co`. Below `MIN_CHANNELS` the
-//! transforms cost more than the GEMM saves (measured on the n tier's
-//! 64-channel 80x112 convs: break-even), so those stay on the GEMM path.
+//! while the GEMM saving scales with `Ci * Co`. So there is a width below
+//! which the transforms cost more than the GEMM saves, and convolutions
+//! narrower than [`MIN_CHANNELS`] stay on the GEMM path. The first version,
+//! which gathered its tiles one scalar at a time, broke even only at 64.
 
 use candle_core::{Result, Tensor};
 
@@ -571,7 +572,14 @@ mod tests {
     #[test]
     fn matches_the_gemm_path_within_tolerance() {
         let dev = Device::Cpu;
-        for &(c_in, c_out, h, w) in &[(96, 128, 9, 11), (128, 96, 8, 8), (100, 100, 1, 1), (96, 96, 3, 2)] {
+        for &(c_in, c_out, h, w) in &[
+            (16, 16, 12, 17),
+            (16, 32, 20, 33),
+            (96, 128, 9, 11),
+            (128, 96, 8, 8),
+            (100, 100, 1, 1),
+            (96, 96, 3, 2),
+        ] {
             let x = Tensor::randn(0f32, 1.0, (1, c_in, h, w), &dev).unwrap();
             let wt = (Tensor::randn(0f32, 1.0, (c_out, c_in, 3, 3), &dev).unwrap() * 0.1).unwrap();
             let b = Tensor::randn(0f32, 1.0, c_out, &dev).unwrap();

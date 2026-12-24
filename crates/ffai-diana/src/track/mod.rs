@@ -120,8 +120,8 @@ pub struct TrackerConfig {
     /// `u32::MAX` disables. See [`ByteTrack::apply`].
     pub reinit_after: u32,
     /// Fold detection confidence into the association cost — the reference
-    /// tracker's `fuse_score`. EXPERIMENTAL, default off; see
-    /// [`assign::cost_matrix_fused`]. 0 = off, 1 = rank-only, 2 = rank + gate.
+    /// tracker's `fuse_score`; see [`assign::cost_matrix_fused`]. 0 = off,
+    /// 1 = rank only (the default), 2 = rank and gate.
     pub fuse_mode: u8,
     /// Detections/frame at or below which `new_track_thresh` is used as-is.
     pub crowd_lo: f32,
@@ -163,7 +163,8 @@ impl Default for TrackerConfig {
             // deployment cannot accept them (+0.18, worst -0.04).
             max_age: 70,
             min_hits: 1,
-            // OFF, and the reason is one sequence. Ranking the first
+            // `fuse_mode` ALONE was not shipped, for one sequence; with
+            // `deferred_unconfirmed` it is on, see further down. Ranking the first
             // association by `1 - IoU * score` instead of `1 - IoU` — the
             // reference's `fuse_score` — is worth +0.61 IDF1 overall (31.63 ->
             // 32.24), +0.11 MOTA, and drops ID switches 435 -> 389:
@@ -177,14 +178,14 @@ impl Default for TrackerConfig {
             // `assign::assign_gated`, collapsed those to ~0.00 and left exactly
             // one real regression. That separation is the finding here.
             //
-            // Not shipped on, because a single loser cannot be dispatched
+            // Not shipped on its own, because a single loser cannot be dispatched
             // honestly: ANY feature on which sequence 10 is extremal
             // "separates" a 6-vs-1 table perfectly, and 10 is already extremal
             // on detection churn (0.168, highest of the seven). MOT17-train has
             // only these seven sequences, so the table cannot be grown today.
             // Turn it on to re-measure when there is more footage.
             reinit_after: u32::MAX,
-            // BOTH ON, and together they are the largest tracking result in
+            // `fuse_mode` and `deferred_unconfirmed` BOTH ON, and together they are the largest tracking result in
             // this campaign: IDF1 31.63 -> 32.82, MOTA 18.71 -> 18.92, ID
             // switches 435 -> 375, with NO threshold touched.
             //
