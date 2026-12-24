@@ -42,6 +42,16 @@ pub fn bilinear2x_align_corners(x: &Tensor) -> Result<Tensor> {
     let sy = if oh > 1 { (h as f32 - 1.0) / (oh as f32 - 1.0) } else { 0.0 };
     let sx = if ow > 1 { (w as f32 - 1.0) / (ow as f32 - 1.0) } else { 0.0 };
 
+    // The two source columns and their weights depend on `ox` alone, so they
+    // are worked out once and not for every row of every channel.
+    let columns: Vec<Column> = (0..ow)
+        .map(|ox| {
+            let (x0u, tx) = ffai_core::fastmath::floor_frac_nonneg(ox as f32 * sx);
+            let x0 = (x0u as usize).min(w - 1);
+            Column { x0, x1: (x0 + 1).min(w - 1), near: 1.0 - tx, far: tx }
+        })
+        .collect();
+
     for plane in 0..n * c {
         let src = &xs[plane * h * w..(plane + 1) * h * w];
         let dst = &mut out[plane * oh * ow..(plane + 1) * oh * ow];
@@ -58,18 +68,28 @@ pub fn bilinear2x_align_corners(x: &Tensor) -> Result<Tensor> {
             let row0 = &src[y0 * w..][..w];
             let row1 = &src[y1 * w..][..w];
             let drow = &mut dst[oy * ow..][..ow];
-            for ox in 0..ow {
-                let fx = ox as f32 * sx;
-                let (x0u, tx) = ffai_core::fastmath::floor_frac_nonneg(fx);
-                let x0 = (x0u as usize).min(w - 1);
-                let x1 = (x0 + 1).min(w - 1);
-                let top = row0[x0] * (1.0 - tx) + row0[x1] * tx;
-                let bot = row1[x0] * (1.0 - tx) + row1[x1] * tx;
-                drow[ox] = top * (1.0 - ty) + bot * ty;
+            for (d, k) in drow.iter_mut().zip(&columns) {
+                // SAFETY: `x0` and `x1` were limited to `w - 1` when the table
+                // was built, and both rows are `w` long.
+                #[allow(unsafe_code)]
+                let (a, b, c, e) = unsafe {
+                    (*row0.get_unchecked(k.x0), *row0.get_unchecked(k.x1), *row1.get_unchecked(k.x0), *row1.get_unchecked(k.x1))
+                };
+                let top = a * k.near + b * k.far;
+                let bot = c * k.near + e * k.far;
+                *d = top * (1.0 - ty) + bot * ty;
             }
         }
     }
     Tensor::from_vec(out, (n, c, oh, ow), x.device())
+}
+
+/// Where one output column of the upsample reads, and with what weights.
+struct Column {
+    x0: usize,
+    x1: usize,
+    near: f32,
+    far: f32,
 }
 
 /// `ConvTranspose2d` with `kernel = stride = 2`, `padding = 0`.
@@ -249,6 +269,43 @@ mod tests {
         let g = got.flatten_all().unwrap().to_vec1::<f32>().unwrap();
         assert_eq!(&g[..4], &[3.5, 3.5, 3.5, 3.5]);
         assert_eq!(&g[4..], &[-1.25, -1.25, -1.25, -1.25]);
+    }
+
+    /// The upsample with every column worked out in place: the oracle of the
+    /// column table.
+    fn bilinear2x_scalar(xs: &[f32], (n, c, h, w): (usize, usize, usize, usize)) -> Vec<f32> {
+        let (oh, ow) = (h * 2, w * 2);
+        let sy = (h as f32 - 1.0) / (oh as f32 - 1.0);
+        let sx = (w as f32 - 1.0) / (ow as f32 - 1.0);
+        let mut out = Vec::with_capacity(n * c * oh * ow);
+        for plane in 0..n * c {
+            let at = |y: usize, x: usize| xs[(plane * h + y) * w + x];
+            for oy in 0..oh {
+                let (y0, ty) = ffai_core::fastmath::floor_frac_nonneg(oy as f32 * sy);
+                let y0 = (y0 as usize).min(h - 1);
+                let y1 = (y0 + 1).min(h - 1);
+                for ox in 0..ow {
+                    let (x0, tx) = ffai_core::fastmath::floor_frac_nonneg(ox as f32 * sx);
+                    let x0 = (x0 as usize).min(w - 1);
+                    let x1 = (x0 + 1).min(w - 1);
+                    let top = at(y0, x0) * (1.0 - tx) + at(y0, x1) * tx;
+                    let bot = at(y1, x0) * (1.0 - tx) + at(y1, x1) * tx;
+                    out.push(top * (1.0 - ty) + bot * ty);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn bilinear_matches_the_per_pixel_form() {
+        for dims in [(1usize, 3usize, 15usize, 20usize), (1, 2, 30, 40), (2, 2, 7, 5), (1, 1, 1, 9), (1, 1, 9, 1), (1, 1, 1, 1)] {
+            let (n, c, h, w) = dims;
+            let xs = noise(n * c * h * w, 3);
+            let x = Tensor::from_vec(xs.clone(), dims, &Device::Cpu).unwrap();
+            let got = bilinear2x_align_corners(&x).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            assert_same_bits(&got, &bilinear2x_scalar(&xs, dims), &format!("{dims:?}"));
+        }
     }
 
     /// The per-pixel form the row form replaced, kept as its oracle.
