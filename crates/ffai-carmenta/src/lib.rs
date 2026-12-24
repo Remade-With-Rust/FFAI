@@ -63,6 +63,7 @@ pub mod live;
 pub mod par;
 pub mod suppress;
 pub mod svtr;
+mod best;
 mod columns;
 mod pool;
 mod uninit;

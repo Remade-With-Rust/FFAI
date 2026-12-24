@@ -842,16 +842,15 @@ pub fn svtr_input(
 /// (non-blank, non-repeat) steps, matching what `crnn::decode` reports.
 pub fn ctc_greedy(probs: &Tensor, charset: &[String]) -> Result<(String, Option<f32>)> {
     let (_, t, n) = probs.dims3()?;
-    let best = probs.argmax(D::Minus1)?.flatten_all()?.to_vec1::<u32>()?;
-    let conf = probs.max(D::Minus1)?.flatten_all()?.to_vec1::<f32>()?;
+    let (best, conf) = crate::best::per_row(probs)?;
     let mut out = String::new();
     let mut kept = Vec::new();
-    let mut prev = u32::MAX;
+    let mut prev = usize::MAX;
     for i in 0..t {
         let k = best[i];
         if k != 0 && k != prev {
             // class k -> charset[k - 1]; the blank occupies index 0
-            if let Some(s) = charset.get(k as usize - 1) {
+            if let Some(s) = charset.get(k - 1) {
                 out.push_str(s);
             }
             kept.push(conf[i]);
@@ -937,11 +936,7 @@ pub fn ctc_greedy_emits(
 ) -> Result<(String, Option<f32>, Vec<crate::words::Emit>, usize)> {
     let (_, t, n) = probs.dims3()?;
     let (best, conf): (Vec<usize>, Vec<f32>) = match mask {
-        None => {
-            let best = probs.argmax(D::Minus1)?.flatten_all()?.to_vec1::<u32>()?;
-            let conf = probs.max(D::Minus1)?.flatten_all()?.to_vec1::<f32>()?;
-            (best.into_iter().map(|k| k as usize).collect(), conf)
-        }
+        None => crate::best::per_row(probs)?,
         Some(mask) => {
             if mask.len() != n || !mask[0] {
                 return Err(candle_core::Error::Msg(format!(
@@ -1016,16 +1011,15 @@ pub fn ctc_greedy_spans(
     charset: &[String],
 ) -> Result<(String, Option<f32>, Vec<CharSpan>)> {
     let (_, t, _) = probs.dims3()?;
-    let best = probs.argmax(D::Minus1)?.flatten_all()?.to_vec1::<u32>()?;
-    let conf = probs.max(D::Minus1)?.flatten_all()?.to_vec1::<f32>()?;
+    let (best, conf) = crate::best::per_row(probs)?;
     let mut out = String::new();
     let mut spans = Vec::new();
     let (mut sum, mut kept) = (0f32, 0usize);
-    let mut prev = u32::MAX;
+    let mut prev = usize::MAX;
     for i in 0..t {
         let k = best[i];
         if k != 0 && k != prev {
-            if let Some(s) = charset.get(k as usize - 1) {
+            if let Some(s) = charset.get(k - 1) {
                 spans.push(CharSpan {
                     byte: out.len(),
                     x: (i as f32 + 0.5) / t as f32,
