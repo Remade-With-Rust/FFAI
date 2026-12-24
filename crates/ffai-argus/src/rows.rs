@@ -8,10 +8,9 @@ use ffai_core::fastmath;
 
 /// `o[i] = silu(gate[i]) * up[i]`.
 ///
-/// `fastmath::silu_mul_into` copies the gate into `o` and then walks `o` again in
-/// place. The AVX2 row reads both inputs and writes the product, once, with the
-/// same arithmetic and so the same bits. Without AVX2 and FMA the shared one
-/// runs; it has no NEON form either.
+/// One walk over the three rows, where `fastmath::silu_mul_into` copies the gate
+/// into `o` and then walks `o` again. Without AVX2 and FMA the shared one runs; it
+/// has no NEON form either.
 pub(crate) fn silu_mul(o: &mut [f32], gate: &[f32], up: &[f32]) {
     assert!(o.len() == gate.len() && gate.len() == up.len(), "rows of different lengths");
     #[cfg(target_arch = "x86_64")]
@@ -26,50 +25,51 @@ pub(crate) fn silu_mul(o: &mut [f32], gate: &[f32], up: &[f32]) {
     fastmath::silu_mul_into(o, gate, up);
 }
 
+/// `o[i] = gelu_tanh(x[i] + bias[i])`, and `fastmath::gelu_tanh_bias_into` without
+/// AVX2 and FMA.
+pub(crate) fn gelu_plus(o: &mut [f32], x: &[f32], bias: &[f32]) {
+    assert!(o.len() == x.len() && x.len() == bias.len(), "rows of different lengths");
+    #[cfg(target_arch = "x86_64")]
+    if crate::kern::have_fma() {
+        // SAFETY: AVX2 and FMA are there, the lengths are equal.
+        #[allow(unsafe_code)]
+        unsafe {
+            gelu_plus_avx2(o, x, bias);
+        }
+        return;
+    }
+    fastmath::gelu_tanh_bias_into(o, x, bias);
+}
+
+/// `silu(x) = x / (1 + 2^(-x * log2(e)))`.
+///
 /// # Safety
 /// AVX2 and FMA; three slices of one length.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(unsafe_code)]
 unsafe fn silu_mul_avx2(o: &mut [f32], gate: &[f32], up: &[f32]) {
-    use std::arch::x86_64::{
-        _mm256_add_epi32, _mm256_add_ps, _mm256_castsi256_ps, _mm256_cvtps_epi32, _mm256_div_ps, _mm256_fmadd_ps,
-        _mm256_loadu_ps, _mm256_max_ps, _mm256_min_ps, _mm256_mul_ps, _mm256_set1_epi32, _mm256_set1_ps,
-        _mm256_slli_epi32, _mm256_storeu_ps, _mm256_sub_ps,
-    };
-    const L1: f32 = std::f32::consts::LN_2;
-    const L2: f32 = L1 * L1 / 2.0;
-    const L3: f32 = L1 * L1 * L1 / 6.0;
-    const L4: f32 = L1 * L1 * L1 * L1 / 24.0;
-    const L5: f32 = L1 * L1 * L1 * L1 * L1 / 120.0;
-    // Adding this leaves a float's nearest whole number in its low bits.
-    let magic = _mm256_set1_ps(12_582_912.0);
-    let one = _mm256_set1_ps(1.0);
-    let nlog2e = _mm256_set1_ps(-std::f32::consts::LOG2_E);
-    let (lo, hi) = (_mm256_set1_ps(-125.0), _mm256_set1_ps(125.0));
-    let (c1, c2, c3) = (_mm256_set1_ps(L1), _mm256_set1_ps(L2), _mm256_set1_ps(L3));
-    let (c4, c5) = (_mm256_set1_ps(L4), _mm256_set1_ps(L5));
-    let bias = _mm256_set1_epi32(127);
+    use std::arch::x86_64::{_mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_storeu_ps};
+    let exp = Exp::new();
+    let hi = _mm256_set1_ps(125.0);
+    let by = _mm256_set1_ps(-std::f32::consts::LOG2_E);
+    macro_rules! vector {
+        ($i:expr) => {
+            let x = _mm256_loadu_ps(gate.as_ptr().add(8 * $i));
+            let y = exp.gated(x, _mm256_mul_ps(x, by), hi);
+            let y = _mm256_mul_ps(y, _mm256_loadu_ps(up.as_ptr().add(8 * $i)));
+            _mm256_storeu_ps(o.as_mut_ptr().add(8 * $i), y);
+        };
+    }
     let whole = o.len() / 8;
-    for i in 0..whole {
-        // SAFETY: `8 * i + 8 <= len` of all three.
-        unsafe {
-            let x = _mm256_loadu_ps(gate.as_ptr().add(8 * i));
-            let u = _mm256_loadu_ps(up.as_ptr().add(8 * i));
-            // `exp(-x)` as `2^(-x * log2(e))`: the whole part to the exponent,
-            // the rest to a polynomial.
-            let t = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(x, nlog2e), lo), hi);
-            let r = _mm256_sub_ps(_mm256_add_ps(t, magic), magic);
-            let f = _mm256_sub_ps(t, r);
-            let p = _mm256_fmadd_ps(f, c5, c4);
-            let p = _mm256_fmadd_ps(f, p, c3);
-            let p = _mm256_fmadd_ps(f, p, c2);
-            let p = _mm256_fmadd_ps(f, p, c1);
-            let p = _mm256_fmadd_ps(f, p, one);
-            let e = _mm256_slli_epi32::<23>(_mm256_add_epi32(_mm256_cvtps_epi32(r), bias));
-            let e = _mm256_mul_ps(p, _mm256_castsi256_ps(e));
-            let y = _mm256_div_ps(x, _mm256_add_ps(one, e));
-            _mm256_storeu_ps(o.as_mut_ptr().add(8 * i), _mm256_mul_ps(y, u));
+    // SAFETY: vectors `[0, whole)` of all three.
+    unsafe {
+        for i in 0..whole / 2 {
+            vector!(2 * i);
+            vector!(2 * i + 1);
+        }
+        if whole % 2 == 1 {
+            vector!(whole - 1);
         }
     }
     for i in 8 * whole..o.len() {
@@ -77,8 +77,47 @@ unsafe fn silu_mul_avx2(o: &mut [f32], gate: &[f32], up: &[f32]) {
     }
 }
 
-/// The two walks of a softmax row, `max` and `exp(x - max)` with its sum, with
-/// their constants held for a whole block of rows.
+/// `gelu(x) = x / (1 + exp(-2 z))`, `z = sqrt(2/pi) * x * (1 + 0.044715 x^2)`. The
+/// constant factors are folded into the two of `x * (a + b x^2)`.
+///
+/// # Safety
+/// AVX2 and FMA; three slices of one length.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(unsafe_code)]
+unsafe fn gelu_plus_avx2(o: &mut [f32], x: &[f32], bias: &[f32]) {
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_storeu_ps,
+    };
+    const A: f32 = -2.0 * std::f32::consts::LOG2_E * 0.797_884_56;
+    let exp = Exp::new();
+    let hi = _mm256_set1_ps(125.0);
+    let (a, b) = (_mm256_set1_ps(A), _mm256_set1_ps(A * 0.044_715));
+    macro_rules! vector {
+        ($i:expr) => {
+            let v = _mm256_add_ps(_mm256_loadu_ps(x.as_ptr().add(8 * $i)), _mm256_loadu_ps(bias.as_ptr().add(8 * $i)));
+            let t = _mm256_mul_ps(v, _mm256_fmadd_ps(_mm256_mul_ps(v, v), b, a));
+            _mm256_storeu_ps(o.as_mut_ptr().add(8 * $i), exp.gated(v, t, hi));
+        };
+    }
+    let whole = o.len() / 8;
+    // SAFETY: vectors `[0, whole)` of all three.
+    unsafe {
+        for i in 0..whole / 2 {
+            vector!(2 * i);
+            vector!(2 * i + 1);
+        }
+        if whole % 2 == 1 {
+            vector!(whole - 1);
+        }
+    }
+    for i in 8 * whole..o.len() {
+        o[i] = fastmath::gelu_tanh(x[i] + bias[i]);
+    }
+}
+
+/// `2^t` and its constants, and the two walks of a softmax row, `max` and
+/// `exp(x - max)` with its sum, for a whole block of rows.
 ///
 /// `fastmath::row_kernels` hands both out as functions: two calls a row, each
 /// with a dozen constants to load, eight lanes to add up through memory, and the
@@ -123,18 +162,15 @@ impl Exp {
     ///
     /// `(x - max) * log2(e)` is one fused step, and its whole part reaches the
     /// exponent from the low bits of `t + magic`: no conversion, no bias, no
-    /// second multiply. Adding `n << 23` to the bits of the polynomial is the
-    /// multiply by `2^n`, whose result is in range: the polynomial is over 0.7
-    /// and `n` at least -125.
+    /// second multiply ([`Exp::two_to`]).
     #[target_feature(enable = "avx2,fma")]
     #[inline]
     #[allow(unsafe_code)]
     pub(crate) fn softmax_row(&self, row: &mut [f32], live: usize) -> f32 {
         use std::arch::x86_64::{
-            _mm256_add_epi32, _mm256_add_ps, _mm256_and_ps, _mm256_blendv_ps, _mm256_castps_si256,
-            _mm256_castps256_ps128, _mm256_castsi256_ps, _mm256_extractf128_ps, _mm256_fmsub_ps, _mm256_loadu_ps,
-            _mm256_loadu_si256, _mm256_max_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_setzero_ps, _mm256_slli_epi32,
-            _mm256_storeu_ps, _mm256_sub_ps, _mm_add_ss, _mm_cvtss_f32, _mm_hadd_ps, _mm_max_ps, _mm_max_ss,
+            _mm256_add_ps, _mm256_and_ps, _mm256_blendv_ps, _mm256_castps256_ps128, _mm256_castsi256_ps,
+            _mm256_extractf128_ps, _mm256_fmsub_ps, _mm256_loadu_ps, _mm256_loadu_si256, _mm256_max_ps, _mm256_mul_ps,
+            _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps, _mm_add_ss, _mm_cvtss_f32, _mm_hadd_ps, _mm_max_ps, _mm_max_ss,
             _mm_movehdup_ps, _mm_movehl_ps,
         };
         const LANES: [i32; 16] = [-1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -175,14 +211,8 @@ impl Exp {
         // Rounded once for the whole row: a factor common to it, which the
         // division by the sum takes out again.
         let max = _mm256_mul_ps(max, self.log2e);
-        let exp = |x: Vector| {
-            // Only a lower clamp: no element is over the maximum.
-            let t = _mm256_max_ps(_mm256_fmsub_ps(x, self.log2e, max), self.lo);
-            let whole = _mm256_add_ps(t, self.magic);
-            let y = self.poly(_mm256_sub_ps(t, _mm256_sub_ps(whole, self.magic)));
-            let n = _mm256_slli_epi32::<23>(_mm256_castps_si256(whole));
-            _mm256_castsi256_ps(_mm256_add_epi32(_mm256_castps_si256(y), n))
-        };
+        // Only a lower clamp: no element is over the maximum.
+        let exp = |x: Vector| self.two_to(_mm256_max_ps(_mm256_fmsub_ps(x, self.log2e, max), self.lo));
         let mut acc = _mm256_setzero_ps();
         macro_rules! vector {
             ($i:expr) => {
@@ -213,6 +243,33 @@ impl Exp {
         let h = _mm_hadd_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps::<1>(acc));
         let h = _mm_hadd_ps(h, h);
         _mm_cvtss_f32(_mm_add_ss(h, _mm_movehdup_ps(h)))
+    }
+
+    /// `x / (1 + 2^t)`: SiLU and GELU, whichever `t` it is. `hi` is 125.
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    fn gated(&self, x: Vector, t: Vector, hi: Vector) -> Vector {
+        use std::arch::x86_64::{_mm256_add_ps, _mm256_div_ps, _mm256_max_ps, _mm256_min_ps};
+        let e = self.two_to(_mm256_min_ps(_mm256_max_ps(t, self.lo), hi));
+        _mm256_div_ps(x, _mm256_add_ps(self.c[0], e))
+    }
+
+    /// `2^t` for `t` in `[-125, 125]`.
+    ///
+    /// The whole part reaches the exponent from the low bits of `t + magic`: no
+    /// conversion, no bias, no second multiply. Adding `n << 23` to the bits of
+    /// the polynomial is the multiply by `2^n`, whose result is in range: the
+    /// polynomial is between 0.7 and 1.42.
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    fn two_to(&self, t: Vector) -> Vector {
+        use std::arch::x86_64::{
+            _mm256_add_epi32, _mm256_add_ps, _mm256_castps_si256, _mm256_castsi256_ps, _mm256_slli_epi32, _mm256_sub_ps,
+        };
+        let whole = _mm256_add_ps(t, self.magic);
+        let y = self.poly(_mm256_sub_ps(t, _mm256_sub_ps(whole, self.magic)));
+        let n = _mm256_slli_epi32::<23>(_mm256_castps_si256(whole));
+        _mm256_castsi256_ps(_mm256_add_epi32(_mm256_castps_si256(y), n))
     }
 
     /// `2^f` for `f` in `[-0.5, 0.5]`.
@@ -441,14 +498,26 @@ mod tests {
     }
 
     #[test]
-    fn silu_mul_is_the_shared_one_in_one_walk() {
-        for n in [0, 1, 7, 8, 9, 64, 1536, 1541] {
-            let (g, u) = (activations(n), activations(n + 11));
-            let (mut got, mut want) = (vec![9f32; n], vec![0f32; n]);
-            silu_mul(&mut got, &g, &u[11..]);
-            fastmath::silu_mul_into(&mut want, &g, &u[11..]);
-            for (i, (a, b)) in got.iter().zip(&want).enumerate() {
-                assert_eq!(a.to_bits(), b.to_bits(), "{n} long, element {i}: {a} for {b}");
+    fn silu_and_gelu_match_the_scalar_ones() {
+        for n in [0, 1, 7, 8, 9, 64, 1536, 1541, 3072] {
+            let (x, y) = (activations(n), activations(n + 11));
+            let y = &y[11..];
+            // Far below zero both are near zero, where only the size of the
+            // input says what is close.
+            let close = |got: f32, want: f32, x: f32, what: &str| {
+                let far = 8e-6 * want.abs().max(1e-3 * x.abs());
+                assert!((got - want).abs() <= far, "{what}, {n} long, at {x}: {got} for {want}");
+            };
+            let mut o = vec![9f32; n];
+            silu_mul(&mut o, &x, y);
+            for ((&o, &x), &y) in o.iter().zip(&x).zip(y) {
+                close(o, fastmath::silu(x) * y, x * y, "silu");
+            }
+            // A bias of the size the tower has.
+            let bias: Vec<f32> = y.iter().map(|y| y * 0.05).collect();
+            gelu_plus(&mut o, &x, &bias);
+            for ((&o, &x), &b) in o.iter().zip(&x).zip(&bias) {
+                close(o, fastmath::gelu_tanh(x + b), x + b, "gelu");
             }
         }
     }

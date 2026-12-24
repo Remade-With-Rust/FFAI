@@ -2341,10 +2341,10 @@ impl candle_core::CustomOp2 for GeluBiasOp {
                 unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<f32>(), n) };
             crate::cost::elementwise(n as u64, 1, 1);
             // ONE pass: `gelu(x + b)` with the sum kept in a register
-            // (`fastmath::gelu_tanh_bias_into`). The two-pass form stored
+            // ([`crate::rows::gelu_plus`]). The two-pass form stored
             // `x + b` into `o` and read it straight back for the GELU.
             let row = |(o, i): (&mut [f32], &[f32])| {
-                ffai_core::fastmath::gelu_tanh_bias_into(o, i, bias);
+                crate::rows::gelu_plus(o, i, bias);
             };
             if kernels_parallel() {
                 dst.par_chunks_mut(width).zip(x.par_chunks(width)).for_each(row);
