@@ -969,19 +969,44 @@ fn fill_taps(s: Taps, plane: &[f32], ev: &[f32], od: &[f32], block: &mut [std::m
     }
 }
 
+/// The even samples of every row, then the odd samples of every row: `rows`
+/// rows of `w.div_ceil(2)` floats and `rows` rows of `w / 2`.
+///
+/// One walk writes both halves. Two walks loaded every sample twice to throw
+/// half of it away each time. With an even width the rows of a half follow
+/// each other exactly as the pairs of the plane do, so the whole plane is one
+/// loop.
 fn deinterleave_rows(plane: &[f32], w: usize) -> Vec<f32> {
+    use std::mem::MaybeUninit;
+    let split = |src: &[f32], ev: &mut [MaybeUninit<f32>], od: &mut [MaybeUninit<f32>]| {
+        for ((pair, e), o) in src.chunks_exact(2).zip(ev).zip(od) {
+            e.write(pair[0]);
+            o.write(pair[1]);
+        }
+    };
     let (half_e, half_o) = (w.div_ceil(2), w / 2);
     let rows = plane.len() / w.max(1);
-    let mut out = Vec::with_capacity(rows * (half_e + half_o));
-    // Even samples of every row, then odd samples of every row.
-    for row in plane.chunks_exact(w) {
-        out.extend(row.chunks_exact(2).map(|p| p[0]));
-        if w % 2 == 1 {
-            out.push(row[w - 1]);
+    let n = rows * w;
+    let plane = &plane[..n];
+    let mut out: Vec<f32> = Vec::with_capacity(n);
+    let (ev, od) = out.spare_capacity_mut()[..n].split_at_mut(rows * half_e);
+    if half_e == half_o {
+        split(plane, ev, od);
+    } else {
+        for r in 0..rows {
+            let row = &plane[r * w..(r + 1) * w];
+            let ev = &mut ev[r * half_e..(r + 1) * half_e];
+            split(row, ev, &mut od[r * half_o..(r + 1) * half_o]);
+            ev[half_o].write(row[w - 1]);
         }
     }
-    for row in plane.chunks_exact(w) {
-        out.extend(row.chunks_exact(2).map(|p| p[1]));
+    // SAFETY: `n = rows * (half_e + half_o)`. With an even width the plane has
+    // `n / 2` pairs and both halves `n / 2` elements, so all are written;
+    // otherwise each row writes `half_o` pairs and its last even sample, which
+    // is element `half_o == half_e - 1`.
+    #[allow(unsafe_code)]
+    unsafe {
+        out.set_len(n);
     }
     out
 }
@@ -1189,6 +1214,34 @@ mod tests {
                     let got: Vec<f32> = got.iter().map(|v| unsafe { v.assume_init() }).collect();
                     assert_eq!(got, want, "{h}x{w} stride {stride}");
                 }
+            }
+        }
+    }
+
+    /// `deinterleave_rows` as two walks over the plane, one per half.
+    fn deinterleave_in_two_walks(plane: &[f32], w: usize) -> Vec<f32> {
+        let (half_e, half_o) = (w.div_ceil(2), w / 2);
+        let rows = plane.len() / w.max(1);
+        let mut out = Vec::with_capacity(rows * (half_e + half_o));
+        // Even samples of every row, then odd samples of every row.
+        for row in plane.chunks_exact(w) {
+            out.extend(row.chunks_exact(2).map(|p| p[0]));
+            if w % 2 == 1 {
+                out.push(row[w - 1]);
+            }
+        }
+        for row in plane.chunks_exact(w) {
+            out.extend(row.chunks_exact(2).map(|p| p[1]));
+        }
+        out
+    }
+
+    #[test]
+    fn one_walk_matches_two() {
+        for h in 0..=5usize {
+            for w in 1..=35usize {
+                let plane: Vec<f32> = (0..h * w).map(|i| i as f32 - 40.0).collect();
+                assert_eq!(deinterleave_rows(&plane, w), deinterleave_in_two_walks(&plane, w), "{h}x{w}");
             }
         }
     }
