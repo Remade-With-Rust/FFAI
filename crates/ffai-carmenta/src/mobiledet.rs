@@ -339,10 +339,9 @@ impl candle_core::CustomOp1 for RepEpilogue {
             candle_core::bail!("ffai-mobiledet-epilogue: bias length {} for {c} channels", self.bias.len())
         }
         let sixth = (1.0f64 / 6.0) as f32;
-        let mut out = vec![0f32; inp.len()];
         let plane = (h * w).max(1);
-        out.par_chunks_mut(plane).zip(inp.par_chunks(plane)).enumerate().for_each(
-            |(i, (o, x))| {
+        let pass = |out: &mut [std::mem::MaybeUninit<f32>]| {
+            out.par_chunks_mut(plane).zip(inp.par_chunks(plane)).enumerate().for_each(|(i, (o, x))| {
                 let bias = self.bias.get(i % c).copied();
                 match (bias, self.act) {
                     (b, Some((s, a))) => {
@@ -356,18 +355,24 @@ impl candle_core::CustomOp1 for RepEpilogue {
                             let t = if t < 0.0 { 0.0 } else { t };
                             let t = if t > 6.0 { 6.0 } else { t };
                             let hs = v * (t * sixth + 0.0);
-                            *o = hs * s + a;
+                            o.write(hs * s + a);
                         }
                     }
                     (Some(b), None) => {
                         for (o, &x) in o.iter_mut().zip(x) {
-                            *o = x + b;
+                            o.write(x + b);
                         }
                     }
-                    (None, None) => o.copy_from_slice(x),
+                    (None, None) => {
+                        o.write_copy_of_slice(x);
+                    }
                 }
-            },
-        );
+            });
+        };
+        // SAFETY: the output has the input's length, both are cut into the same
+        // planes, and every arm above writes the whole of its plane.
+        #[allow(unsafe_code)]
+        let out = unsafe { crate::uninit::vec_filled_by(inp.len(), pass) };
         Ok((candle_core::CpuStorage::F32(out), l.shape().clone()))
     }
 }
@@ -1313,6 +1318,30 @@ mod tests {
             }
         }
         assert!(blobs > 100, "only {blobs} blobs");
+    }
+
+    /// The one-pass epilogue against candle's chain of ops, in all four of its
+    /// forms: every element is written, with the same bits.
+    #[test]
+    fn rep_epilogue_matches_candle_chain() {
+        let d = Device::Cpu;
+        let x = (Tensor::randn(0f32, 1.0, (2, 5, 7, 19), &d).unwrap() * 4.0).unwrap();
+        let b = Tensor::randn(0f32, 1.0, 5, &d).unwrap();
+        for biased in [false, true] {
+            for act in [None, Some((1.25f64, -0.375f64))] {
+                let bias = if biased { b.to_vec1::<f32>().unwrap() } else { Vec::new() };
+                let got = x.apply_op1_no_bwd(&RepEpilogue { bias, act }).unwrap();
+                let mut want = x.clone();
+                if biased {
+                    want = want.broadcast_add(&b.reshape((1, 5, 1, 1)).unwrap()).unwrap();
+                }
+                if let Some((s, a)) = act {
+                    want = hardswish(&want).unwrap().affine(s, a).unwrap();
+                }
+                assert_eq!(got.dims(), want.dims());
+                assert_eq!(bits(&got), bits(&want), "bias {biased} act {act:?}");
+            }
+        }
     }
 
     /// The block scan finds what a cell-by-cell scan finds, from every start,

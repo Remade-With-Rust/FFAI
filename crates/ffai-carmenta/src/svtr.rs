@@ -180,10 +180,9 @@ impl candle_core::CustomOp1 for Epilogue {
         let at = |p: &[f32], ch: usize| if p.len() == 1 { p[0] } else { p[ch] };
         // Candle's `/ 6.0` is an affine with this multiplier.
         let sixth = (1.0f64 / 6.0) as f32;
-        let mut out = vec![0f32; inp.len()];
         let plane = (h * w).max(1);
-        out.par_chunks_mut(plane).zip(inp.par_chunks(plane)).enumerate().for_each(
-            |(i, (o, x))| {
+        let pass = |out: &mut [std::mem::MaybeUninit<f32>]| {
+            out.par_chunks_mut(plane).zip(inp.par_chunks(plane)).enumerate().for_each(|(i, (o, x))| {
                 let ch = i % c;
                 let (bias, s1, b1) = (at(&self.bias, ch), at(&self.s1, ch), at(&self.b1, ch));
                 let (s2, b2) = (at(&self.s2, ch), at(&self.b2, ch));
@@ -194,10 +193,14 @@ impl candle_core::CustomOp1 for Epilogue {
                     let t = if t < 0.0 { 0.0 } else { t };
                     let t = if t > 6.0 { 6.0 } else { t };
                     let v = (t * v) * sixth + 0.0;
-                    *o = v * s2 + b2;
+                    o.write(v * s2 + b2);
                 }
-            },
-        );
+            });
+        };
+        // SAFETY: the output has the input's length, both are cut into the same
+        // planes, and the loop writes every element of its plane.
+        #[allow(unsafe_code)]
+        let out = unsafe { crate::uninit::vec_filled_by(inp.len(), pass) };
         Ok((candle_core::CpuStorage::F32(out), l.shape().clone()))
     }
 }
@@ -859,7 +862,37 @@ pub fn load(path: &std::path::Path, device: &Device, n_class: usize) -> Result<S
 
 #[cfg(test)]
 mod tests {
-    use super::{ATTN_SCALE, HEAD_DIM, HEADS};
+    use super::{ATTN_SCALE, Epilogue, HEAD_DIM, HEADS, hardswish};
+    use candle_core::{Device, Tensor};
+
+    fn bits(t: &Tensor) -> Vec<u32> {
+        t.flatten_all().unwrap().to_vec1::<f32>().unwrap().iter().map(|v| v.to_bits()).collect()
+    }
+
+    /// The one-pass block epilogue against the eight ops it replaces, with
+    /// scalar and with per-channel affine blocks.
+    #[test]
+    fn epilogue_matches_candle_chain() {
+        let d = Device::Cpu;
+        let c = 6;
+        let x = (Tensor::randn(0f32, 1.0, (2, c, 3, 21), &d).unwrap() * 5.0).unwrap();
+        for n in [1, c] {
+            let p: Vec<Tensor> = [c, n, n, n, n]
+                .iter()
+                .map(|&len| Tensor::randn(0f32, 1.0, len, &d).unwrap())
+                .collect();
+            let v = |i: usize| p[i].to_vec1::<f32>().unwrap();
+            let r = |i: usize| p[i].reshape((1, p[i].elem_count(), 1, 1)).unwrap();
+            let op = Epilogue { bias: v(0), s1: v(1), b1: v(2), s2: v(3), b2: v(4) };
+            let got = x.apply_op1_no_bwd(&op).unwrap();
+            let y = x.broadcast_add(&r(0)).unwrap();
+            let y = y.broadcast_mul(&r(1)).unwrap().broadcast_add(&r(2)).unwrap();
+            let y = hardswish(&y).unwrap();
+            let want = y.broadcast_mul(&r(3)).unwrap().broadcast_add(&r(4)).unwrap();
+            assert_eq!(got.dims(), want.dims());
+            assert_eq!(bits(&got), bits(&want), "affine blocks of {n}");
+        }
+    }
 
     /// The check that `debug_assert!` could not perform.
     ///
