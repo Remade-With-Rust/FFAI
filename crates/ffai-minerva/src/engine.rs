@@ -1161,44 +1161,49 @@ pub(crate) fn top_k_ids(v: &[f32], k: usize) -> Vec<u32> {
         ids.sort_unstable_by(ord);
         return ids;
     }
-    // A max-heap on "worse": the root is the worst kept id.
+    // A max-heap on "worse": the root is the worst kept id. The first k ids fill it.
     let mut h: Vec<u32> = Vec::with_capacity(k);
-    let worse = |a: u32, b: u32| better(v, b, a);
-    for id in 0..n {
-        if h.len() < k {
-            h.push(id);
-            let mut i = h.len() - 1;
-            while i > 0 {
-                let p = (i - 1) / 2;
-                if worse(h[i], h[p]) {
-                    h.swap(i, p);
-                    i = p;
-                } else {
-                    break;
-                }
+    for id in (0..n).take(k) {
+        h.push(id);
+        let mut i = h.len() - 1;
+        while i > 0 {
+            let p = (i - 1) / 2;
+            if !better(v, h[p], h[i]) {
+                break;
             }
-        } else if better(v, id, h[0]) {
-            h[0] = id;
-            let mut i = 0;
-            loop {
-                let (l, r) = (2 * i + 1, 2 * i + 2);
-                let mut w = i;
-                if l < k && worse(h[l], h[w]) {
-                    w = l;
-                }
-                if r < k && worse(h[r], h[w]) {
-                    w = r;
-                }
-                if w == i {
-                    break;
-                }
-                h.swap(i, w);
-                i = w;
-            }
+            h.swap(i, p);
+            i = p;
+        }
+    }
+    // Ids only rise from here, so an id whose value equals the root's never enters: the test is
+    // the value alone, against the root's value held in a local.
+    let mut root = v[h[0] as usize];
+    for (id, x) in (0..n).zip(v).skip(k) {
+        if x.total_cmp(&root).is_gt() {
+            root = replace_root(v, &mut h, id);
         }
     }
     h.sort_unstable_by(ord);
     h
+}
+
+/// Put `id` in the heap's root's place, restore the heap, and return the new root's value.
+fn replace_root(v: &[f32], h: &mut [u32], id: u32) -> f32 {
+    h[0] = id;
+    let mut i = 0;
+    loop {
+        let mut w = i;
+        for c in [2 * i + 1, 2 * i + 2] {
+            if c < h.len() && better(v, h[w], h[c]) {
+                w = c;
+            }
+        }
+        if w == i {
+            return v[h[0] as usize];
+        }
+        h.swap(i, w);
+        i = w;
+    }
 }
 
 /// The `k` likeliest tokens with their probabilities (softmax in `f64` with `libm`, for
@@ -1404,6 +1409,44 @@ mod top_k_ids_tests {
         }
         let v = vec![1.0f32; 50];
         assert_eq!(top_k_ids(&v, 5), vec![0, 1, 2, 3, 4]);
+    }
+
+    /// Values an ordinary comparison gets wrong (NaN of both signs, both zeros, infinities) at
+    /// every place of a scan: the order is `total_cmp`'s, lowest id first on a tie.
+    #[test]
+    fn nan_zeros_and_infinities_order_as_select_does() {
+        let odd = [
+            f32::NAN,
+            -f32::NAN,
+            0.0,
+            -0.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        // Rising, falling and constant backgrounds: many, few and no replacements of the root.
+        for (seed, step) in [(1u64, 0.01f32), (2, -0.01), (3, 0.0)] {
+            for n in [33, 64, 65, 130, 200] {
+                for shift in 0..odd.len() {
+                    let mut v: Vec<f32> = logits(n, seed).iter().map(|x| x * 0.001).collect();
+                    for (i, x) in v.iter_mut().enumerate() {
+                        #[expect(clippy::cast_precision_loss, reason = "test data")]
+                        let bg = step * i as f32;
+                        *x += bg;
+                        if i % 7 == shift {
+                            *x = odd[(i / 7 + shift) % odd.len()];
+                        }
+                    }
+                    for k in [1, 2, 3, 8, 32] {
+                        assert_eq!(top_k_ids(&v, k), by_select(&v, k), "n {n} k {k}");
+                    }
+                    // The signed zeros and NaNs alone, so the root itself is one of them.
+                    let v: Vec<f32> = (0..n).map(|i| odd[(i * 5 + shift) % 4]).collect();
+                    for k in [1, 2, 3, 8, 32] {
+                        assert_eq!(top_k_ids(&v, k), by_select(&v, k), "odd n {n} k {k}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
