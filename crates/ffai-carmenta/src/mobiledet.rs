@@ -573,6 +573,72 @@ fn env_f32(key: &str, default: f32) -> f32 {
     std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
+/// Clears the 8-connected blob that contains `start` out of `mask` and records
+/// the first and last column it reaches in each row it covers, `rows[0]` being
+/// `start`'s own row.
+///
+/// `start` must be the blob's first pixel in raster order, which is what a
+/// raster scan finds: then no pixel of the blob lies above it, and because a
+/// step moves down one row at most, a new row is always the next one.
+///
+/// 8-connectivity, matching `cv2.findContours`' notion of a foreground blob;
+/// 4-connectivity splits diagonal strokes into separate words.
+fn take_blob(
+    mask: &mut [bool],
+    w: usize,
+    h: usize,
+    start: usize,
+    stack: &mut Vec<usize>,
+    rows: &mut Vec<(u32, u32)>,
+) {
+    rows.clear();
+    let top = start / w;
+    stack.push(start);
+    mask[start] = false;
+    while let Some(i) = stack.pop() {
+        let (x, y) = (i % w, i / w);
+        if let Some((first, last)) = rows.get_mut(y - top) {
+            *first = (*first).min(x as u32);
+            *last = (*last).max(x as u32);
+        } else {
+            rows.push((x as u32, x as u32));
+        }
+        for dy in -1i32..=1 {
+            for dx in -1i32..=1 {
+                let (nx, ny) = (x as i32 + dx, y as i32 + dy);
+                if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                    continue;
+                }
+                let j = ny as usize * w + nx as usize;
+                if mask[j] {
+                    mask[j] = false;
+                    stack.push(j);
+                }
+            }
+        }
+    }
+}
+
+/// The end pixels of every row of a blob, for [`convex_hull`].
+///
+/// They are all the hull can use. A pixel strictly between two others of its
+/// row is not a vertex, and the hull starts at the leftmost pixel, topmost
+/// first, which ends its row too. So the hull of these is the hull of the
+/// whole blob, vertex for vertex, and it sorts two points a row instead of
+/// every pixel. (The cross products are exact on both sides: map coordinates
+/// are integers below 4096.)
+fn row_ends(rows: &[(u32, u32)], top: usize) -> Vec<(f32, f32)> {
+    let mut p = Vec::with_capacity(rows.len() * 2);
+    for (i, &(first, last)) in rows.iter().enumerate() {
+        let y = (top + i) as f32;
+        p.push((first as f32, y));
+        if last != first {
+            p.push((last as f32, y));
+        }
+    }
+    p
+}
+
 /// Andrew's monotone chain, counter-clockwise, no collinear points.
 fn convex_hull(mut p: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
     if p.len() < 3 {
@@ -797,34 +863,15 @@ pub fn skew_degrees(prob: &[f32], w: usize, h: usize, sx: f32, sy: f32) -> Optio
     let bin_thr = env_f32("FFAI_DB_BIN", BIN_THRESHOLD);
     let mut mask: Vec<bool> = prob.iter().map(|&p| p > bin_thr).collect();
     let mut stack = Vec::new();
-    let mut pts: Vec<(f32, f32)> = Vec::new();
+    let mut rows: Vec<(u32, u32)> = Vec::new();
     // (angle in degrees, weight = long side in map pixels)
     let mut votes: Vec<(f32, f32)> = Vec::new();
     for start in 0..w * h {
         if !mask[start] {
             continue;
         }
-        pts.clear();
-        stack.push(start);
-        mask[start] = false;
-        while let Some(i) = stack.pop() {
-            let (x, y) = (i % w, i / w);
-            pts.push((x as f32, y as f32));
-            for dy in -1i32..=1 {
-                for dx in -1i32..=1 {
-                    let (nx, ny) = (x as i32 + dx, y as i32 + dy);
-                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
-                        continue;
-                    }
-                    let j = ny as usize * w + nx as usize;
-                    if mask[j] {
-                        mask[j] = false;
-                        stack.push(j);
-                    }
-                }
-            }
-        }
-        let Some(rect) = min_area_rect(&convex_hull(pts.clone())) else { continue };
+        take_blob(&mut mask, w, h, start, &mut stack, &mut rows);
+        let Some(rect) = min_area_rect(&convex_hull(row_ends(&rows, start / w))) else { continue };
         let (rw, rh) = rect.dims();
         let (long, short) = (rw.max(rh), rw.min(rh));
         if short < MIN_SIDE || long < SKEW_MIN_ASPECT * short {
@@ -900,36 +947,15 @@ pub fn boxes_from_probability(
     let mut mask: Vec<bool> = prob.iter().map(|&p| p > bin_thr).collect();
     let mut out = Vec::new();
     let mut stack = Vec::new();
-    let mut pts: Vec<(f32, f32)> = Vec::new();
+    let mut rows: Vec<(u32, u32)> = Vec::new();
 
     for start in 0..w * h {
         if !mask[start] {
             continue;
         }
-        // 8-connectivity, matching cv2.findContours' notion of a foreground
-        // blob; 4-connectivity splits diagonal strokes into separate words.
-        pts.clear();
-        stack.push(start);
-        mask[start] = false;
-        while let Some(i) = stack.pop() {
-            let (x, y) = (i % w, i / w);
-            pts.push((x as f32, y as f32));
-            for dy in -1i32..=1 {
-                for dx in -1i32..=1 {
-                    let (nx, ny) = (x as i32 + dx, y as i32 + dy);
-                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
-                        continue;
-                    }
-                    let j = ny as usize * w + nx as usize;
-                    if mask[j] {
-                        mask[j] = false;
-                        stack.push(j);
-                    }
-                }
-            }
-        }
+        take_blob(&mut mask, w, h, start, &mut stack, &mut rows);
 
-        let Some(rect) = min_area_rect(&convex_hull(pts.clone())) else { continue };
+        let Some(rect) = min_area_rect(&convex_hull(row_ends(&rows, start / w))) else { continue };
         let (rw, rh) = rect.dims();
         if rw.min(rh) < MIN_SIDE {
             continue;
@@ -1097,6 +1123,44 @@ mod tests {
             assert_eq!(got.dims(), want.dims());
             assert_eq!(bits(&got), bits(&want), "{n} {oc} {kh}x{kw} {h}x{w}");
         }
+    }
+
+    /// The hull of the row ends is the hull of the whole blob, vertex for
+    /// vertex and in the same order, on blobs of every shape from one pixel up.
+    #[test]
+    fn row_ends_give_the_whole_blobs_hull() {
+        let (w, h) = (41usize, 29usize);
+        let mut seed = 0x2545_F491u32;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut blobs = 0;
+        for density in [6u32, 25, 40, 50, 70, 100] {
+            for _ in 0..6 {
+                let mut mask: Vec<bool> = (0..w * h).map(|_| rnd() % 100 < density).collect();
+                for start in 0..w * h {
+                    if !mask[start] {
+                        continue;
+                    }
+                    let before = mask.clone();
+                    let (mut stack, mut rows) = (Vec::new(), Vec::new());
+                    take_blob(&mut mask, w, h, start, &mut stack, &mut rows);
+                    // Every pixel the fill took, in raster order.
+                    let all: Vec<(f32, f32)> = (0..w * h)
+                        .filter(|&i| before[i] && !mask[i])
+                        .map(|i| ((i % w) as f32, (i / w) as f32))
+                        .collect();
+                    assert!(!all.is_empty() && stack.is_empty());
+                    assert_eq!(convex_hull(row_ends(&rows, start / w)), convex_hull(all));
+                    blobs += 1;
+                }
+                assert!(mask.iter().all(|&m| !m));
+            }
+        }
+        assert!(blobs > 100, "only {blobs} blobs");
     }
 
     /// The matmul form against candle's own transposed convolution.
