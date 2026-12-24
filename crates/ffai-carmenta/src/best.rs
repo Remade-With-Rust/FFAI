@@ -108,7 +108,11 @@ fn of_row_avx2(row: &[f32]) -> (usize, f32) {
     // one, which nothing replaces.
     let mut at = 0;
     for block in blocks {
-        if block.iter().fold(false, |hit, &x| hit | (x == max)) {
+        // `|` on purpose: with `||` each comparison waits for the ones before
+        // it; like this all 32 are made, and can be made in lanes.
+        #[allow(clippy::needless_bitwise_bool)]
+        let found = block.iter().fold(false, |hit, &x| hit | (x == max));
+        if found {
             break;
         }
         at += 32;

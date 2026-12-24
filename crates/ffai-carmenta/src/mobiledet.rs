@@ -771,7 +771,7 @@ impl Mask {
     /// Marks the cells of a `w`-wide map that are above `threshold`.
     fn above(prob: &[f32], w: usize, threshold: f32) -> Self {
         let stride = w + 2;
-        let rows = if w == 0 { 0 } else { prob.len() / w };
+        let rows = prob.len().checked_div(w).unwrap_or(0);
         // One byte of slack, so that the four-byte read of a neighbour row in
         // `take_blob` stays inside for the last pixel of the map too.
         let mut cells = vec![0u8; (rows + 2) * stride + 1];
@@ -838,7 +838,11 @@ impl Mask {
             for (i, left) in [at - stride - 1, at - 1, at + stride - 1].into_iter().enumerate() {
                 let near: &mut [u8; 4] =
                     (&mut cells[left..left + 4]).try_into().expect("four bytes");
-                if u32::from_le_bytes(*near) & 0x00FF_FFFF == 0 {
+                // The mask is the three cells, which a count of trailing zeros
+                // would say less plainly.
+                #[allow(clippy::verbose_bit_mask)]
+                let clear = u32::from_le_bytes(*near) & 0x00FF_FFFF == 0;
+                if clear {
                     continue;
                 }
                 for (k, c) in near[..3].iter_mut().enumerate() {
