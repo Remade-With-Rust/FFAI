@@ -250,31 +250,58 @@ impl candle_core::CustomOp1 for Epilogue {
             candle_core::bail!("ffai-svtr-epilogue: parameter length is neither 1 nor {c}")
         }
         let at = |p: &[f32], ch: usize| if p.len() == 1 { p[0] } else { p[ch] };
-        // Candle's `/ 6.0` is an affine with this multiplier.
-        let sixth = (1.0f64 / 6.0) as f32;
         let plane = (h * w).max(1);
+        #[cfg(target_arch = "x86_64")]
+        let avx2 = std::arch::is_x86_feature_detected!("avx2");
         let pass = |out: &mut [std::mem::MaybeUninit<f32>]| {
             out.par_chunks_mut(plane).zip(inp.par_chunks(plane)).enumerate().for_each(|(i, (o, x))| {
-                let ch = i % c;
-                let (bias, s1, b1) = (at(&self.bias, ch), at(&self.s1, ch), at(&self.b1, ch));
-                let (s2, b2) = (at(&self.s2, ch), at(&self.b2, ch));
-                for (o, &x) in o.iter_mut().zip(x) {
-                    let v = x + bias;
-                    let v = v * s1 + b1;
-                    let t = v * 1.0 + 3.0;
-                    let t = if t < 0.0 { 0.0 } else { t };
-                    let t = if t > 6.0 { 6.0 } else { t };
-                    let v = (t * v) * sixth + 0.0;
-                    o.write(v * s2 + b2);
+                let p = [&self.bias, &self.s1, &self.b1, &self.s2, &self.b2].map(|p| at(p, i % c));
+                #[cfg(target_arch = "x86_64")]
+                if avx2 {
+                    // SAFETY: AVX2 was detected above.
+                    #[allow(unsafe_code)]
+                    unsafe { epilogue_plane_avx2(p, x, o) };
+                    return;
                 }
+                epilogue_plane(p, x, o);
             });
         };
         // SAFETY: the output has the input's length, both are cut into the same
-        // planes, and the loop writes every element of its plane.
+        // planes, and `epilogue_plane` writes every element of its plane.
         #[allow(unsafe_code)]
         let out = unsafe { crate::uninit::vec_filled_by(inp.len(), pass) };
         Ok((candle_core::CpuStorage::F32(out), l.shape().clone()))
     }
+}
+
+/// One plane of [`Epilogue`], its parameters in the order of the fields. `out`
+/// is as long as `x` and all of it is written.
+#[inline(always)]
+fn epilogue_plane(
+    [bias, s1, b1, s2, b2]: [f32; 5],
+    x: &[f32],
+    out: &mut [std::mem::MaybeUninit<f32>],
+) {
+    // Candle's `/ 6.0` is an affine with this multiplier.
+    let sixth = (1.0f64 / 6.0) as f32;
+    for (o, &x) in out.iter_mut().zip(x) {
+        let v = x + bias;
+        let v = v * s1 + b1;
+        let t = v * 1.0 + 3.0;
+        let t = if t < 0.0 { 0.0 } else { t };
+        let t = if t > 6.0 { 6.0 } else { t };
+        let v = (t * v) * sixth + 0.0;
+        o.write(v * s2 + b2);
+    }
+}
+
+/// The same loop compiled for eight lanes. FMA stays off, and Rust fuses
+/// nothing by itself, so every operation rounds as it does at the baseline and
+/// the bits cannot differ. aarch64 and wasm32 use their baseline lanes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn epilogue_plane_avx2(p: [f32; 5], x: &[f32], out: &mut [std::mem::MaybeUninit<f32>]) {
+    epilogue_plane(p, x, out);
 }
 
 /// A convolution of the recorded graph: weight, stride, padding and groups,
@@ -1048,7 +1075,7 @@ pub fn load(path: &std::path::Path, device: &Device, n_class: usize) -> Result<S
 mod tests {
     use super::{
         ATTN_SCALE, Blk, Epilogue, Graph, HEAD_DIM, HEADS, Se, Stage, Step, Svtr, backbone_spec,
-        hardswish, softmax_rows,
+        epilogue_plane, hardswish, softmax_rows,
     };
     use candle_core::{DType, Device, Result, Shape, Tensor};
     use candle_nn::VarBuilder;
@@ -1084,6 +1111,38 @@ mod tests {
             assert_eq!(got.dims(), want.dims());
             assert_eq!(bits(&got), bits(&want), "affine blocks of {n}");
             assert_eq!(bits(&op.chain(&x).unwrap()), bits(&want), "oracle chain, blocks of {n}");
+        }
+    }
+
+    /// The eight-lane build of the epilogue against the baseline one, over
+    /// every tail length, across both clamps, with signed zeros and a NaN.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn epilogue_plane_avx2_matches_scalar() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        for n in 0..70usize {
+            let x: Vec<f32> = (0..n)
+                .map(|i| match i {
+                    3 => -0.0,
+                    11 => f32::NAN,
+                    _ => ((i * 37 + n) % 101) as f32 * 0.17 - 8.0,
+                })
+                .collect();
+            for p in [[0.31f32, 1.25, -0.375, 0.8, 0.05], [0.0, 1.0, 0.0, 1.0, 0.0]] {
+                // SAFETY: both builds write all `n` elements, and AVX2 was
+                // detected above.
+                #[allow(unsafe_code)]
+                let (plain, wide) = unsafe {
+                    (
+                        crate::uninit::vec_filled_by(n, |o| epilogue_plane(p, &x, o)),
+                        crate::uninit::vec_filled_by(n, |o| super::epilogue_plane_avx2(p, &x, o)),
+                    )
+                };
+                let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&wide), bits(&plain), "{n} elements, {p:?}");
+            }
         }
     }
 

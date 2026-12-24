@@ -339,43 +339,78 @@ impl candle_core::CustomOp1 for RepEpilogue {
         if !self.bias.is_empty() && self.bias.len() != c {
             candle_core::bail!("ffai-mobiledet-epilogue: bias length {} for {c} channels", self.bias.len())
         }
-        let sixth = (1.0f64 / 6.0) as f32;
+        let act = self.act.map(|(s, a)| (s as f32, a as f32));
         let plane = (h * w).max(1);
+        #[cfg(target_arch = "x86_64")]
+        let avx2 = std::arch::is_x86_feature_detected!("avx2");
         let pass = |out: &mut [std::mem::MaybeUninit<f32>]| {
             out.par_chunks_mut(plane).zip(inp.par_chunks(plane)).enumerate().for_each(|(i, (o, x))| {
                 let bias = self.bias.get(i % c).copied();
-                match (bias, self.act) {
-                    (b, Some((s, a))) => {
-                        let (s, a) = (s as f32, a as f32);
-                        for (o, &x) in o.iter_mut().zip(x) {
-                            let v = match b {
-                                Some(b) => x + b,
-                                None => x,
-                            };
-                            let t = v * 1.0 + 3.0;
-                            let t = if t < 0.0 { 0.0 } else { t };
-                            let t = if t > 6.0 { 6.0 } else { t };
-                            let hs = v * (t * sixth + 0.0);
-                            o.write(hs * s + a);
-                        }
-                    }
-                    (Some(b), None) => {
-                        for (o, &x) in o.iter_mut().zip(x) {
-                            o.write(x + b);
-                        }
-                    }
-                    (None, None) => {
-                        o.write_copy_of_slice(x);
-                    }
+                #[cfg(target_arch = "x86_64")]
+                if avx2 {
+                    // SAFETY: AVX2 was detected above.
+                    #[allow(unsafe_code)]
+                    unsafe { rep_plane_avx2(bias, act, x, o) };
+                    return;
                 }
+                rep_plane(bias, act, x, o);
             });
         };
         // SAFETY: the output has the input's length, both are cut into the same
-        // planes, and every arm above writes the whole of its plane.
+        // planes, and `rep_plane` writes the whole of its plane.
         #[allow(unsafe_code)]
         let out = unsafe { crate::uninit::vec_filled_by(inp.len(), pass) };
         Ok((candle_core::CpuStorage::F32(out), l.shape().clone()))
     }
+}
+
+/// One plane of [`RepEpilogue`]. `out` is as long as `x` and all of it is
+/// written.
+#[inline(always)]
+fn rep_plane(
+    bias: Option<f32>,
+    act: Option<(f32, f32)>,
+    x: &[f32],
+    out: &mut [std::mem::MaybeUninit<f32>],
+) {
+    let sixth = (1.0f64 / 6.0) as f32;
+    match (bias, act) {
+        (b, Some((s, a))) => {
+            for (o, &x) in out.iter_mut().zip(x) {
+                let v = match b {
+                    Some(b) => x + b,
+                    None => x,
+                };
+                let t = v * 1.0 + 3.0;
+                let t = if t < 0.0 { 0.0 } else { t };
+                let t = if t > 6.0 { 6.0 } else { t };
+                let hs = v * (t * sixth + 0.0);
+                o.write(hs * s + a);
+            }
+        }
+        (Some(b), None) => {
+            for (o, &x) in out.iter_mut().zip(x) {
+                o.write(x + b);
+            }
+        }
+        (None, None) => {
+            out.write_copy_of_slice(x);
+        }
+    }
+}
+
+/// The same loop compiled for eight lanes. FMA stays off, and Rust fuses
+/// nothing by itself, so every operation rounds as it does at the baseline and
+/// the bits cannot differ. aarch64 and wasm32 use their baseline lanes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn rep_plane_avx2(
+    bias: Option<f32>,
+    act: Option<(f32, f32)>,
+    x: &[f32],
+    out: &mut [std::mem::MaybeUninit<f32>],
+) {
+    rep_plane(bias, act, x, out);
 }
 
 /// Squeeze-excitation: global average, two 1x1s with `ReLU` between, hardsigmoid,
@@ -1342,6 +1377,40 @@ mod tests {
                 }
                 assert_eq!(got.dims(), want.dims());
                 assert_eq!(bits(&got), bits(&want), "bias {biased} act {act:?}");
+            }
+        }
+    }
+
+    /// The eight-lane build of the epilogue against the baseline one, over
+    /// every tail length, across both clamps, with signed zeros and a NaN.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn rep_plane_avx2_matches_scalar() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        for n in 0..70usize {
+            let x: Vec<f32> = (0..n)
+                .map(|i| match i {
+                    3 => -0.0,
+                    11 => f32::NAN,
+                    _ => ((i * 37 + n) % 101) as f32 * 0.17 - 8.0,
+                })
+                .collect();
+            for bias in [None, Some(0.31f32)] {
+                for act in [None, Some((1.25f32, -0.375f32))] {
+                    // SAFETY: both builds write all `n` elements, and AVX2 was
+                    // detected above.
+                    #[allow(unsafe_code)]
+                    let (plain, wide) = unsafe {
+                        (
+                            crate::uninit::vec_filled_by(n, |o| rep_plane(bias, act, &x, o)),
+                            crate::uninit::vec_filled_by(n, |o| rep_plane_avx2(bias, act, &x, o)),
+                        )
+                    };
+                    let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                    assert_eq!(bits(&wide), bits(&plain), "{n} elements, {bias:?} {act:?}");
+                }
             }
         }
     }
