@@ -219,6 +219,16 @@ pub fn letterbox_with(
         let line = &image.data[yy * row_bytes..(yy + 1) * row_bytes];
         let (mut at, stride) = (first * channels + src_c, step * channels);
         assert!(at + dst.len().saturating_sub(1) * stride < line.len(), "letterbox: columns outside the row");
+        #[cfg(target_arch = "x86_64")]
+        let dst = if stride < 16 && crate::silu::avx2_enabled() {
+            // SAFETY: `avx2_enabled()` verified AVX2 at runtime.
+            #[allow(unsafe_code)]
+            let done = unsafe { read_bytes_avx2(line, at, stride, dst) };
+            at += done * stride;
+            &mut dst[done..]
+        } else {
+            dst
+        };
         for d in dst.iter_mut() {
             // SAFETY: `at` runs from its first value in steps of `stride`, one
             // per element of `dst`; the last one was checked just above.
@@ -315,6 +325,68 @@ pub fn letterbox_with(
         orig_height: image.height,
     };
     Ok((tensor, lb))
+}
+
+/// `dst[i] = line[at + i * stride] / 255`, eight samples at a time, for as
+/// many as whole vectors read inside `line`; returns how many that was.
+///
+/// Sixteen bytes hold four samples up to a stride of 5 and two samples up to
+/// 15, so a vector takes one shuffle of two such loads, or two of four. The
+/// shuffle leaves each byte alone in a 32-bit lane; the conversion is exact
+/// and the packed division rounds as `f32::from(v) / 255.0` does.
+///
+/// aarch64 and wasm32 read through the table.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+fn read_bytes_avx2(line: &[u8], at: usize, stride: usize, dst: &mut [f32]) -> usize {
+    #[allow(clippy::wildcard_imports)]
+    use std::arch::x86_64::*;
+
+    /// A shuffle that puts byte `from[j]` of each half into its lane `j`.
+    #[target_feature(enable = "avx2")]
+    fn lanes(from: [usize; 4]) -> __m256i {
+        let mut m = [0x80u8; 16];
+        for (j, &b) in from.iter().enumerate() {
+            m[4 * j] = b as u8;
+        }
+        // SAFETY: `m` is 16 bytes.
+        _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(m.as_ptr().cast()) })
+    }
+
+    assert!(stride < 16, "letterbox: stride {stride}");
+    let near = 3 * stride < 16;
+    // 0x80 clears a lane, which the other shuffle then fills.
+    let (low, high) = if near {
+        (lanes([0, stride, 2 * stride, 3 * stride]), _mm256_setzero_si256())
+    } else {
+        (lanes([0, stride, 0x80, 0x80]), lanes([0x80, 0x80, 0, stride]))
+    };
+    // Where the last load of a vector ends, from its first sample.
+    let reach = if near { 4 * stride + 16 } else { 6 * stride + 16 };
+    let full = _mm256_set1_ps(255.0);
+    let mut i = 0;
+    while i + 8 <= dst.len() && at + i * stride + reach <= line.len() {
+        // SAFETY: the highest offset passed is `reach - 16`, so every load
+        // ends inside `line`; the store ends at `i + 8 <= dst.len()`.
+        unsafe {
+            let first = line.as_ptr().add(at + i * stride);
+            let pair = |a: usize, b: usize| {
+                _mm256_set_m128i(_mm_loadu_si128(first.add(b).cast()), _mm_loadu_si128(first.add(a).cast()))
+            };
+            let v = if near {
+                _mm256_shuffle_epi8(pair(0, 4 * stride), low)
+            } else {
+                _mm256_or_si256(
+                    _mm256_shuffle_epi8(pair(0, 4 * stride), low),
+                    _mm256_shuffle_epi8(pair(2 * stride, 6 * stride), high),
+                )
+            };
+            _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_div_ps(_mm256_cvtepi32_ps(v), full));
+        }
+        i += 8;
+    }
+    i
 }
 
 #[cfg(test)]
@@ -416,6 +488,47 @@ mod tests {
             }
         }
         out
+    }
+
+    /// All 256 bytes at every stride a pixel format and an exact reduction
+    /// give, rows of every length modulo a vector, rows that end at the last
+    /// sample: the quotient of the plain expression, and only whole vectors.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn read_bytes_avx2_matches_scalar() {
+        if !crate::silu_avx2::available() {
+            return;
+        }
+        for stride in 0..16usize {
+            for at in [0usize, 1, 2] {
+                for n in [0usize, 7, 8, 9, 31, 256, 300] {
+                    let line: Vec<u8> = (0..at + n.max(1) * stride + 1).map(|i| (i * 167 + i / 256) as u8).collect();
+                    let mut got = vec![f32::NAN; n];
+                    // SAFETY: AVX2 checked above.
+                    #[allow(unsafe_code)]
+                    let done = unsafe { read_bytes_avx2(&line, at, stride, &mut got) };
+                    assert!(done % 8 == 0 && done <= n, "stride {stride} n {n}: {done}");
+                    assert!(n < 256 || stride == 0 || done >= n - 24, "stride {stride} n {n}: only {done}");
+                    for (i, v) in got.iter().enumerate() {
+                        if i < done {
+                            let want = f32::from(line[at + i * stride]) / 255.0;
+                            assert_eq!(v.to_bits(), want.to_bits(), "stride {stride} at {at} n {n} element {i}");
+                        } else {
+                            assert!(v.is_nan(), "stride {stride} n {n}: element {i} written, {done} reported");
+                        }
+                    }
+                }
+            }
+        }
+        let all: Vec<u8> = (0..=255u8).chain([0; 32]).collect();
+        let mut got = vec![0f32; 256];
+        // SAFETY: AVX2 checked above.
+        #[allow(unsafe_code)]
+        let done = unsafe { read_bytes_avx2(&all, 0, 1, &mut got) };
+        assert_eq!(done, 256);
+        for (v, g) in (0..=255u8).zip(&got) {
+            assert_eq!(g.to_bits(), (f32::from(v) / 255.0).to_bits(), "byte {v}");
+        }
     }
 
     /// Every shortcut against the plain formula, to the bit: scale 1 and exact
