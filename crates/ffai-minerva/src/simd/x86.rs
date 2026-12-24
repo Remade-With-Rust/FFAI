@@ -474,7 +474,7 @@ pub(super) unsafe fn gemv_vnni(codes: &[u8], a: &[i8], a_sum: i32, y: &mut [i32]
 }
 
 /// # Safety
-/// AVX2 + AVX-VNNI; as [`gemm_tile_avx2`].
+/// AVX2 + AVX-VNNI; as [`gemm_tile_ssse3`].
 #[target_feature(enable = "avx2,avxvnni")]
 #[inline]
 unsafe fn gemm_tile_vnni<const T: usize>(
@@ -515,55 +515,70 @@ unsafe fn gemm_tile_vnni<const T: usize>(
 /// load-bound). 2 x 4 holds 8 accumulators, 2 code and 2 unpacked vectors, one activation and
 /// the mask in 16 `ymm`.
 ///
+/// Runs down `pairs` pairs of rows: pair `p`'s two rows of tokens go to `y + 2pm` and
+/// `y + (2p + 1)m`.
+///
 /// # Safety
-/// AVX2 + AVX-VNNI; `r0`, `r1` readable for `cols / 4` bytes, `a` for `T` tokens of `cols`.
+/// AVX2 + AVX-VNNI; `codes` readable for `2 pairs` rows of `cols / 4` bytes, `a` for `T` tokens
+/// of `cols`; `y + rm .. y + rm + T` writable for every row `r`.
 #[target_feature(enable = "avx2,avxvnni")]
-#[inline]
 unsafe fn gemm_tile_vnni_2r<const T: usize>(
-    r0: *const u8,
-    r1: *const u8,
+    codes: *const u8,
+    pairs: usize,
     a: *const i8,
     cols: usize,
-    o0: &mut [i32],
-    o1: &mut [i32],
+    m: usize,
+    y: *mut i32,
 ) {
     let mask = _mm256_set1_epi8(3);
-    let mut acc0 = [_mm256_setzero_si256(); T];
-    let mut acc1 = [_mm256_setzero_si256(); T];
-    for b in 0..cols / 128 {
-        // SAFETY: block `b` is inside both rows and inside every token's activations.
-        unsafe {
-            let c0 = _mm256_loadu_si256(r0.add(b * 32).cast());
-            let c1 = _mm256_loadu_si256(r1.add(b * 32).cast());
-            macro_rules! group {
-                ($sh:literal, $g:literal) => {
-                    let q0 = _mm256_and_si256(_mm256_srli_epi16::<$sh>(c0), mask);
-                    let q1 = _mm256_and_si256(_mm256_srli_epi16::<$sh>(c1), mask);
-                    for t in 0..T {
-                        let v = _mm256_loadu_si256(a.add(t * cols + b * 128 + $g * 32).cast());
-                        acc0[t] = _mm256_dpbusd_avx_epi32(acc0[t], q0, v);
-                        acc1[t] = _mm256_dpbusd_avx_epi32(acc1[t], q1, v);
-                    }
-                };
-            }
-            group!(6, 0);
-            group!(4, 1);
-            group!(2, 2);
-            group!(0, 3);
-        }
-    }
     let h = |v: __m256i| {
         hsum_epi32(_mm_add_epi32(
             _mm256_castsi256_si128(v),
             _mm256_extracti128_si256::<1>(v),
         ))
     };
-    for t in 0..T {
-        o0[t] = h(acc0[t]);
-        o1[t] = h(acc1[t]);
+    for p in 0..pairs {
+        // SAFETY: both rows and both outputs are inside what the caller vouches for.
+        let (r0, r1, o0, o1) = unsafe {
+            let (r0, o0) = (codes.add(2 * p * (cols / 4)), y.add(2 * p * m));
+            (r0, r0.add(cols / 4), o0, o0.add(m))
+        };
+        let mut acc0 = [_mm256_setzero_si256(); T];
+        let mut acc1 = [_mm256_setzero_si256(); T];
+        for b in 0..cols / 128 {
+            // SAFETY: block `b` is inside both rows and inside every token's activations.
+            unsafe {
+                let c0 = _mm256_loadu_si256(r0.add(b * 32).cast());
+                let c1 = _mm256_loadu_si256(r1.add(b * 32).cast());
+                macro_rules! group {
+                    ($sh:literal, $g:literal) => {
+                        let q0 = _mm256_and_si256(_mm256_srli_epi16::<$sh>(c0), mask);
+                        let q1 = _mm256_and_si256(_mm256_srli_epi16::<$sh>(c1), mask);
+                        for t in 0..T {
+                            let v = _mm256_loadu_si256(a.add(t * cols + b * 128 + $g * 32).cast());
+                            acc0[t] = _mm256_dpbusd_avx_epi32(acc0[t], q0, v);
+                            acc1[t] = _mm256_dpbusd_avx_epi32(acc1[t], q1, v);
+                        }
+                    };
+                }
+                group!(6, 0);
+                group!(4, 1);
+                group!(2, 2);
+                group!(0, 3);
+            }
+        }
+        for t in 0..T {
+            // SAFETY: the caller's outputs hold `T` tokens a row.
+            unsafe {
+                *o0.add(t) = h(acc0[t]);
+                *o1.add(t) = h(acc1[t]);
+            }
+        }
     }
 }
 
+/// Tiles outside, rows inside, as [`gemm_avx2`]; the rows in pairs, an odd last row alone.
+///
 /// # Safety
 /// AVX2 + AVX-VNNI; shapes as [`gemm_avx2`].
 #[target_feature(enable = "avx2,avxvnni")]
@@ -575,46 +590,29 @@ pub(super) unsafe fn gemm_vnni(
     a_sums: &[i32],
     y: &mut [i32],
 ) {
+    if y.is_empty() {
+        return;
+    }
     let rpc = cols / 4;
     let rows = y.len() / m;
-    let mut r = 0;
-    while r + 2 <= rows {
-        let (y0, y1) = y[r * m..(r + 2) * m].split_at_mut(m);
-        // SAFETY: rows `r`, `r + 1` and every tile's tokens are inside the slices.
-        unsafe {
-            let (p0, p1) = (
-                codes.as_ptr().add(r * rpc),
-                codes.as_ptr().add((r + 1) * rpc),
-            );
-            let mut t = 0;
-            while t + 4 <= m {
-                gemm_tile_vnni_2r::<4>(
-                    p0,
-                    p1,
-                    a.as_ptr().add(t * cols),
-                    cols,
-                    &mut y0[t..t + 4],
-                    &mut y1[t..t + 4],
-                );
-                t += 4;
-            }
-            let (at, y0, y1) = (a.as_ptr().add(t * cols), &mut y0[t..], &mut y1[t..]);
-            tail_tile!(m - t, [1 2 3], gemm_tile_vnni_2r(p0, p1, at, cols, y0, y1));
+    let pairs = rows / 2;
+    let (cp, ap, yp) = (codes.as_ptr(), a.as_ptr(), y.as_mut_ptr());
+    // SAFETY: every pair of rows and every tile's tokens are inside the slices; tokens
+    // `t..t + T`, `t + T <= m`, of rows below `2 * pairs` are what a tile writes.
+    unsafe {
+        let mut t = 0;
+        while t + 4 <= m {
+            gemm_tile_vnni_2r::<4>(cp, pairs, ap.add(t * cols), cols, m, yp.add(t));
+            t += 4;
         }
-        for (o, &s) in y0
-            .iter_mut()
-            .chain(y1.iter_mut())
-            .zip(a_sums.iter().chain(a_sums))
-        {
-            *o -= s;
-        }
-        r += 2;
+        let (at, yt) = (ap.add(t * cols), yp.add(t));
+        tail_tile!(m - t, [1 2 3], gemm_tile_vnni_2r(cp, pairs, at, cols, m, yt));
     }
-    if r < rows {
-        let yr = &mut y[r * m..(r + 1) * m];
+    if rows % 2 == 1 {
+        let yr = &mut y[(rows - 1) * m..];
         // SAFETY: the last row and every tile's tokens are inside the slices.
         unsafe {
-            let row = codes.as_ptr().add(r * rpc);
+            let row = cp.add((rows - 1) * rpc);
             let mut t = 0;
             while t + GEMM_TILE <= m {
                 gemm_tile_vnni::<GEMM_TILE>(
@@ -628,6 +626,8 @@ pub(super) unsafe fn gemm_vnni(
             let (at, yt) = (a.as_ptr().add(t * cols), &mut yr[t..]);
             tail_tile!(m - t, [1 2 3 4 5 6 7], gemm_tile_vnni(row, at, cols, yt));
         }
+    }
+    for yr in y.chunks_exact_mut(m) {
         for (o, &s) in yr.iter_mut().zip(a_sums) {
             *o -= s;
         }
@@ -641,67 +641,84 @@ const I16_BLOCKS: usize = 15;
 /// Tokens a GEMM tile holds.
 const GEMM_TILE: usize = 8;
 
+/// `T` tokens down `rows` rows: row `r`'s go to `y + rm`.
+///
 /// # Safety
-/// AVX2; `row` readable for `cols / 4` bytes, `a` for `T` tokens of `cols`.
+/// AVX2; `codes` readable for `rows` rows of `cols / 4` bytes, `a` for `T` tokens of `cols`;
+/// `y + rm .. y + rm + T` writable for every row `r`.
 #[target_feature(enable = "avx2")]
-#[inline]
 unsafe fn gemm_tile_avx2<const T: usize>(
-    row: *const u8,
+    codes: *const u8,
+    rows: usize,
     a: *const i8,
     cols: usize,
-    out: &mut [i32],
+    m: usize,
+    y: *mut i32,
 ) {
     let mask = _mm256_set1_epi8(3);
     let ones = _mm256_set1_epi16(1);
     let blocks = cols / 128;
-    let mut acc = [_mm256_setzero_si256(); T];
-    let mut b0 = 0;
-    while b0 < blocks {
-        // Up to I16_BLOCKS blocks summed in i16 before one widen.
-        let b1 = (b0 + I16_BLOCKS).min(blocks);
-        let mut s = [_mm256_setzero_si256(); T];
-        for b in b0..b1 {
-            // SAFETY: block `b` is inside the row and inside every token's activations.
-            unsafe {
-                let c = _mm256_loadu_si256(row.add(b * 32).cast());
-                let q0 = _mm256_and_si256(_mm256_srli_epi16::<6>(c), mask);
-                let q1 = _mm256_and_si256(_mm256_srli_epi16::<4>(c), mask);
-                let q2 = _mm256_and_si256(_mm256_srli_epi16::<2>(c), mask);
-                let q3 = _mm256_and_si256(c, mask);
-                for (t, s) in s.iter_mut().enumerate() {
-                    let ab = a.add(t * cols + b * 128);
-                    *s = _mm256_add_epi16(
-                        *s,
-                        _mm256_maddubs_epi16(q0, _mm256_loadu_si256(ab.cast())),
-                    );
-                    *s = _mm256_add_epi16(
-                        *s,
-                        _mm256_maddubs_epi16(q1, _mm256_loadu_si256(ab.add(32).cast())),
-                    );
-                    *s = _mm256_add_epi16(
-                        *s,
-                        _mm256_maddubs_epi16(q2, _mm256_loadu_si256(ab.add(64).cast())),
-                    );
-                    *s = _mm256_add_epi16(
-                        *s,
-                        _mm256_maddubs_epi16(q3, _mm256_loadu_si256(ab.add(96).cast())),
-                    );
+    for r in 0..rows {
+        // SAFETY: row `r` and its `T` outputs are inside what the caller vouches for.
+        let (row, out) = unsafe {
+            (
+                codes.add(r * (cols / 4)),
+                std::slice::from_raw_parts_mut(y.add(r * m), T),
+            )
+        };
+        let mut acc = [_mm256_setzero_si256(); T];
+        let mut b0 = 0;
+        while b0 < blocks {
+            // Up to I16_BLOCKS blocks summed in i16 before one widen.
+            let b1 = (b0 + I16_BLOCKS).min(blocks);
+            let mut s = [_mm256_setzero_si256(); T];
+            for b in b0..b1 {
+                // SAFETY: block `b` is inside the row and inside every token's activations.
+                unsafe {
+                    let c = _mm256_loadu_si256(row.add(b * 32).cast());
+                    let q0 = _mm256_and_si256(_mm256_srli_epi16::<6>(c), mask);
+                    let q1 = _mm256_and_si256(_mm256_srli_epi16::<4>(c), mask);
+                    let q2 = _mm256_and_si256(_mm256_srli_epi16::<2>(c), mask);
+                    let q3 = _mm256_and_si256(c, mask);
+                    for (t, s) in s.iter_mut().enumerate() {
+                        let ab = a.add(t * cols + b * 128);
+                        *s = _mm256_add_epi16(
+                            *s,
+                            _mm256_maddubs_epi16(q0, _mm256_loadu_si256(ab.cast())),
+                        );
+                        *s = _mm256_add_epi16(
+                            *s,
+                            _mm256_maddubs_epi16(q1, _mm256_loadu_si256(ab.add(32).cast())),
+                        );
+                        *s = _mm256_add_epi16(
+                            *s,
+                            _mm256_maddubs_epi16(q2, _mm256_loadu_si256(ab.add(64).cast())),
+                        );
+                        *s = _mm256_add_epi16(
+                            *s,
+                            _mm256_maddubs_epi16(q3, _mm256_loadu_si256(ab.add(96).cast())),
+                        );
+                    }
                 }
             }
+            for (acc, s) in acc.iter_mut().zip(s) {
+                *acc = _mm256_add_epi32(*acc, _mm256_madd_epi16(s, ones));
+            }
+            b0 = b1;
         }
-        for (acc, s) in acc.iter_mut().zip(s) {
-            *acc = _mm256_add_epi32(*acc, _mm256_madd_epi16(s, ones));
+        for (o, v) in out.iter_mut().zip(acc) {
+            *o = hsum_epi32(_mm_add_epi32(
+                _mm256_castsi256_si128(v),
+                _mm256_extracti128_si256::<1>(v),
+            ));
         }
-        b0 = b1;
-    }
-    for (o, v) in out.iter_mut().zip(acc) {
-        *o = hsum_epi32(_mm_add_epi32(
-            _mm256_castsi256_si128(v),
-            _mm256_extracti128_si256::<1>(v),
-        ));
     }
 }
 
+/// Tiles outside, rows inside: a tile's tokens (20 KB at 2,560 columns) stay in the first cache
+/// while it runs down the caller's rows (64 at a time, 40 KB of codes), and it is set up once for
+/// all of them, not once a row.
+///
 /// # Safety
 /// AVX2; `codes` whole rows of `cols / 4` bytes, `a` `m · cols`, `a_sums` `m`, `y` `rows · m`.
 #[target_feature(enable = "avx2")]
@@ -713,24 +730,23 @@ pub(super) unsafe fn gemm_avx2(
     a_sums: &[i32],
     y: &mut [i32],
 ) {
-    let rpc = cols / 4;
-    for (r, yr) in y.chunks_exact_mut(m).enumerate() {
-        // SAFETY: row `r` and every tile's tokens are inside the slices (asserted by the caller).
-        unsafe {
-            let row = codes.as_ptr().add(r * rpc);
-            let mut t = 0;
-            while t + GEMM_TILE <= m {
-                gemm_tile_avx2::<GEMM_TILE>(
-                    row,
-                    a.as_ptr().add(t * cols),
-                    cols,
-                    &mut yr[t..t + GEMM_TILE],
-                );
-                t += GEMM_TILE;
-            }
-            let (at, yt) = (a.as_ptr().add(t * cols), &mut yr[t..]);
-            tail_tile!(m - t, [1 2 3 4 5 6 7], gemm_tile_avx2(row, at, cols, yt));
+    if y.is_empty() {
+        return;
+    }
+    let rows = y.len() / m;
+    let (cp, ap, yp) = (codes.as_ptr(), a.as_ptr(), y.as_mut_ptr());
+    // SAFETY: the rows and every tile's tokens are inside the slices (asserted by the caller);
+    // a tile writes tokens `t..t + T`, `t + T <= m`, of each row.
+    unsafe {
+        let mut t = 0;
+        while t + GEMM_TILE <= m {
+            gemm_tile_avx2::<GEMM_TILE>(cp, rows, ap.add(t * cols), cols, m, yp.add(t));
+            t += GEMM_TILE;
         }
+        let (at, yt) = (ap.add(t * cols), yp.add(t));
+        tail_tile!(m - t, [1 2 3 4 5 6 7], gemm_tile_avx2(cp, rows, at, cols, m, yt));
+    }
+    for yr in y.chunks_exact_mut(m) {
         for (o, &s) in yr.iter_mut().zip(a_sums) {
             *o -= s;
         }
@@ -738,7 +754,7 @@ pub(super) unsafe fn gemm_avx2(
 }
 
 /// # Safety
-/// SSSE3; as [`gemm_tile_avx2`].
+/// SSSE3; `row` readable for `cols / 4` bytes, `a` for `T` tokens of `cols`.
 #[target_feature(enable = "ssse3")]
 #[inline]
 unsafe fn gemm_tile_ssse3<const T: usize>(
