@@ -168,9 +168,9 @@ unsafe fn attend_block(
 }
 
 /// Query rows a task, for `rows` of them over up to `keys` keys.
-fn block_rows(rows: usize, keys: usize) -> usize {
+fn block_rows(rows: usize, keys: usize, threads: usize) -> usize {
     let most = (MOST_SCORES / keys.next_multiple_of(WIDE)).clamp(TILE, MOST_ROWS) / TILE * TILE;
-    match crate::par::current_num_threads() {
+    match threads {
         1 => most,
         n => rows.div_ceil(2 * n).next_multiple_of(TILE).min(most),
     }
@@ -297,7 +297,7 @@ impl Kv {
             }
             return;
         }
-        let m = block_rows(seq, keys);
+        let m = block_rows(seq, keys, crate::par::current_num_threads());
         out.par_chunks_mut(m * hidden).enumerate().for_each_init(
             || (vec![0f32; m * hd], Vec::<f32>::with_capacity(m * keys)),
             |(q, scores), (i, o)| {
@@ -320,6 +320,182 @@ impl Kv {
     }
 }
 
+/// `len` floats to be written, from a cache line on.
+fn room(buf: &mut Vec<f32>, len: usize) -> &mut [MaybeUninit<f32>] {
+    buf.reserve(len + 16);
+    let spare = buf.spare_capacity_mut();
+    let from = spare.as_ptr().align_offset(64).min(16);
+    &mut spare[from..from + len]
+}
+
+/// `o = x + bias`, for rows of `bias.len()` floats every `wide` in `x`.
+///
+/// # Safety
+/// AVX2 and FMA, on x86-64.
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+#[allow(unsafe_code)]
+unsafe fn rows_plus(o: &mut [MaybeUninit<f32>], x: &[f32], wide: usize, bias: &[f32]) {
+    for (o, x) in o.chunks_exact_mut(bias.len()).zip(x.chunks(wide)) {
+        for ((o, &x), &c) in o.iter_mut().zip(x).zip(bias) {
+            o.write(x + c);
+        }
+    }
+}
+
+/// Rows of `bias.len()` floats every `wide` in `x`, plus `bias`, as key panels:
+/// what [`Kv::append`] does for a row, for all of a tile's.
+///
+/// # Safety
+/// AVX2 and FMA, on x86-64.
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+#[allow(unsafe_code)]
+unsafe fn keys_plus(o: &mut [MaybeUninit<f32>], x: &[f32], wide: usize, bias: &[f32]) {
+    let hd = bias.len();
+    for (panel, x) in o.chunks_exact_mut(WIDE * hd).zip(x.chunks(WIDE * wide)) {
+        #[cfg(target_arch = "x86_64")]
+        if x.len() > (WIDE - 1) * wide && hd.is_multiple_of(8) {
+            assert!(x.len() >= (WIDE - 1) * wide + hd, "a short row of keys");
+            for (lane, at) in (0..WIDE).step_by(8).flat_map(|l| (0..hd).step_by(8).map(move |d| (l, d))) {
+                // SAFETY: rows `[lane, lane + 8)` hold `[at, at + 8)` (asserted),
+                // and so does `bias`; the panel has 32 floats for each of the
+                // dimensions `[at, at + 8)`.
+                unsafe {
+                    let x = x.as_ptr().add(lane * wide + at);
+                    let o = panel.as_mut_ptr().add(at * WIDE + lane).cast();
+                    transpose_plus(o, x, wide, bias.as_ptr().add(at));
+                }
+            }
+            continue;
+        }
+        for (d, o) in panel.chunks_exact_mut(WIDE).enumerate() {
+            for (lane, o) in o.iter_mut().enumerate() {
+                o.write(x.get(lane * wide + d).map_or(0.0, |x| x + bias[d]));
+            }
+        }
+    }
+}
+
+/// Eight floats of eight rows, every `xs`, plus the same eight of `bias`, to the
+/// columns of eight vectors, 32 floats apart.
+///
+/// # Safety
+/// AVX2; everything named readable, and writable at `o`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+#[allow(unsafe_code)]
+unsafe fn transpose_plus(o: *mut f32, x: *const f32, xs: usize, bias: *const f32) {
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_loadu_ps, _mm256_permute2f128_ps, _mm256_shuffle_ps, _mm256_storeu_ps,
+        _mm256_unpackhi_ps, _mm256_unpacklo_ps,
+    };
+    // SAFETY: as the caller promised.
+    unsafe {
+        let c = _mm256_loadu_ps(bias);
+        let row = |r: usize| _mm256_add_ps(_mm256_loadu_ps(x.add(r * xs)), c);
+        // Pairs of rows, then fours, then the two halves of the register.
+        let two = |r: usize| {
+            let (a, b) = (row(r), row(r + 1));
+            (_mm256_unpacklo_ps(a, b), _mm256_unpackhi_ps(a, b))
+        };
+        let four = |r: usize| {
+            let ((a, b), (c, d)) = (two(r), two(r + 2));
+            [
+                _mm256_shuffle_ps::<0x44>(a, c),
+                _mm256_shuffle_ps::<0xEE>(a, c),
+                _mm256_shuffle_ps::<0x44>(b, d),
+                _mm256_shuffle_ps::<0xEE>(b, d),
+            ]
+        };
+        let (top, low) = (four(0), four(4));
+        for (d, (&a, &b)) in top.iter().zip(&low).enumerate() {
+            _mm256_storeu_ps(o.add(d * WIDE), _mm256_permute2f128_ps::<0x20>(a, b));
+            _mm256_storeu_ps(o.add((d + 4) * WIDE), _mm256_permute2f128_ps::<0x31>(a, b));
+        }
+    }
+}
+
+/// Attention in which every row sees every key, for items of `seq` rows of
+/// `[q | k | v]`, `heads * hd` floats each, to all of which `bias` is still to be
+/// added. Returns the items' rows of `heads * hd`.
+///
+/// The heads' keys and values go into the kernel's order once an item. Rows of q
+/// are made, scored and used a block at a time, so the `heads * seq * seq` scores
+/// (50 MB for a tile) are never all there.
+pub(crate) fn attend_all(x: &[f32], bias: &[f32], seq: usize, heads: usize, hd: usize, parallel: bool) -> Vec<f32> {
+    let hidden = heads * hd;
+    let wide = 3 * hidden;
+    assert!(
+        crate::kern::have_fma() && takes(hd) && bias.len() == wide && x.len().is_multiple_of(seq * wide),
+        "{} floats for items of {seq}x3x{heads}x{hd}",
+        x.len()
+    );
+    let rk = ffai_core::fastmath::row_kernels();
+    let threads = if parallel { crate::par::current_num_threads() } else { 1 };
+    let keys = seq.next_multiple_of(WIDE);
+    let m = block_rows(seq, keys, threads);
+    let len = x.len() / 3;
+    let mut out = Vec::with_capacity(len);
+    let (mut keys_buf, mut values_buf) = (Vec::new(), Vec::new());
+    for (x, out) in x.chunks_exact(seq * wide).zip(out.spare_capacity_mut()[..len].chunks_exact_mut(seq * hidden)) {
+        let (all_keys, all_values) = (room(&mut keys_buf, heads * keys * hd), room(&mut values_buf, heads * seq * hd));
+        let pack = |(h, (k, v)): (usize, (&mut [MaybeUninit<f32>], &mut [MaybeUninit<f32>]))| {
+            let (ka, va) = (hidden + h * hd, 2 * hidden + h * hd);
+            // SAFETY: the features are there (asserted).
+            #[allow(unsafe_code)]
+            unsafe {
+                keys_plus(k, &x[ka..], wide, &bias[ka..ka + hd]);
+                rows_plus(v, &x[va..], wide, &bias[va..va + hd]);
+            }
+        };
+        if parallel {
+            all_keys.par_chunks_mut(keys * hd).zip(all_values.par_chunks_mut(seq * hd)).enumerate().for_each(pack);
+        } else {
+            all_keys.chunks_mut(keys * hd).zip(all_values.chunks_mut(seq * hd)).enumerate().for_each(pack);
+        }
+        // SAFETY: every head's chunk of both was just written whole.
+        #[allow(unsafe_code)]
+        let (all_keys, all_values) = unsafe {
+            let floats = |s: &[MaybeUninit<f32>]| std::slice::from_raw_parts(s.as_ptr().cast::<f32>(), s.len());
+            (floats(all_keys), floats(all_values))
+        };
+        let scratch = || (Vec::<f32>::with_capacity(m * hd), Vec::<f32>::with_capacity(m * keys));
+        let block = |(q, scores): &mut (Vec<f32>, Vec<f32>), (i, o): (usize, &mut [MaybeUninit<f32>])| {
+            let len = o.len() / hidden;
+            for (h, bias) in bias[..hidden].chunks_exact(hd).enumerate() {
+                let head = Head {
+                    keys: &all_keys[h * keys * hd..(h + 1) * keys * hd],
+                    values: &all_values[h * seq * hd..(h + 1) * seq * hd],
+                    hd,
+                };
+                // SAFETY: the features are there (asserted); `rows_plus` writes
+                // all of the `len * hd` floats that are then read.
+                #[allow(unsafe_code)]
+                unsafe {
+                    let q = &mut q.spare_capacity_mut()[..len * hd];
+                    rows_plus(q, &x[i * m * wide + h * hd..], wide, bias);
+                    let q = std::slice::from_raw_parts(q.as_ptr().cast::<f32>(), len * hd);
+                    let seen = Seen { first: seq, step: 0 };
+                    attend_block(head, q, seen, seq, scores.spare_capacity_mut(), &mut o[h * hd..], hidden, rk);
+                }
+            }
+        };
+        if parallel {
+            out.par_chunks_mut(m * hidden).enumerate().for_each_init(scratch, block);
+        } else {
+            let mut own = scratch();
+            out.chunks_mut(m * hidden).enumerate().for_each(|task| block(&mut own, task));
+        }
+    }
+    // SAFETY: a block writes `hd` floats for each of its rows and heads, and the
+    // blocks are all the rows of all the items.
+    #[allow(unsafe_code)]
+    unsafe {
+        out.set_len(len);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,6 +510,39 @@ mod tests {
         let p: Vec<f64> = s.iter().map(|x| (x - max).exp()).collect();
         let sum: f64 = p.iter().sum();
         (0..hd).map(|d| (0..keys).map(|j| p[j] * f64::from(v[j * hd + d])).sum::<f64>() / sum).collect()
+    }
+
+    #[test]
+    fn a_tiles_attention_matches_the_plain_sums() {
+        if !crate::kern::have_fma() {
+            return;
+        }
+        // Whole panels of keys, and a last one of a single key; two items.
+        for (hd, seq, items) in [(64, 64, 1), (32, 33, 2), (64, 200, 1)] {
+            let (heads, hidden) = (3, 3 * hd);
+            let x: Vec<f32> = noise(items * seq * 3 * hidden, 5).iter().map(|x| x * 0.5).collect();
+            let bias = noise(3 * hidden, 8);
+            let got = attend_all(&x, &bias, seq, heads, hd, true);
+            let serial = attend_all(&x, &bias, seq, heads, hd, false);
+            assert!(got.iter().zip(&serial).all(|(a, b)| a.to_bits() == b.to_bits()), "threads change nothing");
+            assert_eq!(got.len(), items * seq * hidden);
+            let sums: Vec<f32> = x.chunks(3 * hidden).flat_map(|r| r.iter().zip(&bias).map(|(a, b)| a + b)).collect();
+            for (n, item) in sums.chunks(seq * 3 * hidden).enumerate() {
+                let rows = |at: usize| -> Vec<f32> {
+                    item.chunks(3 * hidden).flat_map(|r| r[at..at + hd].to_vec()).collect()
+                };
+                for h in 0..heads {
+                    let (q, k, v) = (rows(h * hd), rows(hidden + h * hd), rows(2 * hidden + h * hd));
+                    for t in 0..seq {
+                        let want = plain(&q[t * hd..][..hd], &k, &v, hd, seq);
+                        let got = &got[(n * seq + t) * hidden + h * hd..][..hd];
+                        for (d, (&a, b)) in got.iter().zip(want).enumerate() {
+                            assert!((f64::from(a) - b).abs() < 1e-5, "{hd}: head {h}, row {t}, {d}: {a} for {b}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

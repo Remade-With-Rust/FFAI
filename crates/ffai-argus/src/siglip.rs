@@ -425,6 +425,22 @@ impl Layer {
         let qkv = self.qkv.mul(&normed)?;
         prof::add("qkv linear", t);
         crate::cost::matmul(1, bu * sq, hd, 3 * hd);
+        if let Some(bias) = self.qkv_bias.as_ref().filter(|_| self.own_attention()) {
+            // q, k, v, softmax and output a block of rows at a time ([`crate::attn`]).
+            let t = prof::now();
+            let attn = crate::mm::with_floats(&qkv, |x| {
+                crate::mm::with_floats(bias, |bias| {
+                    crate::attn::attend_all(x, bias, seq, self.heads, self.head_dim, kernels_parallel())
+                })
+            })??;
+            prof::add("attention", t);
+            crate::cost::elementwise(3 * bu * sq * hd, 1, 1);
+            crate::cost::matmul(bu * heads, sq, hdim, sq);
+            crate::cost::transcendental_vector(bu * heads * sq * sq);
+            crate::cost::matmul(bu * heads, sq, sq, hdim);
+            let attn = Tensor::from_vec(attn, (b, seq, hidden), qkv.device())?;
+            return self.finish_attention(residual, &attn, bu, sq, hd);
+        }
         // ONE copy, not three.
         //
         // The obvious form narrows q, k and v out of the fused matmul and gives
@@ -628,6 +644,17 @@ impl Layer {
         crate::cost::copy(bu * sq * hd);
         prof::add("attn transpose", t);
         self.finish_attention(residual, &attn, bu, sq, hd)
+    }
+
+    /// Does attention run on [`crate::attn`]? Where the linear layers run on their
+    /// own kernel, unless a toggle asks for one of the arms on tensors.
+    fn own_attention(&self) -> bool {
+        self.qkv.dense().is_none()
+            && crate::attn::takes(self.head_dim)
+            && fuse_bias()
+            && late_normalize()
+            && !head_attn()
+            && attn_block() == 0
     }
 
     /// Everything after attention: out_proj, the residual, and the whole MLP.
@@ -1419,7 +1446,9 @@ fn arm_flag(key: &str, default: bool) -> bool {
 /// restructuring attention to improve locality has lost every time.** Looping
 /// heads lost 0.888x, blocking query rows loses here, and even dropping a
 /// vestigial leading batch-of-1 to rank 3 lost 0.74x. The 200 MB per layer is
-/// real traffic, and it is still cheaper than any arrangement that avoids it.
+/// real traffic, and it is still cheaper than any arrangement that avoids it
+/// **by calling gemm more often**: [`crate::attn`] blocks the rows without a gemm
+/// call or a packing in sight.
 fn attn_block() -> usize {
     ATTN_BLOCK.load(std::sync::atomic::Ordering::Relaxed)
 }
