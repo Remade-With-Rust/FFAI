@@ -334,26 +334,42 @@ pub fn resize_bicubic(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize) -
     let sx = sw as f32 / dw as f32;
     let sy = sh as f32 / dh as f32;
     let clamp = |v: i64, n: usize| v.clamp(0, n as i64 - 1) as usize;
+    // Where a column samples and with what weights is the same in every row:
+    // worked out once, not `dh` times.
+    let columns: Vec<(usize, [f32; 4])> = (0..dw)
+        .map(|ox| {
+            let fx = (ox as f32 + 0.5) * sx - 0.5;
+            let x0 = i64::from(ffai_core::fastmath::floor_i32(fx));
+            let wx = std::array::from_fn(|k| kernel(fx - (x0 - 1 + k as i64) as f32));
+            // As a column of `wide`, below. `fx > -0.5` always, so the first
+            // tap is at -2 or right of it.
+            (((x0 - 1).clamp(-2, sw as i64) + 2) as usize, wx)
+        })
+        .collect();
+    // Each source row between copies of its end pixels, so that the four taps
+    // of any column are neighbours and no tap needs a clamp of its own.
+    let stride = sw + 6;
+    let mut wide = Vec::with_capacity(sh * stride);
+    for row in src[..sw * sh].chunks_exact(sw) {
+        wide.extend_from_slice(&[row[0]; 2]);
+        wide.extend_from_slice(row);
+        wide.extend_from_slice(&[row[sw - 1]; 4]);
+    }
     let mut out = vec![0f32; dw * dh];
-    for oy in 0..dh {
+    for (oy, drow) in out.chunks_exact_mut(dw).enumerate() {
         let fy = (oy as f32 + 0.5) * sy - 0.5;
         let y0 = i64::from(ffai_core::fastmath::floor_i32(fy));
         let wy: [f32; 4] = std::array::from_fn(|k| kernel(fy - (y0 - 1 + k as i64) as f32));
-        let drow = &mut out[oy * dw..][..dw];
-        for ox in 0..dw {
-            let fx = (ox as f32 + 0.5) * sx - 0.5;
-            let x0 = i64::from(ffai_core::fastmath::floor_i32(fx));
-            let wx: [f32; 4] = std::array::from_fn(|k| kernel(fx - (x0 - 1 + k as i64) as f32));
+        let rows: [&[f32]; 4] =
+            std::array::from_fn(|k| &wide[clamp(y0 - 1 + k as i64, sh) * stride..][..stride]);
+        for (d, (at, wx)) in drow.iter_mut().zip(&columns) {
             let mut acc = 0f32;
-            for (ky, wyv) in wy.iter().enumerate() {
-                // A row slice of exactly `sw`; `clamp(_, sw)` cannot exceed
-                // `sw - 1`, so the tap index is provably inside it.
-                let row = &src[clamp(y0 - 1 + ky as i64, sh) * sw..][..sw];
-                for (kx, wxv) in wx.iter().enumerate() {
-                    acc += row[clamp(x0 - 1 + kx as i64, sw)] * wyv * wxv;
+            for (row, wyv) in rows.iter().zip(&wy) {
+                for (v, wxv) in row[*at..][..4].iter().zip(wx) {
+                    acc += v * wyv * wxv;
                 }
             }
-            drow[ox] = acc;
+            *d = acc;
         }
     }
     out
@@ -985,6 +1001,55 @@ mod tests {
 
     /// A size the buffer does not back is an error in every format, also when
     /// the number of pixels does not fit 32 bits (this one wraps to zero).
+    #[test]
+    fn bicubic_matches_the_per_pixel_form() {
+        /// The resize as it was: position and weights worked out per pixel,
+        /// and a clamp on every tap.
+        fn per_pixel(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<f32> {
+            fn kernel(x: f32) -> f32 {
+                const A: f32 = -0.5;
+                let x = x.abs();
+                if x < 1.0 {
+                    (A + 2.0) * x * x * x - (A + 3.0) * x * x + 1.0
+                } else if x < 2.0 {
+                    A * x * x * x - 5.0 * A * x * x + 8.0 * A * x - 4.0 * A
+                } else {
+                    0.0
+                }
+            }
+            let (sx, sy) = (sw as f32 / dw as f32, sh as f32 / dh as f32);
+            let tap = |f: f32, k: i64| f.floor() as i64 - 1 + k;
+            let clamp = |v: i64, n: usize| v.clamp(0, n as i64 - 1) as usize;
+            let mut out = Vec::new();
+            for oy in 0..dh {
+                let fy = (oy as f32 + 0.5) * sy - 0.5;
+                for ox in 0..dw {
+                    let fx = (ox as f32 + 0.5) * sx - 0.5;
+                    let mut acc = 0f32;
+                    for ky in 0..4 {
+                        for kx in 0..4 {
+                            acc += src[clamp(tap(fy, ky), sh) * sw + clamp(tap(fx, kx), sw)]
+                                * kernel(fy - tap(fy, ky) as f32)
+                                * kernel(fx - tap(fx, kx) as f32);
+                        }
+                    }
+                    out.push(acc);
+                }
+            }
+            out
+        }
+        for (sw, sh, dw, dh) in
+            [(1, 1, 8, 64), (2, 3, 9, 64), (37, 21, 113, 64), (150, 90, 107, 64), (400, 64, 31, 64), (5, 200, 8, 64)]
+        {
+            let src: Vec<f32> = (0..sw * sh).map(|i| ((i * 7919) % 256) as f32).collect();
+            let (got, want) = (resize_bicubic(&src, sw, sh, dw, dh), per_pixel(&src, sw, sh, dw, dh));
+            assert_eq!(got.len(), want.len());
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(g.to_bits(), w.to_bits(), "{sw}x{sh} -> {dw}x{dh}, pixel {i}");
+            }
+        }
+    }
+
     #[test]
     fn the_spread_is_the_sorted_crops() {
         for n in [1usize, 2, 3, 49, 50, 51, 100, 101, 4096] {
