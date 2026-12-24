@@ -952,8 +952,101 @@ unsafe fn xattn_head_f16(
     }
 }
 
-/// `S = Q_block @ K_block`, 4 query rows × 16 key columns held in registers
-/// across the whole 64-step contraction. Each pair of K loads feeds 8 FMAs.
+/// How many rows of a block of `rows` the tiles take, and how many of the tiles
+/// are the small ones: `(whole, fours)`.
+///
+/// Rows past the last multiple of four are left to the scalar loops, whose
+/// product and sum are not fused, so that count is part of the result's bits.
+/// The tiles inside it are not: a tile of six rows fills the registers (twelve
+/// sums, two loads, one broadcast), and one or two of four make up what six does
+/// not divide.
+#[cfg(target_arch = "x86_64")]
+const fn tile_rows(rows: usize) -> (usize, usize) {
+    let whole = rows / 4 * 4;
+    (whole, (6 - whole % 6) % 6 / 2)
+}
+
+/// Defines the two kernels of a tile of so many rows by 16 columns. Every row
+/// names its number and its two sums, which stay in registers all the way.
+#[cfg(target_arch = "x86_64")]
+macro_rules! tile_kernels {
+    ($scores:ident, $accum:ident, $($m:literal $lo:ident $hi:ident),*) => {
+        /// `scores[m][0..16] = Σ_t q[m][t] · k[t][0..16]`.
+        #[target_feature(enable = "avx2,fma")]
+        #[inline]
+        // SAFETY: avx2+fma required. `q` must hold the rows at `q_stride`, `HD`
+        // floats each, `k` 16 floats at every multiple of `k_stride` up to
+        // `HD - 1`, and `scores` 16 floats at every row's multiple of `BK`.
+        unsafe fn $scores(
+            q: *const f32,
+            q_stride: usize,
+            k: *const f32,
+            k_stride: usize,
+            scores: *mut f32,
+        ) {
+            // SAFETY: all offsets are the ones the contract above names.
+            unsafe {
+                $(let (mut $lo, mut $hi) = (_mm256_setzero_ps(), _mm256_setzero_ps());)*
+                for t in 0..HD {
+                    let kp = k.add(t * k_stride);
+                    let (k0, k1) = (_mm256_loadu_ps(kp), _mm256_loadu_ps(kp.add(8)));
+                    $(
+                        let one = _mm256_set1_ps(*q.add($m * q_stride + t));
+                        $lo = _mm256_fmadd_ps(one, k0, $lo);
+                        $hi = _mm256_fmadd_ps(one, k1, $hi);
+                    )*
+                }
+                $(
+                    _mm256_storeu_ps(scores.add($m * BK), $lo);
+                    _mm256_storeu_ps(scores.add($m * BK + 8), $hi);
+                )*
+            }
+        }
+
+        /// `acc[m][0..16] += Σ_j p[m][j] · v[j][0..16]`.
+        #[target_feature(enable = "avx2,fma")]
+        #[inline]
+        // SAFETY: avx2+fma required. `p` must hold `cols` floats at every row's
+        // multiple of `BK`, `v` 16 floats at every multiple of `v_stride` below
+        // `cols`, and `acc` 16 floats at every row's multiple of `HD`.
+        unsafe fn $accum(
+            p: *const f32,
+            v: *const f32,
+            v_stride: usize,
+            cols: usize,
+            acc: *mut f32,
+        ) {
+            // SAFETY: all offsets are the ones the contract above names.
+            unsafe {
+                $(
+                    let mut $lo = _mm256_loadu_ps(acc.add($m * HD));
+                    let mut $hi = _mm256_loadu_ps(acc.add($m * HD + 8));
+                )*
+                for j in 0..cols {
+                    let vp = v.add(j * v_stride);
+                    let (v0, v1) = (_mm256_loadu_ps(vp), _mm256_loadu_ps(vp.add(8)));
+                    $(
+                        let one = _mm256_set1_ps(*p.add($m * BK + j));
+                        $lo = _mm256_fmadd_ps(one, v0, $lo);
+                        $hi = _mm256_fmadd_ps(one, v1, $hi);
+                    )*
+                }
+                $(
+                    _mm256_storeu_ps(acc.add($m * HD), $lo);
+                    _mm256_storeu_ps(acc.add($m * HD + 8), $hi);
+                )*
+            }
+        }
+    };
+}
+#[cfg(target_arch = "x86_64")]
+tile_kernels!(scores_4x16, accum_4x16, 0 a0 b0, 1 a1 b1, 2 a2 b2, 3 a3 b3);
+#[cfg(target_arch = "x86_64")]
+tile_kernels!(scores_6x16, accum_6x16, 0 a0 b0, 1 a1 b1, 2 a2 b2, 3 a3 b3, 4 a4 b4, 5 a5 b5);
+
+/// `S = Q_block @ K_block`, in tiles of 6 (or 4) query rows × 16 key columns
+/// held in registers across the whole 64-step contraction. Each pair of K loads
+/// feeds 12 FMAs.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 // SAFETY: avx2+fma required. `rows`/`cols` must not exceed the caller's tile
@@ -968,65 +1061,29 @@ unsafe fn scores_tile(
     cols: usize,
     seq: usize,
 ) {
-    // SAFETY: whole-body wrapper inserted by the edition-2024
-    // `unsafe_op_in_unsafe_fn` migration. This block adds no new obligation:
-    // the contract is stated on the `unsafe fn` signature above.
+    let (whole, fours) = tile_rows(rows);
+    let wide = cols / 16 * 16;
+    // SAFETY: rows below `rows` and columns below `cols` exist in all three
+    // operands (the contract above); the tiles stop at `whole` and `wide`.
     unsafe {
-        let kbase = kt.as_ptr();
         let mut i0 = 0;
-        while i0 + 4 <= rows {
-            let mut j0 = 0;
-            while j0 + 16 <= cols {
-                let (mut a00, mut a01) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-                let (mut a10, mut a11) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-                let (mut a20, mut a21) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-                let (mut a30, mut a31) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-
-                for t in 0..HD {
-                    let kp = kbase.add(t * seq + k0 + j0);
-                    let kv0 = _mm256_loadu_ps(kp);
-                    let kv1 = _mm256_loadu_ps(kp.add(8));
-
-                    let q0 = _mm256_set1_ps(*qs.get_unchecked(i0 * q_stride + t));
-                    let q1 = _mm256_set1_ps(*qs.get_unchecked((i0 + 1) * q_stride + t));
-                    let q2 = _mm256_set1_ps(*qs.get_unchecked((i0 + 2) * q_stride + t));
-                    let q3 = _mm256_set1_ps(*qs.get_unchecked((i0 + 3) * q_stride + t));
-
-                    a00 = _mm256_fmadd_ps(q0, kv0, a00);
-                    a01 = _mm256_fmadd_ps(q0, kv1, a01);
-                    a10 = _mm256_fmadd_ps(q1, kv0, a10);
-                    a11 = _mm256_fmadd_ps(q1, kv1, a11);
-                    a20 = _mm256_fmadd_ps(q2, kv0, a20);
-                    a21 = _mm256_fmadd_ps(q2, kv1, a21);
-                    a30 = _mm256_fmadd_ps(q3, kv0, a30);
-                    a31 = _mm256_fmadd_ps(q3, kv1, a31);
-                }
-
-                let sp = scores.as_mut_ptr();
-                _mm256_storeu_ps(sp.add(i0 * BK + j0), a00);
-                _mm256_storeu_ps(sp.add(i0 * BK + j0 + 8), a01);
-                _mm256_storeu_ps(sp.add((i0 + 1) * BK + j0), a10);
-                _mm256_storeu_ps(sp.add((i0 + 1) * BK + j0 + 8), a11);
-                _mm256_storeu_ps(sp.add((i0 + 2) * BK + j0), a20);
-                _mm256_storeu_ps(sp.add((i0 + 2) * BK + j0 + 8), a21);
-                _mm256_storeu_ps(sp.add((i0 + 3) * BK + j0), a30);
-                _mm256_storeu_ps(sp.add((i0 + 3) * BK + j0 + 8), a31);
-                j0 += 16;
-            }
-            for j in j0..cols {
-                for m in 0..4 {
-                    let mut a = 0f32;
-                    for t in 0..HD {
-                        a += qs.get_unchecked((i0 + m) * q_stride + t)
-                            * kt.get_unchecked(t * seq + k0 + j);
-                    }
-                    *scores.get_unchecked_mut((i0 + m) * BK + j) = a;
+        while i0 < whole {
+            let tall = i0 >= 4 * fours;
+            for j0 in (0..wide).step_by(16) {
+                let q = qs.as_ptr().add(i0 * q_stride);
+                let k = kt.as_ptr().add(k0 + j0);
+                let s = scores.as_mut_ptr().add(i0 * BK + j0);
+                if tall {
+                    scores_6x16(q, q_stride, k, seq, s);
+                } else {
+                    scores_4x16(q, q_stride, k, seq, s);
                 }
             }
-            i0 += 4;
+            i0 += if tall { 6 } else { 4 };
         }
-        for i in i0..rows {
-            for j in 0..cols {
+        for i in 0..rows {
+            let from = if i < whole { wide } else { 0 };
+            for j in from..cols {
                 let mut a = 0f32;
                 for t in 0..HD {
                     a += qs.get_unchecked(i * q_stride + t) * kt.get_unchecked(t * seq + k0 + j);
@@ -1037,7 +1094,8 @@ unsafe fn scores_tile(
     }
 }
 
-/// `acc += P_block @ V_block`, 4 rows × 16 head-dims in registers.
+/// `acc += P_block @ V_block`, in tiles of 6 (or 4) rows × 16 head-dims in
+/// registers.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 // SAFETY: avx2+fma required. `scores` must hold `rows*BK` elements and `acc`
@@ -1051,58 +1109,27 @@ unsafe fn accum_pv(
     k0: usize,
     cols: usize,
 ) {
-    // SAFETY: whole-body wrapper inserted by the edition-2024
-    // `unsafe_op_in_unsafe_fn` migration. This block adds no new obligation:
-    // the contract is stated on the `unsafe fn` signature above.
+    let (whole, fours) = tile_rows(rows);
+    // SAFETY: rows below `rows` and columns below `cols` exist in all three
+    // operands (the contract above); the tiles stop at `whole`, and `HD` is a
+    // multiple of 16.
     unsafe {
-        let vbase = v.as_ptr();
         let mut i0 = 0;
-        while i0 + 4 <= rows {
-            let mut d0 = 0;
-            while d0 < HD {
-                let ap = acc.as_mut_ptr();
-                let mut a00 = _mm256_loadu_ps(ap.add(i0 * HD + d0));
-                let mut a01 = _mm256_loadu_ps(ap.add(i0 * HD + d0 + 8));
-                let mut a10 = _mm256_loadu_ps(ap.add((i0 + 1) * HD + d0));
-                let mut a11 = _mm256_loadu_ps(ap.add((i0 + 1) * HD + d0 + 8));
-                let mut a20 = _mm256_loadu_ps(ap.add((i0 + 2) * HD + d0));
-                let mut a21 = _mm256_loadu_ps(ap.add((i0 + 2) * HD + d0 + 8));
-                let mut a30 = _mm256_loadu_ps(ap.add((i0 + 3) * HD + d0));
-                let mut a31 = _mm256_loadu_ps(ap.add((i0 + 3) * HD + d0 + 8));
-
-                for j in 0..cols {
-                    let vp = vbase.add((k0 + j) * v_stride + d0);
-                    let vv0 = _mm256_loadu_ps(vp);
-                    let vv1 = _mm256_loadu_ps(vp.add(8));
-
-                    let p0 = _mm256_set1_ps(*scores.get_unchecked(i0 * BK + j));
-                    let p1 = _mm256_set1_ps(*scores.get_unchecked((i0 + 1) * BK + j));
-                    let p2 = _mm256_set1_ps(*scores.get_unchecked((i0 + 2) * BK + j));
-                    let p3 = _mm256_set1_ps(*scores.get_unchecked((i0 + 3) * BK + j));
-
-                    a00 = _mm256_fmadd_ps(p0, vv0, a00);
-                    a01 = _mm256_fmadd_ps(p0, vv1, a01);
-                    a10 = _mm256_fmadd_ps(p1, vv0, a10);
-                    a11 = _mm256_fmadd_ps(p1, vv1, a11);
-                    a20 = _mm256_fmadd_ps(p2, vv0, a20);
-                    a21 = _mm256_fmadd_ps(p2, vv1, a21);
-                    a30 = _mm256_fmadd_ps(p3, vv0, a30);
-                    a31 = _mm256_fmadd_ps(p3, vv1, a31);
+        while i0 < whole {
+            let tall = i0 >= 4 * fours;
+            for d0 in (0..HD).step_by(16) {
+                let p = scores.as_ptr().add(i0 * BK);
+                let vp = v.as_ptr().add(k0 * v_stride + d0);
+                let a = acc.as_mut_ptr().add(i0 * HD + d0);
+                if tall {
+                    accum_6x16(p, vp, v_stride, cols, a);
+                } else {
+                    accum_4x16(p, vp, v_stride, cols, a);
                 }
-
-                _mm256_storeu_ps(ap.add(i0 * HD + d0), a00);
-                _mm256_storeu_ps(ap.add(i0 * HD + d0 + 8), a01);
-                _mm256_storeu_ps(ap.add((i0 + 1) * HD + d0), a10);
-                _mm256_storeu_ps(ap.add((i0 + 1) * HD + d0 + 8), a11);
-                _mm256_storeu_ps(ap.add((i0 + 2) * HD + d0), a20);
-                _mm256_storeu_ps(ap.add((i0 + 2) * HD + d0 + 8), a21);
-                _mm256_storeu_ps(ap.add((i0 + 3) * HD + d0), a30);
-                _mm256_storeu_ps(ap.add((i0 + 3) * HD + d0 + 8), a31);
-                d0 += 16;
             }
-            i0 += 4;
+            i0 += if tall { 6 } else { 4 };
         }
-        for i in i0..rows {
+        for i in whole..rows {
             for j in 0..cols {
                 let p = *scores.get_unchecked(i * BK + j);
                 for d in 0..HD {
@@ -1217,6 +1244,73 @@ mod veins_tests {
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         ((*seed >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+    }
+
+    /// The tiles written element by element: one fused chain per element where
+    /// the tiles run, product and sum apart in the rows and columns left over.
+    /// Block sizes with every mix of tiles, and strided operands.
+    #[test]
+    fn tiles_match_scalar_bitwise() {
+        if !have_avx2() {
+            return;
+        }
+        for rows in 0..=BQ {
+            let (whole, fours) = tile_rows(rows);
+            assert_eq!(whole, rows / 4 * 4);
+            assert!(whole >= 4 * fours && (whole - 4 * fours).is_multiple_of(6));
+        }
+        let mut seed = 11u64;
+        let (seq, k0, q_stride, v_stride) = (300usize, 16usize, HD + 6, HD + 2);
+        let mut random = |n: usize| -> Vec<f32> { (0..n).map(|_| lcg(&mut seed)).collect() };
+        let (q, kt) = (random(BQ * q_stride), random(HD * seq));
+        let (v, start) = (random(seq * v_stride), random(BQ * HD));
+        for rows in [1usize, 3, 4, 6, 8, 11, 12, 16, 20, 30, 63, 64] {
+            for cols in [1usize, 15, 16, 33, 256] {
+                let (whole, wide) = (rows / 4 * 4, cols / 16 * 16);
+                let mut scores = vec![f32::NAN; BQ * BK];
+                // SAFETY: the features were probed above; the operands hold
+                // `BQ >= rows` rows and `seq >= k0 + cols` keys.
+                #[allow(unsafe_code)]
+                unsafe {
+                    scores_tile(&q, q_stride, &kt, &mut scores, rows, k0, cols, seq);
+                }
+                for i in 0..rows {
+                    for j in 0..cols {
+                        let mut want = 0f32;
+                        for t in 0..HD {
+                            let (a, b) = (q[i * q_stride + t], kt[t * seq + k0 + j]);
+                            want = if i < whole && j < wide {
+                                a.mul_add(b, want)
+                            } else {
+                                want + a * b
+                            };
+                        }
+                        let got = scores[i * BK + j];
+                        assert_eq!(got.to_bits(), want.to_bits(), "{rows}x{cols} at {i},{j}");
+                    }
+                }
+
+                let mut acc = start.clone();
+                // SAFETY: as above; `acc` holds `BQ` rows of `HD`.
+                #[allow(unsafe_code)]
+                unsafe {
+                    accum_pv(&scores, &v, v_stride, &mut acc, rows, k0, cols);
+                }
+                for (at, (got, &first)) in acc.iter().zip(&start).enumerate() {
+                    let (i, d) = (at / HD, at % HD);
+                    let mut want = first;
+                    for j in 0..if i < rows { cols } else { 0 } {
+                        let (p, x) = (scores[i * BK + j], v[(k0 + j) * v_stride + d]);
+                        want = if i < whole {
+                            p.mul_add(x, want)
+                        } else {
+                            want + p * x
+                        };
+                    }
+                    assert_eq!(got.to_bits(), want.to_bits(), "{rows}x{cols} acc {i},{d}");
+                }
+            }
+        }
     }
 
     #[test]
