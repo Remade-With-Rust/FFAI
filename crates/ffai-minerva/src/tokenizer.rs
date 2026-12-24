@@ -13,7 +13,8 @@
 //!
 //! Gated on reference data from two independent oracles (Hugging Face and bitnet.cpp's server).
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
 
 use rusty_ternary::gguf::{Gguf, Value};
@@ -145,6 +146,10 @@ struct WordBuf {
     /// What each token and the next merge to: (rank, id), [`NO_MERGE`] where they do not.
     pairs: Vec<(u32, u32)>,
 }
+
+/// Words of more tokens than this merge through a heap: each merge of a shorter one walks and moves
+/// all its pairs, time in the square of its length.
+const LONG_WORD: usize = 64;
 
 /// Above every rank.
 const NO_MERGE: (u32, u32) = (u32::MAX, 0);
@@ -399,6 +404,11 @@ impl Tokenizer {
                 .chars()
                 .filter_map(|c| self.vocab.get(c.encode_utf8(&mut [0; 4]) as &str).copied()),
         );
+        if syms.len() > LONG_WORD {
+            self.merge_long(syms);
+            out.extend_from_slice(syms);
+            return;
+        }
         // Each pair is looked up once, and again only when a merge beside it changes a half.
         let look = |a: u32, b: u32| self.merges.get(&(a, b)).copied().unwrap_or(NO_MERGE);
         pairs.clear();
@@ -419,6 +429,41 @@ impl Tokenizer {
             }
         }
         out.extend_from_slice(syms);
+    }
+
+    /// [`Self::merge_word`]'s merges for a word of any length, in `n log n`: the lowest rank
+    /// first, the leftmost of equals.
+    fn merge_long(&self, syms: &mut Vec<u32>) {
+        /// In the place of a token that went into the one on its left.
+        const GONE: u32 = u32::MAX;
+        let n = syms.len();
+        // The tokens as a list both ways; `n` and above are its ends.
+        let mut next: Vec<usize> = (1..=n).collect();
+        let mut prev: Vec<usize> = (0..n).map(|i| i.checked_sub(1).unwrap_or(n)).collect();
+        // (rank, the left one's place, the two ids it was ranked for, the merged id).
+        let mut heap = BinaryHeap::new();
+        let ranked = |syms: &[u32], i: usize, j: usize| {
+            let (&a, &b) = (syms.get(i)?, syms.get(j)?);
+            let &(rank, merged) = self.merges.get(&(a, b))?;
+            Some(Reverse((rank, i, a, b, merged)))
+        };
+        heap.extend((1..n).filter_map(|j| ranked(syms, j - 1, j)));
+        while let Some(Reverse((_, i, a, b, merged))) = heap.pop() {
+            let j = next[i];
+            // A pair one of whose halves has merged since.
+            if syms[i] != a || syms.get(j) != Some(&b) {
+                continue;
+            }
+            syms[i] = merged;
+            syms[j] = GONE;
+            next[i] = next[j];
+            if let Some(p) = prev.get_mut(next[j]) {
+                *p = i;
+            }
+            heap.extend(ranked(syms, prev[i], i));
+            heap.extend(ranked(syms, i, next[i]));
+        }
+        syms.retain(|&s| s != GONE);
     }
 
     /// The bytes `id` decodes to (a special's own text); empty for an unknown id.
@@ -1144,6 +1189,32 @@ mod tests {
             assert_eq!(t.encode(&s, true)[..], [&[7], &want[..]].concat(), "{s:?}");
             assert_eq!(t.decode(&want), s);
         }
+    }
+
+    /// Words on both sides of where the heap takes over, and one far too long
+    /// for the walk over all its pairs at every merge.
+    #[test]
+    fn long_words_merge_as_short_ones_do() {
+        let (t, p) = (tiny_tokenizer(), Plain::new());
+        let pieces = [
+            "hello", "he", "ll", "o", "l", "or", "the", "th", "ld", "e", "w", "x",
+        ];
+        let mut rng = crate::tiny::Rng(23);
+        for n in (LONG_WORD - 8..=LONG_WORD + 8).chain([200, 517]) {
+            for _ in 0..12 {
+                let mut s = String::new();
+                while s.len() < n {
+                    s.push_str(pieces[rng.next() as usize % pieces.len()]);
+                }
+                s.truncate(n);
+                assert_eq!(t.encode(&s, false), p.encode(&s), "{s:?}");
+            }
+        }
+        let word = "hello".repeat((1 << 19) / 5);
+        let start = std::time::Instant::now();
+        let ids = t.encode(&word, false);
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+        assert_eq!(ids, vec![t.vocab["hello"]; word.len() / 5]);
     }
 
     /// Streamed text is the decoded text, whatever bytes the tokens cut it into: every four
