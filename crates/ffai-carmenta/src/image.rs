@@ -65,6 +65,23 @@ pub fn resize_bilinear(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize) 
     out
 }
 
+/// Where each output column of a bilinear resize from `sw` to `dw` columns
+/// reads: the left source column, the right one, and the fraction between.
+///
+/// It depends on the column alone, so one table serves every row and channel.
+fn bilinear_columns(sw: usize, dw: usize) -> Vec<(usize, usize, f32)> {
+    let sx = sw as f32 / dw as f32;
+    (0..dw)
+        .map(|ox| {
+            let fx = ((ox as f32 + 0.5) * sx - 0.5).max(0.0);
+            let (fx_i, wx) = ffai_core::fastmath::floor_frac_nonneg(fx);
+            let x0 = (fx_i as usize).min(sw - 1);
+            let x1 = (x0 + 1).min(sw - 1);
+            (x0, x1, wx)
+        })
+        .collect()
+}
+
 /// Bilinear resize that samples ONE CHANNEL of an interleaved `u8` image
 /// directly, without materialising an `f32` plane of the source first.
 ///
@@ -88,33 +105,41 @@ pub fn resize_bilinear_u8(
     dw: usize,
     dh: usize,
 ) -> Vec<f32> {
-    let sx = sw as f32 / dw as f32;
     let sy = sh as f32 / dh as f32;
-    // The channel must be inside the pixel, and saying so is not defensive
-    // tidying: it is the fact that lets the compiler prove `x * bpp + c` is
-    // inside a row of `sw * bpp` bytes and drop the per-pixel bounds check.
     assert!(c < bpp, "channel {c} is outside a {bpp}-byte pixel");
+    // Each output column's two samples as byte offsets into a source row.
+    let columns: Vec<(usize, usize, f32)> = bilinear_columns(sw, dw)
+        .into_iter()
+        .map(|(x0, x1, wx)| (x0 * bpp + c, x1 * bpp + c, wx))
+        .collect();
+    assert!(columns.iter().all(|&(i0, i1, _)| i0 < sw * bpp && i1 < sw * bpp));
     let mut out = vec![0f32; dw * dh];
     for oy in 0..dh {
         let fy = ((oy as f32 + 0.5) * sy - 0.5).max(0.0);
         let (fy_i, wy) = ffai_core::fastmath::floor_frac_nonneg(fy);
         let y0 = (fy_i as usize).min(sh - 1);
         let y1 = (y0 + 1).min(sh - 1);
-        // Interleaved rows of EXACTLY `sw * bpp` bytes. With `c < bpp` asserted
-        // and `x < sw`, `x * bpp + c` is inside the row by construction.
+        // Interleaved rows of EXACTLY `sw * bpp` bytes, the bound every offset
+        // in the table was held to above.
         let row0 = &src[y0 * sw * bpp..][..sw * bpp];
         let row1 = &src[y1 * sw * bpp..][..sw * bpp];
         let drow = &mut out[oy * dw..][..dw];
-        let at0 = |x: usize| f32::from(row0[x * bpp + c]);
-        let at1 = |x: usize| f32::from(row1[x * bpp + c]);
-        for ox in 0..dw {
-            let fx = ((ox as f32 + 0.5) * sx - 0.5).max(0.0);
-            let (fx_i, wx) = ffai_core::fastmath::floor_frac_nonneg(fx);
-            let x0 = (fx_i as usize).min(sw - 1);
-            let x1 = (x0 + 1).min(sw - 1);
-            let top = at0(x0) * (1.0 - wx) + at0(x1) * wx;
-            let bot = at1(x0) * (1.0 - wx) + at1(x1) * wx;
-            drow[ox] = top * (1.0 - wy) + bot * wy;
+        for (d, &(i0, i1, wx)) in drow.iter_mut().zip(&columns) {
+            // SAFETY: the assertion under the table says every offset in it is
+            // below `sw * bpp`, which is the length of both rows.
+            #[allow(unsafe_code)]
+            let [a, b, c, d1] = unsafe {
+                [
+                    *row0.get_unchecked(i0),
+                    *row0.get_unchecked(i1),
+                    *row1.get_unchecked(i0),
+                    *row1.get_unchecked(i1),
+                ]
+            }
+            .map(f32::from);
+            let top = a * (1.0 - wx) + b * wx;
+            let bot = c * (1.0 - wx) + d1 * wx;
+            *d = top * (1.0 - wy) + bot * wy;
         }
     }
     out
