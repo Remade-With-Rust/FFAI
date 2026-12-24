@@ -210,22 +210,84 @@ fn to_source_resolution(out: &DepthOutput, image: &ImageBuffer) -> Result<DepthO
     // spans exactly 4 canvas pixels — no canvas dimensions needed.
     let stride = 4.0f32;
 
+    let map_at = |p: usize, pad: f32| ffai_core::fastmath::floor_i32((p as f32 * lb.scale + pad) / stride);
+    // Which map column each source column reads is the same for every row, so
+    // it is worked out once. `map_at` never decreases, so the columns that
+    // land inside the map are one run, starting at `first`.
+    let inside = |m: i32, len: usize| usize::try_from(m).ok().filter(|&m| m < len);
+    let first = (0..sw).find(|&x| inside(map_at(x, lb.pad_x), out.width).is_some()).unwrap_or(sw);
+    let columns: Vec<usize> = (first..sw).map_while(|x| inside(map_at(x, lb.pad_x), out.width)).collect();
+
     let mut v = vec![f32::NAN; sw * sh];
     for y in 0..sh {
         // source -> canvas -> map
-        let cy = y as f32 * lb.scale + lb.pad_y;
-        let my = ffai_core::fastmath::floor_i32(cy / stride) as isize;
-        if my < 0 || my as usize >= out.height {
+        let Some(my) = inside(map_at(y, lb.pad_y), out.height) else {
             continue;
-        }
-        for x in 0..sw {
-            let cx = x as f32 * lb.scale + lb.pad_x;
-            let mx = ffai_core::fastmath::floor_i32(cx / stride) as isize;
-            if mx < 0 || mx as usize >= out.width {
-                continue;
-            }
-            v[y * sw + x] = out.depth[my as usize * out.width + mx as usize];
+        };
+        let row = &out.depth[my * out.width..(my + 1) * out.width];
+        let dst = &mut v[y * sw + first..][..columns.len()];
+        for (d, &mx) in dst.iter_mut().zip(&columns) {
+            // SAFETY: `inside` admitted only columns below `out.width`, which
+            // is the length of `row`.
+            #[allow(unsafe_code)]
+            let depth = unsafe { *row.get_unchecked(mx) };
+            *d = depth;
         }
     }
     Ok(DepthOutput { depth: v, width: sw, height: sh, letterbox: out.letterbox.clone() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ffai_core::types::{Letterbox, PixelFormat};
+
+    /// The resize with every pixel mapped on its own: the oracle.
+    fn per_pixel(out: &DepthOutput, lb: &Letterbox, sw: usize, sh: usize) -> Vec<f32> {
+        let stride = 4.0f32;
+        let mut v = vec![f32::NAN; sw * sh];
+        for y in 0..sh {
+            // source -> canvas -> map
+            let cy = y as f32 * lb.scale + lb.pad_y;
+            let my = ffai_core::fastmath::floor_i32(cy / stride) as isize;
+            if my < 0 || my as usize >= out.height {
+                continue;
+            }
+            for x in 0..sw {
+                let cx = x as f32 * lb.scale + lb.pad_x;
+                let mx = ffai_core::fastmath::floor_i32(cx / stride) as isize;
+                if mx < 0 || mx as usize >= out.width {
+                    continue;
+                }
+                v[y * sw + x] = out.depth[my as usize * out.width + mx as usize];
+            }
+        }
+        v
+    }
+
+    /// Up, down and at one to one, padded on either axis, and geometries that
+    /// leave part or all of the source outside the map: same bits, NaN for
+    /// what the map does not cover.
+    #[test]
+    fn column_table_matches_per_pixel_mapping() {
+        for (w, h) in [(16usize, 12usize), (5, 3), (1, 1)] {
+            let depth: Vec<f32> = (0..w * h).map(|i| i as f32 * 0.37 + 0.5).collect();
+            for (sw, sh) in [(64usize, 48usize), (200, 151), (33, 7), (1, 90)] {
+                for (scale, pad_x, pad_y) in
+                    [(1.0f32, 0.0f32, 0.0f32), (0.32, 0.0, 2.0), (0.3333, 7.0, 0.0), (2.5, 1.0, 1.0), (1.0, -9.0, -5.0), (1.0, 500.0, 0.0)]
+                {
+                    let lb = Letterbox { scale, pad_x, pad_y, orig_width: sw as u32, orig_height: sh as u32 };
+                    let out = DepthOutput { depth: depth.clone(), width: w, height: h, letterbox: Some(lb) };
+                    let image =
+                        ImageBuffer { width: sw as u32, height: sh as u32, format: PixelFormat::Gray8, data: vec![0; sw * sh] };
+                    let got = to_source_resolution(&out, &image).unwrap();
+                    let want = per_pixel(&out, &lb, sw, sh);
+                    assert_eq!((got.width, got.height), (sw, sh));
+                    for (i, (a, b)) in got.depth.iter().zip(&want).enumerate() {
+                        assert_eq!(a.to_bits(), b.to_bits(), "{w}x{h} -> {sw}x{sh} scale {scale} pixel {i}: {a} vs {b}");
+                    }
+                }
+            }
+        }
+    }
 }
