@@ -19,7 +19,9 @@
 //! to candle's `matmul` for anything else, so a new call shape is slower rather
 //! than wrong.
 
-use candle_core::{CpuStorage, CustomOp2, Layout, Result, Shape, Tensor};
+use candle_core::{CpuStorage, CustomOp2, Layout, Result, Shape, Storage, Tensor};
+
+use crate::kern::Panels;
 
 /// Is this a layout whose batch dims collapse to ONE skip?
 ///
@@ -270,6 +272,65 @@ pub fn matmul(a: &Tensor, b: &Tensor) -> Result<Tensor> {
     a.apply_op2_no_bwd(b, &MatMulUninit)
 }
 
+/// The weight of a linear layer, kept in the order this machine multiplies by it.
+pub(crate) enum Weight {
+    /// For the kernel in [`crate::kern`]: x86-64 with AVX2 and FMA.
+    Panels(Panels),
+    /// The checkpoint's `(outs, ins)`, for gemm: every other machine, and the
+    /// oracle arm.
+    Dense(Tensor),
+}
+
+impl Weight {
+    /// From an `(outs, ins)` tensor. The copy into panels happens here, once.
+    pub(crate) fn new(w: &Tensor) -> Result<Self> {
+        let (outs, ins) = w.dims2()?;
+        let w = w.contiguous()?;
+        if off() || !crate::kern::have_fma() || w.dtype() != candle_core::DType::F32 {
+            return Ok(Self::Dense(w));
+        }
+        Ok(Self::Panels(with_floats(&w, |w| Panels::new(w, outs, ins))?))
+    }
+
+    /// Outputs of the layer.
+    pub(crate) fn outs(&self) -> usize {
+        match self {
+            Self::Panels(p) => p.outs(),
+            Self::Dense(w) => w.dims()[0],
+        }
+    }
+
+    /// `x @ w^T`: `(.., ins)` to `(.., outs)`.
+    ///
+    /// The two arms add the same products in different orders, so they are
+    /// float-close to each other and not bit-identical.
+    pub(crate) fn mul(&self, x: &Tensor) -> Result<Tensor> {
+        let mut shape = x.dims().to_vec();
+        let Some(last) = shape.last_mut() else {
+            candle_core::bail!("a linear layer takes no scalar")
+        };
+        let ins = std::mem::replace(last, self.outs());
+        match self {
+            Self::Panels(p) => {
+                if ins != p.ins() {
+                    candle_core::bail!("{ins} inputs for a weight of {}", p.ins());
+                }
+                Tensor::from_vec(with_floats(&x.contiguous()?, |x| p.mul(x))?, shape, x.device())
+            }
+            Self::Dense(w) => matmul(&x.reshape(((), ins))?, &w.t()?)?.reshape(shape),
+        }
+    }
+}
+
+/// The floats of a contiguous CPU tensor.
+fn with_floats<R>(x: &Tensor, f: impl FnOnce(&[f32]) -> R) -> Result<R> {
+    let (storage, layout) = x.storage_and_layout();
+    let (Storage::Cpu(CpuStorage::F32(v)), Some((from, to))) = (&*storage, layout.contiguous_offsets()) else {
+        candle_core::bail!("expected a contiguous f32 tensor on the CPU, got {:?}", x.shape())
+    };
+    Ok(f(&v[from..to]))
+}
+
 /// `FFAI_ARGUS_MATMUL_CANDLE=1` routes every product back through candle's
 /// zero-filling `matmul` — the oracle arm, read once.
 fn off() -> bool {
@@ -288,6 +349,21 @@ fn off() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_weight_in_panels_matches_the_dense_one() {
+        let d = candle_core::Device::Cpu;
+        // Outputs past a panel, and an activation that is not contiguous.
+        let w = Tensor::rand(-1f32, 1.0, (70, 48), &d).expect("w");
+        let x = Tensor::rand(-1f32, 1.0, (2, 48, 9), &d).expect("x").transpose(1, 2).expect("t");
+        let weight = Weight::new(&w).expect("weight");
+        let got = weight.mul(&x).expect("mul");
+        assert_eq!((weight.outs(), got.dims()), (70, &[2, 9, 70][..]));
+        let want = Weight::Dense(w).mul(&x.contiguous().expect("c")).expect("dense");
+        let far = (got - want).and_then(|d| d.abs()?.max_all()?.to_scalar::<f32>()).expect("diff");
+        assert!(far < 1e-5, "{far}");
+        assert!(weight.mul(&Tensor::zeros((3, 47), candle_core::DType::F32, &d).expect("z")).is_err());
+    }
 
     #[test]
     fn the_remembered_parallelism_is_candles_rule() {

@@ -37,6 +37,7 @@
 use candle_core::{DType, Device, Module, Result as CandleResult, Tensor};
 use candle_nn::VarBuilder;
 use candle_transformers::models::siglip;
+use crate::mm::Weight;
 use crate::par::prelude::*;
 
 /// The connector's tensor name in the checkpoint. One tensor, no bias.
@@ -58,7 +59,7 @@ enum Tower {
 pub struct SmolVlmVision {
     tower: Tower,
     /// `(hidden * scale^2) -> text_hidden`, e.g. `12288 -> 576`.
-    proj: Tensor,
+    proj: Weight,
     scale_factor: usize,
 }
 
@@ -115,7 +116,7 @@ impl SmolVlmVision {
         }
         Ok(Self {
             tower,
-            proj,
+            proj: Weight::new(&proj)?,
             scale_factor,
         })
     }
@@ -173,9 +174,8 @@ impl SmolVlmVision {
             let x = x.transpose(1, 2)?.contiguous()?;
             x.reshape((b, (side / s) * (side / s), dim * s * s))?
         };
-        // One matmul, no bias — through a FLAT 2D product, not `broadcast_matmul`.
-        //
-        // `broadcast_matmul` stretches the `(12288, 576)` weight to the batch
+        // One matmul, no bias, through a flat 2-D product ([`Weight::mul`]) and not
+        // `broadcast_matmul`, which stretches the `(12288, 576)` weight to the batch
         // shape. The batch dim here is always 1 and `x` is contiguous, so the
         // stretch buys nothing and costs a great deal
         // (`examples/connector_probe`, best of 10):
@@ -193,10 +193,7 @@ impl SmolVlmVision {
         // and their summation order are unchanged. `text.rs::linear` records
         // the same finding at the other end of the model (33x at seq 1), so
         // this is a trap of candle's API rather than of either call site.
-        let (b, n, k) = x.dims3()?;
-        let w = self.proj.to_dtype(x.dtype())?.t()?;
-        let out = w.dim(1)?;
-        crate::mm::matmul(&x.reshape((b * n, k))?, &w)?.reshape((b, n, out))
+        self.proj.mul(&x)
     }
 }
 

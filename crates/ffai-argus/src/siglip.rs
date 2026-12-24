@@ -38,9 +38,9 @@
 //!
 //! # What is NOT changed
 //!
-//! Every matmul still goes through candle, and so do `Conv2d`, `Linear` and
-//! `LayerNorm`. This is not a tensor library; it is the same graph with the
-//! memory-bound steps rewritten.
+//! The graph. This is not a tensor library; it is the same graph with the
+//! memory-bound steps rewritten, and its linear layers on a kernel of their own
+//! where the machine has one ([`crate::mm`]).
 //!
 //! # How it is gated
 //!
@@ -54,6 +54,8 @@
 
 use candle_core::{IndexOp, Module, Result as CandleResult, Tensor};
 use candle_nn::{Conv2dConfig, LayerNorm, Linear, VarBuilder};
+
+use crate::mm::Weight;
 use candle_transformers::models::siglip::VisionConfig;
 use crate::par::prelude::*;
 
@@ -89,12 +91,12 @@ fn kernels_parallel() -> bool {
 
 /// Patch + position embeddings.
 struct Embeddings {
-    /// The patch conv as a flat `(patch*patch*C, hidden)` matrix — see
-    /// [`Embeddings::new`]. The `Conv2d` it is derived from is NOT retained:
+    /// The patch conv as a flat linear layer, `patch*patch*C` in and `hidden`
+    /// out — see [`Embeddings::new`]. The `Conv2d` it is derived from is NOT retained:
     /// it was briefly kept as a "fallback", which the compiler correctly
     /// reported as a never-read field. A fallback nothing can reach is not a
     /// fallback — the equality this rests on is gated by a test instead.
-    w_flat: Tensor,
+    w_flat: Weight,
     bias: Option<Tensor>,
     channels: usize,
     position: Tensor,
@@ -118,7 +120,7 @@ impl Embeddings {
             candle_nn::embedding(side * side, cfg.hidden_size, vb.pp("position_embedding"))?
                 .embeddings()
                 .clone();
-        // The patch conv, ALSO kept as a flat `(patch*patch*C, hidden)` matrix.
+        // The patch conv, kept as a flat linear layer.
         //
         // Stride equals the kernel, so this convolution is non-overlapping and
         // its im2col is a pure PERMUTATION — no element is duplicated, which is
@@ -127,11 +129,8 @@ impl Embeddings {
         // at 113 GF/s against **4.146 ms** at 291 GF/s for the matmul, and the
         // matmul form also emits `(seq, hidden)` directly, deleting the
         // `flatten+transpose` that followed. 18.1 ms -> ~5 ms per tile.
-        let w_flat = patch
-            .weight()
-            .reshape((cfg.hidden_size, cfg.num_channels * cfg.patch_size * cfg.patch_size))?
-            .t()?
-            .contiguous()?;
+        let ins = cfg.num_channels * cfg.patch_size * cfg.patch_size;
+        let w_flat = Weight::new(&patch.weight().reshape((cfg.hidden_size, ins))?)?;
         let bias = patch.bias().cloned();
         Ok(Self {
             w_flat,
@@ -168,8 +167,8 @@ impl Embeddings {
         // per element.
         let cols = pixel_values.apply_op1_no_bwd(&Im2colOp { p })?;
         crate::cost::copy((b * seq * k) as u64);
-        let xs = crate::mm::matmul(&cols, &self.w_flat)?;
-        let c_out = self.w_flat.dim(1)?;
+        let xs = self.w_flat.mul(&cols)?;
+        let c_out = self.w_flat.outs();
         crate::cost::matmul(1, (b * seq) as u64, k as u64, c_out as u64);
         // Both adds in ONE parallel pass — see [`EmbedAddOp`]. candle's two
         // chained `broadcast_add`s are single-threaded and each traverses the
@@ -181,16 +180,6 @@ impl Embeddings {
         crate::cost::elementwise((c_out * seq) as u64, 2, 1);
         Ok(out)
     }
-}
-
-/// `x @ w^T` for a `(b, seq, in)` activation through [`crate::mm::matmul`] —
-/// the same 2-D product `candle_nn::Linear` reaches at batch 1, minus the
-/// zero fill of its output.
-fn linear_nobias(l: &Linear, x: &Tensor) -> CandleResult<Tensor> {
-    let (b, s, i) = x.dims3()?;
-    let w = l.weight();
-    let o = w.dim(0)?;
-    crate::mm::matmul(&x.reshape((b * s, i))?, &w.t()?)?.reshape((b, s, o))
 }
 
 /// `(b, c, gh*p, gw*p)` pixels -> `(b*gh*gw, c*p*p)` patch rows: the
@@ -332,22 +321,22 @@ struct Layer {
     /// [`Layer::load`]), so the `(1,12,1024,1024)` scaling pass disappears.
     /// **Bias-free.** Its bias lives in `qkv_bias`, folded into the packed
     /// permute-copy that follows — see [`PackedQkvOp`].
-    qkv: Linear,
+    qkv: Weight,
     qkv_bias: Option<Tensor>,
     /// **Bias-free.** Its bias lives in `out_bias`, folded into the residual
     /// add that follows — see [`AddBiasOp`].
-    out_proj: Linear,
+    out_proj: Weight,
     out_bias: Option<Tensor>,
     ln2: LayerNorm,
     /// `ln2`'s weight and bias as host slices, for the fused residual+LN.
     ln2_wb: Option<LnParams>,
     /// **Bias-free.** Its bias lives in `fc1_bias` and is folded into the
     /// GELU that follows — see [`GeluBiasOp`].
-    fc1: Linear,
+    fc1: Weight,
     fc1_bias: Option<Tensor>,
     /// **Bias-free.** Its bias lives in `fc2_bias`, folded into the residual
     /// add that follows — see [`AddBiasOp`].
-    fc2: Linear,
+    fc2: Weight,
     fc2_bias: Option<Tensor>,
     heads: usize,
     head_dim: usize,
@@ -389,10 +378,10 @@ impl Layer {
 
         // Load each projection ONCE, then split the bias off to the kernel
         // downstream that already reads and writes every element.
-        let (qkv, qkv_bias) = split_bias(qkv);
-        let out = split_bias(candle_nn::linear(hidden, hidden, attn.pp("out_proj"))?);
-        let fc1 = split_bias(candle_nn::linear(hidden, cfg.intermediate_size, vb.pp("mlp.fc1"))?);
-        let fc2 = split_bias(candle_nn::linear(cfg.intermediate_size, hidden, vb.pp("mlp.fc2"))?);
+        let (qkv, qkv_bias) = split_bias(&qkv)?;
+        let out = split_bias(&candle_nn::linear(hidden, hidden, attn.pp("out_proj"))?)?;
+        let fc1 = split_bias(&candle_nn::linear(hidden, cfg.intermediate_size, vb.pp("mlp.fc1"))?)?;
+        let fc2 = split_bias(&candle_nn::linear(cfg.intermediate_size, hidden, vb.pp("mlp.fc2"))?)?;
 
         let ln2 = candle_nn::layer_norm(hidden, cfg.layer_norm_eps, vb.pp("layer_norm2"))?;
         let ln2_wb = ln_params(&ln2)?;
@@ -433,7 +422,7 @@ impl Layer {
         // layer_norm: one pass, plus the mean/var reduction over the same data.
         crate::cost::elementwise(bu * sq * hd, 2, 1);
         let t = prof::now();
-        let qkv = linear_nobias(&self.qkv, &normed)?;
+        let qkv = self.qkv.mul(&normed)?;
         prof::add("qkv linear", t);
         crate::cost::matmul(1, bu * sq, hd, 3 * hd);
         // ONE copy, not three.
@@ -658,7 +647,7 @@ impl Layer {
         let (b, seq, hidden) = attn.dims3()?;
         let _ = (b, seq, hidden);
         let t = prof::now();
-        let out = linear_nobias(&self.out_proj, attn)?;
+        let out = self.out_proj.mul(attn)?;
         prof::add("out_proj", t);
         crate::cost::matmul(1, bu * sq, hd, hd);
         let t = prof::now();
@@ -689,9 +678,9 @@ impl Layer {
 
         // ---- mlp -----------------------------------------------------------
         let residual = &xs;
-        let inter = self.fc1.weight().dims()[0] as u64;
+        let inter = self.fc1.outs() as u64;
         let t = prof::now();
-        let h = linear_nobias(&self.fc1, &normed)?;
+        let h = self.fc1.mul(&normed)?;
         prof::add("fc1", t);
         crate::cost::matmul(1, bu * sq, hd, inter);
         let t = prof::now();
@@ -704,7 +693,7 @@ impl Layer {
         };
         prof::add("gelu+bias", t);
         let t = prof::now();
-        let down = linear_nobias(&self.fc2, &h)?;
+        let down = self.fc2.mul(&h)?;
         prof::add("fc2", t);
         crate::cost::matmul(1, bu * sq, inter, hd);
         let t = prof::now();
@@ -2162,15 +2151,14 @@ pub(crate) fn avx2_only() -> bool {
     }
 }
 
-/// Split a loaded `Linear` into a bias-free one and its bias.
+/// Split a loaded `Linear` into its weight, ready to multiply by, and its bias.
 ///
 /// The bias is not dropped — it is handed to whichever kernel already touches
 /// every element downstream ([`GeluBiasOp`], [`AddBiasOp`], [`PackedQkvOp`]),
 /// which absorbs it for free. Loading the projection once and splitting is what
 /// keeps this from doubling the weight read at construction.
-fn split_bias(l: Linear) -> (Linear, Option<Tensor>) {
-    let bias = l.bias().cloned();
-    (Linear::new(l.weight().clone(), None), bias)
+fn split_bias(l: &Linear) -> CandleResult<(Weight, Option<Tensor>)> {
+    Ok((Weight::new(l.weight())?, l.bias().cloned()))
 }
 
 /// `residual + projection + bias` — three tensors, ONE pass.
