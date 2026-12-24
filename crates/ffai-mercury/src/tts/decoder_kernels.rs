@@ -776,9 +776,8 @@ impl FlatDecoder {
             // so it is computed once per stage, not three times (two full
             // multi-MB passes eliminated, bit-exact).
             let t0 = clock();
-            let mut lx = vec![0f32; x.len()];
-            leaky_into(&x, &mut lx, 0.1);
-            let mut scratch = vec![0f32; x.len()];
+            let lx = crate::buf::filled_f32(x.len(), |lx| leaky_into(&x, lx, 0.1));
+            let mut scratch = Vec::new();
             let d = t0.elapsed().as_secs_f64();
             t_glue += d;
             t_act += d;
@@ -793,7 +792,7 @@ impl FlatDecoder {
                 rb[0].conv_into(&lx, len, &mut y);
                 t_conv += t0.elapsed().as_secs_f64();
                 let t0 = clock();
-                leaky_into(&y, &mut scratch, 0.1);
+                crate::buf::refill_f32(&mut scratch, y.len(), |s| leaky_into(&y, s, 0.1));
                 let d = t0.elapsed().as_secs_f64();
                 t_glue += d;
                 t_act += d;
@@ -1256,10 +1255,9 @@ impl FlatFlow {
             let pad = coupling.pad;
             crate::asr::profile::counters()
                 .memset_bytes
-                .add_n((c * k * len + 2 * c * len) * 4);
-            let mut cols = vec![0f32; c * k * len];
+                .add_n(c * len * 4);
+            let (mut cols, mut acts) = (Vec::new(), Vec::new());
             let mut skip = vec![0f32; c * len];
-            let mut acts = vec![0f32; c * len];
             let n_layers = coupling.in_t.len();
             for i in 0..n_layers {
                 let t0 = clock();
@@ -1267,22 +1265,24 @@ impl FlatFlow {
                 // j−pad — one copy_from_slice for the overlap, zeros for
                 // the 0–2 edge cells. (The per-element branchy version of
                 // this gather was half of v2's loss.)
-                for ci in 0..c {
-                    let src = &h[ci * len..(ci + 1) * len];
-                    for j in 0..k {
-                        let row = &mut cols[(ci * k + j) * len..(ci * k + j + 1) * len];
-                        let off = j as isize - pad as isize;
-                        if off >= 0 {
-                            let o = off as usize;
-                            row[..len - o].copy_from_slice(&src[o..]);
-                            row[len - o..].iter_mut().for_each(|v| *v = 0.0);
-                        } else {
-                            let o = (-off) as usize;
-                            row[..o].iter_mut().for_each(|v| *v = 0.0);
-                            row[o..].copy_from_slice(&src[..len - o]);
+                crate::buf::refill_f32(&mut cols, c * k * len, |cols| {
+                    for ci in 0..c {
+                        let src = &h[ci * len..(ci + 1) * len];
+                        for j in 0..k {
+                            let row = &mut cols[(ci * k + j) * len..(ci * k + j + 1) * len];
+                            let off = j as isize - pad as isize;
+                            if off >= 0 {
+                                let o = off as usize;
+                                row[..len - o].copy_from_slice(&src[o..]);
+                                row[len - o..].iter_mut().for_each(|v| *v = 0.0);
+                            } else {
+                                let o = (-off) as usize;
+                                row[..o].iter_mut().for_each(|v| *v = 0.0);
+                                row[o..].copy_from_slice(&src[..len - o]);
+                            }
                         }
                     }
-                }
+                });
                 let a = mm(&coupling.in_t[i], c * k, &cols)?;
                 t_conv_in += t0.elapsed().as_secs_f64();
                 // Fused gate: tanh(a[..c]) · sigmoid(a[c..2c]), rayon over
@@ -1300,22 +1300,24 @@ impl FlatFlow {
                 let in_b = coupling.in_b[i].as_deref();
                 read(&a, &mut |a| {
                     let (gate_t, gate_s) = a.split_at(c * len);
-                    acts.par_chunks_mut(len)
-                        .zip(gate_t.par_chunks(len).zip(gate_s.par_chunks(len)))
-                        .enumerate()
-                        .for_each(|(ch, (dst, (at, as_)))| match in_b {
-                            Some(b) => {
-                                let (bt, bs) = (b[ch], b[c + ch]);
-                                for ((d, &t), &s) in dst.iter_mut().zip(at).zip(as_) {
-                                    *d = fast_tanh_exp(t + bt) * fast_sigmoid(s + bs);
+                    crate::buf::refill_f32(&mut acts, c * len, |acts| {
+                        acts.par_chunks_mut(len)
+                            .zip(gate_t.par_chunks(len).zip(gate_s.par_chunks(len)))
+                            .enumerate()
+                            .for_each(|(ch, (dst, (at, as_)))| match in_b {
+                                Some(b) => {
+                                    let (bt, bs) = (b[ch], b[c + ch]);
+                                    for ((d, &t), &s) in dst.iter_mut().zip(at).zip(as_) {
+                                        *d = fast_tanh_exp(t + bt) * fast_sigmoid(s + bs);
+                                    }
                                 }
-                            }
-                            None => {
-                                for ((d, &t), &s) in dst.iter_mut().zip(at).zip(as_) {
-                                    *d = fast_tanh_exp(t) * fast_sigmoid(s);
+                                None => {
+                                    for ((d, &t), &s) in dst.iter_mut().zip(at).zip(as_) {
+                                        *d = fast_tanh_exp(t) * fast_sigmoid(s);
+                                    }
                                 }
-                            }
-                        });
+                            });
+                    });
                 })?;
                 t_gate += t0.elapsed().as_secs_f64();
                 let t0 = clock();
