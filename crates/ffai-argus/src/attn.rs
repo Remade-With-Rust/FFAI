@@ -54,7 +54,8 @@ impl Seen {
 }
 
 /// Attention of the query rows `q` (`hd` floats each) over one head, written to
-/// rows of `hd` floats every `ds` in `dst`.
+/// rows of `hd` floats every `ds` in `dst`: all of each row, and nothing between
+/// them.
 ///
 /// `rows` is the number of query rows in the whole product this block is a part
 /// of: it decides the order of the sums, so that the split into blocks does not.
@@ -69,7 +70,7 @@ unsafe fn attend_block(
     seen: Seen,
     rows: usize,
     scores: &mut [MaybeUninit<f32>],
-    dst: &mut [f32],
+    dst: &mut [MaybeUninit<f32>],
     ds: usize,
     rk: RowKernels,
 ) {
@@ -114,7 +115,7 @@ unsafe fn attend_block(
     // values, and `m` rows of `hd` floats every `ds` (asserted). A row of values
     // is `hd / 32` panels side by side.
     unsafe {
-        let (v, o) = (head.values.as_ptr(), dst.as_mut_ptr());
+        let (v, o) = (head.values.as_ptr(), dst.as_mut_ptr().cast());
         if hd == 64 {
             product::<64>(&b, m, at, wide, v, o, ds, false);
         } else {
@@ -124,7 +125,9 @@ unsafe fn attend_block(
     for (o, sum) in dst.chunks_mut(ds).zip(&sums[..m]) {
         // A row's largest score adds exp(0), so its sum is at least 1.
         let inv = 1.0 / sum;
-        for x in &mut o[..hd] {
+        // SAFETY: the `hd` floats of an output row, just written.
+        let o = unsafe { std::slice::from_raw_parts_mut(o[..hd].as_mut_ptr().cast::<f32>(), hd) };
+        for x in o {
             *x *= inv;
         }
     }
@@ -211,16 +214,38 @@ impl Kv {
     ///
     /// Query heads share the cache's in equal runs (GQA).
     pub(crate) fn attend(&self, rows: &[f32], wide: usize, heads: usize, pos: usize, turns: Turns<'_>) -> Vec<f32> {
-        let (hd, seq, hidden) = (self.hd, rows.len() / wide, heads * self.hd);
+        let (seq, hidden) = (rows.len() / wide, heads * self.hd);
         let reps = heads / self.heads;
         assert!(
             crate::kern::have_fma() && pos + seq <= self.cap && hidden <= wide && reps * self.heads == heads,
             "{heads} heads at {pos}+{seq} of {}",
             self.cap
         );
+        let mut out = Vec::with_capacity(seq * hidden);
+        self.attend_into(rows, wide, heads, pos, turns, &mut out.spare_capacity_mut()[..seq * hidden]);
+        // SAFETY: each block below writes `hd` floats a row and head, and the
+        // blocks are all rows and all heads.
+        #[allow(unsafe_code)]
+        unsafe {
+            out.set_len(seq * hidden);
+        }
+        out
+    }
+
+    /// [`Kv::attend`], its shapes checked, into `out`: every element is written.
+    fn attend_into(
+        &self,
+        rows: &[f32],
+        wide: usize,
+        heads: usize,
+        pos: usize,
+        turns: Turns<'_>,
+        out: &mut [MaybeUninit<f32>],
+    ) {
+        let (hd, seq, hidden) = (self.hd, rows.len() / wide, heads * self.hd);
+        let reps = heads / self.heads;
         let rk = ffai_core::fastmath::row_kernels();
         let keys = (pos + seq).next_multiple_of(WIDE);
-        let mut out = vec![0f32; seq * hidden];
         if seq == 1 {
             // One row a head: the heads that share keys make a block of them.
             let mut q = vec![0f32; hidden];
@@ -236,7 +261,7 @@ impl Kv {
                     attend_block(self.head(g), q, seen, reps, scores.spare_capacity_mut(), o, hd, rk);
                 }
             }
-            return out;
+            return;
         }
         let m = block_rows(seq, keys);
         out.par_chunks_mut(m * hidden).enumerate().for_each_init(
@@ -258,7 +283,6 @@ impl Kv {
                 }
             },
         );
-        out
     }
 }
 
