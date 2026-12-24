@@ -443,8 +443,9 @@ fn intervals(isa: Isa, h8: &HeadQ8, x: &[f32], sc: &mut Scratch, keep_lo: bool) 
         .par_chunks_mut(CHUNK)
         .zip(sc.hi.par_chunks_mut(CHUNK))
         .zip(h8.q.as_slice().par_chunks(CHUNK * cols))
-        .enumerate()
-        .map(|(ci, ((dots, hi), q))| {
+        .zip(h8.scale.par_chunks(CHUNK))
+        .zip(h8.c.par_chunks(CHUNK).zip(h8.sq.par_chunks(CHUNK)))
+        .map(|((((dots, hi), q), scale), (c, sq))| {
             if let Some((t, _)) = int {
                 let mut d = [0i64; CHUNK];
                 let d = &mut d[..dots.len()];
@@ -463,12 +464,11 @@ fn intervals(isa: Isa, h8: &HeadQ8, x: &[f32], sc: &mut Scratch, keep_lo: bool) 
             } else {
                 simd::i8f_matvec(isa, q, x, dots);
             }
-            let base = ci * CHUNK;
             let mut lo_max = f32::NEG_INFINITY;
-            for (j, (d, h)) in dots.iter_mut().zip(hi.iter_mut()).enumerate() {
-                let r = base + j;
-                let av = *d * h8.scale[r];
-                let b = (h8.c[r] * xn + h8.sq[r] * en) * 1.0001 + 1e-6 * av.abs();
+            let bounds = scale.iter().zip(c.iter().zip(sq));
+            for ((d, h), (&s, (&c, &sq))) in dots.iter_mut().zip(hi).zip(bounds) {
+                let av = *d * s;
+                let b = (c * xn + sq * en) * 1.0001 + 1e-6 * av.abs();
                 *h = av + b;
                 lo_max = lo_max.max(av - b);
                 if keep_lo {
