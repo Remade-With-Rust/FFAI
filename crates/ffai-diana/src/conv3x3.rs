@@ -771,15 +771,16 @@ fn conv3x3_gemm_res(
         // The 3x3 path carries 39 % of the pipeline against 1x1's 17 %, and
         // was left unfused when 1x1 was done because its earlier refutation
         // had not yet been re-tested against the new allocator baseline.
-        if !act && bias.is_none() {
-            return y.reshape((n, c_out, oh, ow));
-        }
         if crate::blocks::fuse_disabled() || !act {
             let mut y = y;
             if let Some(b) = bias {
                 y = y.broadcast_add(&b.reshape((c_out, 1))?)?;
             }
-            return y.reshape((n, c_out, oh, ow));
+            let y = y.reshape((n, c_out, oh, ow))?;
+            return match res {
+                Some(r) => crate::cpuop::add_assign(y, r),
+                None => Ok(y),
+            };
         }
         let bias_v: Option<Vec<f32>> = match bias {
             Some(b) => Some(crate::cpuop::bias_vec(b)?),
@@ -1268,6 +1269,26 @@ mod tests {
             assert_eq!(got.dims(), want.dims(), "shape {ci}->{co} {h}x{w}");
             let d = max_rel(&got, &want);
             assert!(d < 1e-5, "{ci}->{co} {h}x{w}: max rel {d:.3e}");
+        }
+    }
+
+    /// The residual is part of the result with and without the activation and
+    /// the bias, whichever kernel runs (8 channels: GEMM, 16: Winograd).
+    #[test]
+    fn residual_is_never_dropped() {
+        let dev = Device::Cpu;
+        for c in [8usize, 16] {
+            let x = Tensor::randn(0f32, 1.0, (1, c, 9, 12), &dev).unwrap();
+            let wt = Tensor::randn(0f32, 0.3, (c, c, 3, 3), &dev).unwrap();
+            let b = Tensor::randn(0f32, 1.0, c, &dev).unwrap();
+            for act in [false, true] {
+                for bias in [None, Some(&b)] {
+                    let want = (conv3x3(&x, &wt, bias, act).unwrap() + &x).unwrap();
+                    let got = conv3x3_residual(&x, &wt, bias, act, &x).unwrap();
+                    let d = max_rel(&got, &want);
+                    assert!(d < 1e-6, "c={c} act={act} bias={}: max rel {d:.3e}", bias.is_some());
+                }
+            }
         }
     }
 
