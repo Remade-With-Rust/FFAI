@@ -18,22 +18,22 @@
 //! and are approximated by position rules here; a handful of espeak lexical
 //! quirks (`faced → fˈeɪsd`) are not reproduced.
 
-use std::collections::HashMap;
 use std::path::Path;
 
 use ffai_core::error::{Error, Result};
 
 use super::lexicon::{Lexicon, Phone, arpa};
 use super::normalize::normalize;
+use super::word_map::WordMap;
 
 pub struct Phonemizer {
     lexicon: Lexicon,
     /// Closed-class words espeak reduces or de-stresses; `[1]` is the
     /// before-vowel variant where espeak has one (`the` → ðə/ðɪʲ).
-    function_words: HashMap<&'static str, [&'static str; 2]>,
+    function_words: WordMap<&'static str, [&'static str; 2]>,
     /// Word pairs espeak fuses into one phonetic token, with their own
     /// internal reductions (`was a` → wʌzɐ); `[1]` is the before-vowel form.
-    collocations: HashMap<(&'static str, &'static str), [&'static str; 2]>,
+    collocations: WordMap<(&'static str, &'static str), [&'static str; 2]>,
 }
 
 impl Phonemizer {
@@ -633,8 +633,8 @@ fn espeak_lexical_exceptions(word: &str) -> Option<&'static str> {
 /// Closed-class words espeak reduces, de-stresses, or secondary-stresses —
 /// exactly the words whose CMU entries (always primary-stressed) diverge
 /// from espeak. `["", ""]` never occurs; `[x, ""]` means no vowel variant.
-fn function_words() -> HashMap<&'static str, [&'static str; 2]> {
-    let mut m = HashMap::new();
+fn function_words() -> WordMap<&'static str, [&'static str; 2]> {
+    let mut m = WordMap::default();
     let mut put = |w: &'static str, a: &'static str, b: &'static str| {
         m.insert(w, [a, if b.is_empty() { a } else { b }]);
     };
@@ -753,8 +753,8 @@ fn function_words() -> HashMap<&'static str, [&'static str; 2]> {
 /// Word pairs espeak fuses into one token, with internal sandhi that plain
 /// concatenation would not produce (`of a` → əvə, `at a` → æɾə). Only pairs
 /// OBSERVED in the train fixtures — no invented generalizations.
-fn collocations() -> HashMap<(&'static str, &'static str), [&'static str; 2]> {
-    let mut m = HashMap::new();
+fn collocations() -> WordMap<(&'static str, &'static str), [&'static str; 2]> {
+    let mut m = WordMap::default();
     let mut put = |a: &'static str, b: &'static str, x: &'static str, y: &'static str| {
         m.insert((a, b), [x, if y.is_empty() { x } else { y }]);
     };

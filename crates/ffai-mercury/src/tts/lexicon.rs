@@ -6,12 +6,14 @@
 //! vendored (principle 4). ~134k entries parse in well under 100 ms and cost
 //! ~15 MiB resident, which is noise next to any acoustic model.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::hash::BuildHasherDefault;
 use std::ops::Range;
 use std::path::Path;
 
 use ffai_core::error::{Error, Result};
+
+use super::word_map::WordMap;
 
 /// One ARPABET phone: symbol without the stress digit, plus the stress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,7 +128,7 @@ impl Phone {
 /// out of scope until a corpus shows it costing intelligibility.
 pub struct Lexicon {
     /// Where in `phones` each word's pronunciation lies.
-    entries: HashMap<String, Range<usize>>,
+    entries: WordMap<String, Range<usize>>,
     /// Every pronunciation, one behind the other.
     phones: Vec<Phone>,
 }
@@ -170,7 +172,8 @@ impl Lexicon {
         // The real file has 28.7 bytes per word and 4.5 per phone. Reserving a
         // little more than that spares growing (and rehashing) on the way; both
         // are bounded by the size of the file.
-        let mut entries = HashMap::with_capacity(text.len() / 28);
+        let mut entries =
+            WordMap::with_capacity_and_hasher(text.len() / 28, BuildHasherDefault::new());
         let mut all: Vec<Phone> = Vec::with_capacity(text.len() / 4);
         for line in text.lines() {
             let line = line.split('#').next().unwrap_or("").trim();
@@ -228,6 +231,7 @@ impl Lexicon {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     fn write_temp(content: &str) -> std::path::PathBuf {
         let path = std::env::temp_dir().join("ffai_lexicon_test.dict");

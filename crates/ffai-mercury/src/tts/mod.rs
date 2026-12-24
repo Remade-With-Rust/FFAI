@@ -21,6 +21,7 @@ pub mod phoneme_ids;
 pub mod phonemize;
 pub mod piper_candle;
 pub mod vits;
+mod word_map;
 
 pub use piper_candle::PiperCandle;
 
