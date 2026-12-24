@@ -1453,6 +1453,7 @@ impl TextTower {
         // The measurement arms are arms of the path on tensors.
         let own_attention = blocks.first().is_some_and(|b| b.qkv.dense().is_none())
             && crate::attn::takes(cfg.head_dim)
+            && crate::attn::shares(cfg.heads, cfg.kv_heads)
             && decode_attn_arm() == DecodeArm::Gemm
             && text_late_norm();
         Ok(Self {
@@ -2489,6 +2490,39 @@ mod tests {
                 }
                 pos += len;
             }
+        }
+    }
+
+    /// More query heads to a key head than a block has rows: a checkpoint like
+    /// any other, for the path on tensors.
+    #[test]
+    fn many_heads_over_one_match_gemm() {
+        let cfg = Cfg { layers: 1, hidden: 2048, heads: 64, kv_heads: 1, head_dim: 32, inter: 40, ..tiny::CFG };
+        let [mut ours, mut gemm] = both_ways(cfg);
+        let mut pos = 0;
+        for len in [5, 1] {
+            let ids: Vec<u32> = (pos..pos + len).map(|i| i as u32 * 7).collect();
+            let x = gemm.embed(&Tensor::new(&ids[..], &Device::Cpu).expect("ids")).expect("embed");
+            let [a, b] = [&mut ours, &mut gemm]
+                .map(|t| t.forward(&x, pos).and_then(|l| l.flatten_all()?.to_vec1::<f32>()).expect("logits"));
+            let size = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+            for (i, (a, b)) in a.iter().zip(&b).enumerate() {
+                assert!((a - b).abs() <= 1e-4 * size, "{len} at {pos}, logit {i}: {a} for {b}");
+            }
+            pos += len;
+        }
+    }
+
+    /// A panic here would come under the engine's lock on the decoder, and every
+    /// later call would find that poisoned.
+    #[test]
+    fn heads_that_do_not_share_evenly_are_an_error() {
+        let cfg = Cfg { hidden: 192, heads: 3, ..tiny::WIDE };
+        let [mut ours, _] = both_ways(cfg);
+        for len in [4u32, 1] {
+            let ids: Vec<u32> = (0..len).collect();
+            let x = ours.embed(&Tensor::new(&ids[..], &Device::Cpu).expect("ids")).expect("embed");
+            assert!(ours.forward(&x, 0).is_err(), "3 heads over 2, {len} positions");
         }
     }
 

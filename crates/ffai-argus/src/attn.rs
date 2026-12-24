@@ -33,6 +33,12 @@ pub const fn takes(hd: usize) -> bool {
     hd == 32 || hd == 64
 }
 
+/// Can `heads` query heads share `kv_heads` caches here? In equal runs, and a
+/// step makes a block of each run ([`Kv::attend_one`]).
+pub const fn shares(heads: usize, kv_heads: usize) -> bool {
+    kv_heads > 0 && heads.is_multiple_of(kv_heads) && heads / kv_heads <= MOST_ROWS
+}
+
 /// One head's keys, in panels, and values, in rows.
 #[derive(Clone, Copy)]
 struct Head<'a> {
