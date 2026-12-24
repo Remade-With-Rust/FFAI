@@ -15,10 +15,14 @@
 //!
 //! # What this does instead
 //!
-//! A direct stencil: one pass per output row, one AXPY per tap over the row,
-//! parallel over `(batch, channel)` planes. Any kernel size, independent
-//! strides and paddings per axis (SVTR uses `(2, 1)` and `(1, 2)`), so the
-//! callers no longer compute a stride-1 output and throw half of it away.
+//! A direct stencil, parallel over `(batch, channel)` planes. On AVX2 and FMA,
+//! 3 and 5 wide kernels with a horizontal stride of one, most of the layers,
+//! hold a run of output pixels in registers over all of its taps
+//! ([`plane_tiled`]). Everything else (a horizontal stride of two, other
+//! widths, rows under eight pixels, other CPUs) goes one AXPY per tap over the
+//! output row. Any kernel size, independent strides and paddings per axis
+//! (SVTR uses `(2, 1)` and `(1, 2)`), so the callers no longer compute a
+//! stride-1 output and throw half of it away.
 //!
 //! # Correctness
 //!
@@ -142,9 +146,12 @@ fn plane(
 /// Candle's grouped path im2cols each channel and hands the `kh * kw` taps to
 /// gemm, whose microkernel accumulates `acc = fma(a, b, acc)` over them in
 /// `(ky, kx)` order from zero. This walks the taps in that same order with the
-/// same fused step, and a tap that lands in the padding is skipped where gemm
-/// adds `w * 0` — which leaves the accumulator unchanged. `mul_add` is a libm
-/// call unless the function is compiled with FMA, hence the target feature.
+/// same fused step. Where gemm adds `w * 0` for a tap in the padding, the
+/// row-at-a-time form below skips the tap; [`plane_tiled`], which takes the
+/// stride-1 kernels 3 and 5 wide, skips the rows above and below the image and
+/// adds `w * 0` at the sides. For finite weights either leaves the accumulator
+/// as it is, up to the sign of a zero. `mul_add` is a libm call unless the
+/// function is compiled with FMA, hence the target feature.
 ///
 /// # Safety
 /// The CPU must support AVX2 and FMA (checked by the caller).
@@ -198,9 +205,10 @@ unsafe fn plane_fma(
 ///
 /// Rows are read from a copy of the plane with its side padding in place, so
 /// the columns at the edges take the same path as the others. There the kernel
-/// adds `w * 0`, as candle's own matrix does, which leaves a sum as it is. The
-/// taps come in the same `(ky, kx)` order with the same fused step: the same
-/// bits. aarch64 and wasm32 keep the portable loop.
+/// adds `w * 0`, as candle's own matrix does, which for a finite weight leaves
+/// a sum as it is, up to the sign of a zero. The taps come in the same
+/// `(ky, kx)` order with the same fused step: the same bits. aarch64 and wasm32
+/// keep the portable loop.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
