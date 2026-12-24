@@ -157,6 +157,64 @@ tensor_op!(
     "`erf(x)` — the drop-in for candle's `.erf()`."
 );
 
+/// One elementwise activation given as a slice kernel (`dst`, `src`), for the
+/// functions that have a vector twin a per-element `fn` cannot reach.
+struct SliceOp {
+    name: &'static str,
+    f: fn(&mut [f32], &[f32]),
+}
+
+impl CustomOp1 for SliceOp {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn cpu_fwd(&self, storage: &CpuStorage, layout: &Layout) -> Result<(CpuStorage, Shape)> {
+        let CpuStorage::F32(src) = storage else {
+            candle_core::bail!("{}: expects f32", self.name)
+        };
+        // As in `ElemOp`: refuse a strided view rather than misread it.
+        let Some((start, end)) = layout.contiguous_offsets() else {
+            candle_core::bail!("{}: expects a contiguous input", self.name)
+        };
+        let src = &src[start..end];
+        let n = src.len();
+        let mut out: Vec<f32> = Vec::with_capacity(n);
+        {
+            let spare = out.spare_capacity_mut();
+            // SAFETY: `spare` holds at least `n` contiguous `MaybeUninit<f32>`,
+            // and `f32` has no invalid bit patterns and no drop glue. The
+            // kernels only write through `dst`, and write all of it, before
+            // `set_len` publishes the elements.
+            #[allow(unsafe_code)]
+            let dst: &mut [f32] =
+                unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<f32>(), n) };
+            let f = self.f;
+            dst.par_chunks_mut(CHUNK)
+                .zip(src.par_chunks(CHUNK))
+                .for_each(|(d, s)| f(d, s));
+        }
+        // SAFETY: the kernels above wrote all n elements.
+        #[allow(unsafe_code)]
+        unsafe {
+            out.set_len(n);
+        }
+        Ok((CpuStorage::F32(out), layout.shape().clone()))
+    }
+}
+
+/// [`gelu_erf`] through the slice kernel ([`crate::fastmath::gelu_erf_into`]):
+/// the same bits, eight lanes at a time on a CPU with AVX2 and FMA.
+///
+/// # Errors
+/// If the input is not `f32`.
+pub fn gelu_erf_wide(xs: &Tensor) -> Result<Tensor> {
+    xs.contiguous()?.apply_op1_no_bwd(&SliceOp {
+        name: "ffai-gelu-erf-wide",
+        f: crate::fastmath::gelu_erf_into,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,6 +285,27 @@ mod tests {
             worst > 1e-4,
             "gelu_erf and gelu_tanh differ by only {worst:.3e} — one has been aliased to the other"
         );
+    }
+
+    /// The wide form is the same function, bit for bit, strided input included.
+    #[test]
+    fn gelu_erf_wide_matches_scalar() {
+        let d = Device::Cpu;
+        let xs = Tensor::rand(-8.0f32, 8.0, (3, 4099), &d).expect("xs");
+        for x in [xs.clone(), xs.t().expect("transpose")] {
+            let bits = |t: Tensor| -> Vec<u32> {
+                t.flatten_all()
+                    .expect("flat")
+                    .to_vec1::<f32>()
+                    .expect("vec")
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect()
+            };
+            let (a, b) = (gelu_erf_wide(&x).expect("wide"), gelu_erf(&x).expect("scalar"));
+            assert_eq!(a.dims(), b.dims());
+            assert_eq!(bits(a), bits(b));
+        }
     }
 
     /// A strided view must give the RIGHT answer, not a plausible wrong one.

@@ -1928,3 +1928,155 @@ pub fn silu_mul_into(dst: &mut [f32], gate: &[f32], up: &[f32]) {
     dst.copy_from_slice(gate);
     silu_mul_inplace(dst, up);
 }
+
+/// `dst[i] = gelu_erf(src[i])` over a slice, eight lanes at a time where the
+/// CPU has AVX2 and FMA.
+///
+/// [`gelu_erf`] holds one `mul_add`. A portable x86-64 build has no FMA
+/// instruction, so outside a `target_feature` function that is a library call
+/// per element, and the loop around it stays scalar. The twin runs the same
+/// operations in the same order (one fused, the rest not), so the results are
+/// the same bits.
+///
+/// On aarch64 FMA is baseline and the scalar body widens by itself; wasm32
+/// runs the scalar body.
+///
+/// # Panics
+/// If `dst` and `src` differ in length.
+pub fn gelu_erf_into(dst: &mut [f32], src: &[f32]) {
+    assert_eq!(dst.len(), src.len(), "gelu_erf_into: lengths differ");
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: both features probed immediately above, and the two
+            // slices are the same length by the assertion.
+            #[allow(unsafe_code)]
+            unsafe {
+                gelu_erf_avx2(dst, src);
+            }
+            return;
+        }
+    }
+    gelu_erf_scalar(dst, src);
+}
+
+/// The scalar form of [`gelu_erf_into`]: its fallback and its test oracle.
+pub fn gelu_erf_scalar(dst: &mut [f32], src: &[f32]) {
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d = gelu_erf(s);
+    }
+}
+
+/// [`gelu_erf`] in eight lanes: the same operations in the same order.
+///
+/// # Safety
+/// Caller must have verified `avx2` and `fma`, and `dst.len() == src.len()`.
+#[allow(
+    clippy::many_single_char_names,
+    clippy::wildcard_imports,
+    clippy::excessive_precision
+)]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(unsafe_code)]
+unsafe fn gelu_erf_avx2(dst: &mut [f32], src: &[f32]) {
+    // SAFETY: the contract is stated on the `unsafe fn` signature above; every
+    // load and store is at `i + 8 <= n`, `n` the length of both slices.
+    unsafe {
+        use std::arch::x86_64::*;
+        const L1: f32 = std::f32::consts::LN_2;
+        const L2: f32 = L1 * L1 / 2.0;
+        const L3: f32 = L1 * L1 * L1 / 6.0;
+        const L4: f32 = L1 * L1 * L1 * L1 / 24.0;
+        const L5: f32 = L1 * L1 * L1 * L1 * L1 / 120.0;
+        let half = _mm256_set1_ps(0.5);
+        let one = _mm256_set1_ps(1.0);
+        let inv_sqrt2 = _mm256_set1_ps(std::f32::consts::FRAC_1_SQRT_2);
+        let sign_bit = _mm256_set1_ps(-0.0);
+        // `erf`'s constants, verbatim.
+        let p = _mm256_set1_ps(0.327_591_1);
+        let a1 = _mm256_set1_ps(0.254_829_59);
+        let a2 = _mm256_set1_ps(-0.284_496_74);
+        let a3 = _mm256_set1_ps(1.421_413_7);
+        let a4 = _mm256_set1_ps(-1.453_152_1);
+        let a5 = _mm256_set1_ps(1.061_405_4);
+        let log2e = _mm256_set1_ps(std::f32::consts::LOG2_E);
+        let magic = _mm256_set1_ps(MAGIC);
+        let lo = _mm256_set1_ps(-125.0);
+        let (c1, c2, c3, c4, c5) = (
+            _mm256_set1_ps(L1),
+            _mm256_set1_ps(L2),
+            _mm256_set1_ps(L3),
+            _mm256_set1_ps(L4),
+            _mm256_set1_ps(L5),
+        );
+        let bias = _mm256_set1_epi32(127);
+        let n = src.len();
+        let mut i = 0;
+        while i + 8 <= n {
+            let x = _mm256_loadu_ps(src.as_ptr().add(i));
+            let z = _mm256_mul_ps(x, inv_sqrt2);
+            // -1 where z < 0, as a sign bit to flip.
+            let neg = _mm256_and_ps(
+                _mm256_cmp_ps::<_CMP_LT_OQ>(z, _mm256_setzero_ps()),
+                sign_bit,
+            );
+            let ax = _mm256_andnot_ps(sign_bit, z);
+            let t = _mm256_div_ps(one, _mm256_fmadd_ps(p, ax, one));
+            let q = _mm256_add_ps(a4, _mm256_mul_ps(t, a5));
+            let q = _mm256_add_ps(a3, _mm256_mul_ps(t, q));
+            let q = _mm256_add_ps(a2, _mm256_mul_ps(t, q));
+            let q = _mm256_add_ps(a1, _mm256_mul_ps(t, q));
+            let poly = _mm256_mul_ps(t, q);
+            // exp(-ax * ax). The argument is never positive, so the scalar's
+            // upper clamp cannot select and is left out; `max` keeps a NaN
+            // because the value is its second operand.
+            let e = _mm256_mul_ps(_mm256_mul_ps(_mm256_xor_ps(ax, sign_bit), ax), log2e);
+            let e = _mm256_max_ps(lo, e);
+            let r = _mm256_sub_ps(_mm256_add_ps(e, magic), magic);
+            let f = _mm256_sub_ps(e, r);
+            let g = _mm256_add_ps(c4, _mm256_mul_ps(f, c5));
+            let g = _mm256_add_ps(c3, _mm256_mul_ps(f, g));
+            let g = _mm256_add_ps(c2, _mm256_mul_ps(f, g));
+            let g = _mm256_add_ps(c1, _mm256_mul_ps(f, g));
+            let g = _mm256_add_ps(one, _mm256_mul_ps(f, g));
+            let k = _mm256_slli_epi32::<23>(_mm256_add_epi32(_mm256_cvtps_epi32(r), bias));
+            let ex = _mm256_mul_ps(g, _mm256_castsi256_ps(k));
+            let erf = _mm256_xor_ps(_mm256_sub_ps(one, _mm256_mul_ps(poly, ex)), neg);
+            _mm256_storeu_ps(
+                dst.as_mut_ptr().add(i),
+                _mm256_mul_ps(_mm256_mul_ps(half, x), _mm256_add_ps(one, erf)),
+            );
+            i += 8;
+        }
+        while i < n {
+            dst[i] = gelu_erf(src[i]);
+            i += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod gelu_erf_tests {
+    use super::*;
+
+    #[test]
+    fn gelu_erf_into_matches_scalar() {
+        // Dense over the live range, then the far tails, zeros and a NaN, with
+        // a length that leaves a tail.
+        let mut src: Vec<f32> = (0..40_003).map(|i| (i as f32 - 20_000.0) * 6.1e-4).collect();
+        src.extend((0..997).map(|i| (i as f32 - 498.0) * 0.37));
+        src.extend([0.0, -0.0, 1e30, -1e30, f32::MIN_POSITIVE, -1e-40, f32::NAN, 1.0, -1.0]);
+        assert_ne!(src.len() % 8, 0, "the length must leave a tail");
+        let mut fast = vec![0f32; src.len()];
+        gelu_erf_into(&mut fast, &src);
+        let mut slow = vec![0f32; src.len()];
+        gelu_erf_scalar(&mut slow, &src);
+        for ((x, a), b) in src.iter().zip(&fast).zip(&slow) {
+            assert!(
+                a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()),
+                "gelu_erf({x}): {a} against {b}"
+            );
+        }
+    }
+}

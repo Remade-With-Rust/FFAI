@@ -169,7 +169,7 @@ impl ConvLayer {
             (_, Some(ln)) => ln.forward(&x.transpose(1, 2)?)?.transpose(1, 2)?,
             _ => x,
         };
-        ffai_core::fastops::gelu_erf(&x)
+        ffai_core::fastops::gelu_erf_wide(&x)
     }
 }
 
@@ -329,7 +329,7 @@ impl EncoderLayer {
             // migration put it before — a valid-looking rearrangement that
             // changes the network, and the pre-norm test caught it. Unwrapping a
             // method chain into a nested call is exactly where that inverts.
-            let ff = self.ff_out.forward(&ffai_core::fastops::gelu_erf(
+            let ff = self.ff_out.forward(&ffai_core::fastops::gelu_erf_wide(
                 &self.ff_in.forward(&self.final_norm.forward(&h)?)?,
             )?)?;
             &h + ff
@@ -338,7 +338,7 @@ impl EncoderLayer {
             let h = self.attn_norm.forward(&(x + self.attn.forward(x)?)?)?;
             let ff = self
                 .ff_out
-                .forward(&ffai_core::fastops::gelu_erf(&self.ff_in.forward(&h)?)?)?;
+                .forward(&ffai_core::fastops::gelu_erf_wide(&self.ff_in.forward(&h)?)?)?;
             self.final_norm.forward(&(&h + ff)?)
         }
     }
@@ -430,7 +430,7 @@ impl PosConv {
         } else {
             h
         };
-        ffai_core::fastops::gelu_erf(&h)?
+        ffai_core::fastops::gelu_erf_wide(&h)?
             .transpose(1, 2)?
             .contiguous()
     }
