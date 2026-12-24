@@ -267,3 +267,69 @@ Fixed on the way, after the wins:
 - The streaming decoder gave out a char that had just begun as U+FFFD when an invalid byte stood
   before it. Streamed text now equals the text decoded whole. Only replies with invalid UTF-8 move.
 - The SIMD module notes denied a fused multiply-add that three kernels use, exactly.
+
+## Round 2: queued, not counted
+
+One commit each, on top of batch 1, in this order. **No number here has been measured**: neither
+the base nor batch 1 had been counted when these were built, so the sites were chosen from the map
+above, by arithmetic, and no candidate was dropped on a census. The third column is what each vein
+now holds; the verdicts are filled in when the counts are back.
+
+| id | vein | what changed | verdict |
+|---|---|---|---|
+| v08a | V08 | a prefill's sums become floats eight rows by eight tokens (AVX2) | queued |
+| v13b | V13 | a head row's scale and finiteness come from one integer maximum over its halves | queued |
+| v09b | V09 | the AVX2 GEMV adds four rows' lanes up together | queued |
+| v06a | V06 | the screen's bounds walk slices beside the products: no index, no bounds check | queued |
+| v09d | V09 | those bounds are two vector loops, the maximum in eight lanes | queued |
+| v12b | V12 | the int8 x int16 product asks once, not once a row, whether there is a tail | queued |
+| v08d | V08 | the head's quantiser codes eight weights a step (AVX2 + FMA) | queued |
+| v15d | V15 | a head file's sampled codes are compared without an early exit | queued |
+| v10b | V10 | the sampler's exponential rounds by a constant, not by a libm call | queued |
+| v10a | V10 | `log_norm` and `top_k` take four of libm's exponentials at a time (AVX2 + FMA) | queued |
+| v02a | V02 | a streamed token of whole chars is checked and copied once | queued |
+| v02d | V02 | the splitter reads the text where it lies (v03b in the map) | queued |
+| v04c | V04 | a char's class is asked once, by comparison for ASCII | queued |
+| v07d | V07 | the encoder's two rare arms are out of line | queued |
+| v05b | V05 | a merge looks up the two pairs beside it, not every pair of the word | queued |
+| v15c | V15 | the tokenizer's tables hash with a multiply a word | queued |
+
+What each vein holds:
+
+| vein | changes | remark |
+|---|---|---|
+| V01 Zero-fill | none | looked at again: the only fill left on a path is the 2,048 bytes a chunk of the screen's sums, about 110 instructions x 501 chunks, 0.02 % of a step. The rest are fresh pages |
+| V02 Copies | v02a, v02d | tokenize, and the text side of a chat |
+| V03 Allocations | v03a, v02b | |
+| V04 Invariants and tables | v04a, v04b, v04c | the third for its size: every char of a text |
+| V05 One walk | v05a, v05b | |
+| V06 Facts for the compiler | v06b, v06a | |
+| V07 Frames | v07a, v07d | v07d is the least sure of the round: the compiler may have kept one of the arms out already |
+| V08 Width and reach | v08c, v08a, v08d | the third for its size: the head's whole inner loop |
+| V09 Reductions | v09a, v09b, v09d | |
+| V10 Transcendentals | v10b, v10a | both on modes that ask for probabilities; greedy decoding has none |
+| V11 Conversions | v11d, v11a | |
+| V12 Work on zeros | v12a, v12b | |
+| V13 Phantom work | v13a, v13b | |
+| V14 Tiles and loads | v14a, v14b | v14c and v14d wait for the listing: the compiler may do both already |
+| V15 Control plane | v15a, v15d, v15c | |
+
+Notes for reading the counts:
+
+- v06a is read before v09d: the second rewrites the loop the first cleans. v04c likewise rewrites
+  what v02d leaves, and v05b what v07d moves out of line.
+- v08d and v13b share a row's loop but no step of it: v13b is what comes before the codes.
+- v07a's risk on the clock: a prompt of about 9 to 16 tokens streams its weights once a tile
+  instead of once for all. By arithmetic a few percent of traffic at worst, and none from one tile
+  or at many. A paired run at 12, 35 and 128 tokens would settle it; none has been made.
+- v07e (one job in place, without the pool) was not built: it helps a pool of one thread only.
+- v08a, v09b, v12b, v08d and v10a are x86 only; NEON and wasm run their oracles, or the kernels they
+  had. The rest is plain Rust and reaches every target.
+
+Fixed after the wins, each with a test that fails without it:
+
+- A word of thousands of chars without a break took time in the square of its length to encode.
+- An empty stop string emptied the server's reply.
+- With two stop strings complete at once the server cut at the first in the request, not in the
+  text.
+- A head file made from a model with a non-finite row was refused as made from another model.
