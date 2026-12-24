@@ -821,7 +821,7 @@ fn decode_once(
                 // conditional gate is off; with it on the value is needed BEFORE
                 // filtering (see the block above this closure) and is passed in.
                 let ns = if step == 0 { step0_no_speech } else { 0.0 };
-                let post_max = apply_logit_filters(
+                let filtered = apply_logit_filters(
                     values,
                     &tokens[prompt_len..],
                     &whisper.tokenizer,
@@ -830,7 +830,10 @@ fn decode_once(
                 );
                 // The filtered maximum: the timestamp rule already computed
                 // both halves of it, so no further pass is needed (vein 2).
-                let max = post_max.unwrap_or_else(|| ffai_core::fastmath::max_f32(values));
+                let Filtered { max, log_mass } = filtered.unwrap_or_else(|| Filtered {
+                    max: ffai_core::fastmath::max_f32(values),
+                    log_mass: None,
+                });
                 let chosen = if temperature > 0.0 {
                     sample(values, temperature, &mut rng, max)
                 } else {
@@ -839,7 +842,8 @@ fn decode_once(
                 // log P(chosen) = logit - logsumexp(logits), the quantity the
                 // fallback threshold is defined on. `logsumexp` reuses the
                 // maximum rather than scanning for it again.
-                let lp = values[chosen as usize] - logsumexp_with_max(values, max);
+                let mass = log_mass.unwrap_or_else(|| logsumexp_with_max(values, max));
+                let lp = values[chosen as usize] - mass;
                 Ok((chosen, lp, ns))
             })?;
         if step == 0 {
@@ -920,17 +924,16 @@ fn sample(logits: &[f32], temperature: f32, rng: &mut u64, max: f32) -> u32 {
 /// Ported from `whisper/decoding.py`: `SuppressBlank`, `SuppressTokens`, and
 /// `ApplyTimestampRules`.
 ///
-/// Returns the maximum of the FILTERED logits when the timestamp rule has
-/// computed it along the way (it already takes the max over the text half and
-/// over the timestamp half), so the caller need not make another pass for
-/// it; `None` when timestamps are off and no such pass was made.
+/// Returns what the timestamp rule has computed about the FILTERED logits along
+/// the way, so the caller need not make another pass for it; `None` when
+/// timestamps are off and no such pass was made.
 fn apply_logit_filters(
     logits: &mut [f32],
     generated: &[u32],
     tk: &super::tokenizer::WhisperTokenizer,
     cfg: &DecodeConfig,
     non_speech: &[u32],
-) -> Option<f32> {
+) -> Option<Filtered> {
     let vocab = logits.len() as u32;
     let suppress = |logits: &mut [f32], token: u32| {
         if let Some(slot) = logits.get_mut(token as usize) {
@@ -1007,6 +1010,19 @@ fn apply_logit_filters(
         suppress_range(logits, (last_allowed + 1).min(vocab)..vocab);
     }
 
+    timestamp_rule(logits, tk.timestamp_begin as usize)
+}
+
+/// What is known about a row of filtered logits.
+struct Filtered {
+    /// Their maximum.
+    max: f32,
+    /// `logsumexp` of all of them, where it is known.
+    log_mass: Option<f32>,
+}
+
+/// The last rule: text (below `ts`) or timestamps (from `ts` on)?
+fn timestamp_rule(logits: &mut [f32], ts: usize) -> Option<Filtered> {
     // THE rule that makes Whisper emit `<|0.00|>` first: if the total
     // probability mass on timestamps exceeds the single best text token,
     // a timestamp must be sampled.
@@ -1019,7 +1035,6 @@ fn apply_logit_filters(
     // and the timestamp grammar never starts — which surfaced as tiny.en
     // prefixing every transcript with "." and base.en emitting nothing at
     // all on some clips.
-    let ts = tk.timestamp_begin as usize;
     if ts < logits.len() {
         // Both halves' maxima fall out of this rule; the overall maximum of
         // what the caller will see is one of them (vein 2). `max_f32` is the
@@ -1029,10 +1044,20 @@ fn apply_logit_filters(
         let timestamp_mass = logsumexp_with_max(&logits[ts..], best_ts);
         let best_text = ffai_core::fastmath::max_f32(&logits[..ts]);
         if timestamp_mass > best_text {
-            suppress_range(logits, 0..tk.timestamp_begin);
-            return Some(best_ts);
+            // All text is suppressed, so the mass of what is left is the one
+            // just formed. Summing the whole vocabulary again would add 50,000
+            // times the least value `exp` returns, about 1e-33 in all, to a sum
+            // of at least 1.
+            logits[..ts].fill(f32::NEG_INFINITY);
+            return Some(Filtered {
+                max: best_ts,
+                log_mass: Some(timestamp_mass),
+            });
         }
-        return Some(best_text.max(best_ts));
+        return Some(Filtered {
+            max: best_text.max(best_ts),
+            log_mass: None,
+        });
     }
     None
 }
@@ -1205,6 +1230,47 @@ mod beam_tests {
             (mass - 1.0).abs() < 1e-5,
             "probabilities must sum to 1, got {mass}"
         );
+    }
+
+    /// Where the rule leaves timestamps only, the mass it hands on has the bits
+    /// of the sum over the whole filtered vocabulary, at the real sizes, from
+    /// peaked rows to flat ones, with part of the timestamps suppressed too.
+    #[test]
+    fn mass_after_the_timestamp_rule_matches_the_whole_sum() {
+        let (vocab, ts) = (51_864usize, 50_363usize);
+        let mut state = 9u64;
+        let mut random = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let mut fired = 0;
+        for round in 0..24usize {
+            let spread = [0.1f32, 1.0, 4.0, 12.0, 30.0, 200.0][round % 6];
+            let mut logits: Vec<f32> = (0..vocab).map(|_| random() * spread).collect();
+            // Text ahead in half of the rounds.
+            let lift = if round % 12 < 6 { 2.0 * spread } else { 0.0 };
+            for x in &mut logits[ts..] {
+                *x += lift;
+            }
+            logits[7] = spread * 1.5 + 9.0 - lift;
+            logits[ts + round * 40..ts + round * 60].fill(f32::NEG_INFINITY);
+            let before = logits.clone();
+            let got = timestamp_rule(&mut logits, ts).unwrap();
+            let max = ffai_core::fastmath::max_f32(&logits);
+            assert_eq!(got.max.to_bits(), max.to_bits());
+            assert_eq!(logits[ts..], before[ts..]);
+            if let Some(mass) = got.log_mass {
+                fired += 1;
+                assert!(logits[..ts].iter().all(|&x| x == f32::NEG_INFINITY));
+                let want = logsumexp_with_max(&logits, max);
+                assert_eq!(mass.to_bits(), want.to_bits(), "round {round}");
+            } else {
+                assert_eq!(logits, before);
+            }
+        }
+        assert!((6..24).contains(&fired), "{fired} rounds");
     }
 
     /// Length normalization must not change the ranking of equal-length
