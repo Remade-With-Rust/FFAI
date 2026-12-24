@@ -705,16 +705,46 @@ struct RopeHeads {
 }
 
 /// Rotate one `hd`-float row at absolute position `p` from `src` into `o`.
-#[inline(always)]
+#[inline]
 pub(crate) fn rope_row(o: &mut [f32], src: &[f32], cos: &[f32], sin: &[f32], p: usize, hd: usize) {
     let half = hd / 2;
-    let (cs, sn) = (&cos[p * half..(p + 1) * half], &sin[p * half..(p + 1) * half]);
+    let (cs, sn) = (&cos[p * half..][..half], &sin[p * half..][..half]);
+    #[cfg(target_arch = "x86_64")]
+    if crate::siglip::avx2_only() {
+        // SAFETY: AVX2 was just probed.
+        #[allow(unsafe_code)]
+        unsafe {
+            turn_row_avx2(o, src, cs, sn);
+        }
+        return;
+    }
+    turn_row(o, src, cs, sn);
+}
+
+/// The rotation. All six runs are cut to one length before the loop: two of them
+/// used to get theirs from a product and two from what a split left over, so
+/// every element was bounds-checked, and a loop with checks in it stays scalar.
+#[inline(always)]
+fn turn_row(o: &mut [f32], src: &[f32], cs: &[f32], sn: &[f32]) {
+    let half = cs.len();
     let (x1, x2) = src.split_at(half);
     let (o1, o2) = o.split_at_mut(half);
+    let (sn, x2, o2) = (&sn[..half], &x2[..half], &mut o2[..half]);
     for i in 0..half {
         o1[i] = x1[i] * cs[i] - x2[i] * sn[i];
         o2[i] = x1[i] * sn[i] + x2[i] * cs[i];
     }
+}
+
+/// [`turn_row`] compiled for AVX2 (no `fma`): byte-identical, eight lanes.
+///
+/// # Safety
+/// The caller must have verified AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+unsafe fn turn_row_avx2(o: &mut [f32], src: &[f32], cs: &[f32], sn: &[f32]) {
+    turn_row(o, src, cs, sn);
 }
 
 impl candle_core::CustomOp1 for RopeHeads {
@@ -2469,6 +2499,25 @@ mod tests {
             assert!(row.iter().all(|&x| x > 0.0), "a decode step masked live keys");
             let sum: f32 = row.iter().sum();
             assert!((sum - 1.0).abs() < 1e-5, "decode row sums to {sum}");
+        }
+    }
+
+    #[test]
+    fn a_turned_row_is_candles_rotation_bit_for_bit() {
+        for hd in [2, 8, 32, 64, 70] {
+            let half = hd / 2;
+            let wave = |k: f32, n: usize| -> Vec<f32> { (0..n).map(|i| (i as f32 * k).sin()).collect() };
+            let (src, cos, sin) = (wave(0.7, hd), wave(0.3, 5 * half), wave(0.11, 5 * half));
+            for p in [0, 1, 4] {
+                let mut got = vec![9f32; hd];
+                rope_row(&mut got, &src, &cos, &sin, p, hd);
+                for i in 0..half {
+                    let (c, s) = (cos[p * half + i], sin[p * half + i]);
+                    let (a, b) = (src[i], src[half + i]);
+                    assert_eq!(got[i].to_bits(), (a * c - b * s).to_bits(), "{hd} at {p}, {i}");
+                    assert_eq!(got[half + i].to_bits(), (a * s + b * c).to_bits(), "{hd} at {p}, {i}");
+                }
+            }
         }
     }
 
