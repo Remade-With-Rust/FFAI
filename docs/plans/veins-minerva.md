@@ -278,7 +278,7 @@ now holds; the verdicts are filled in when the counts are back.
 | id | vein | what changed | verdict |
 |---|---|---|---|
 | v08a | V08 | a prefill's sums become floats eight rows by eight tokens (AVX2) | queued |
-| v13b | V13 | a head row's scale and finiteness come from one integer maximum over its halves | queued |
+| v13b | V09 | a head row's scale and finiteness come from one integer maximum over its halves | queued |
 | v09b | V09 | the AVX2 GEMV adds four rows' lanes up together | queued |
 | v06a | V06 | the screen's bounds walk slices beside the products: no index, no bounds check | queued |
 | v09d | V09 | those bounds are two vector loops, the maximum in eight lanes | queued |
@@ -298,7 +298,7 @@ What each vein holds:
 
 | vein | changes | remark |
 |---|---|---|
-| V01 Zero-fill | none | looked at again: the only fill left on a path is the 2,048 bytes a chunk of the screen's sums, about 110 instructions x 501 chunks, 0.02 % of a step. The rest are fresh pages |
+| V01 Zero-fill | none | **two short.** Looked at again, and confirmed by the review: the only fill left from before is the 2,048 bytes a chunk of the screen's sums, about 110 instructions x 501 chunks, 0.02 % of a step. The rest are fresh pages. To be opened again only if a census shows a `memset` line above 0.1 % |
 | V02 Copies | v02a, v02d | tokenize, and the text side of a chat |
 | V03 Allocations | v03a, v02b | |
 | V04 Invariants and tables | v04a, v04b, v04c | the third for its size: every char of a text |
@@ -306,11 +306,11 @@ What each vein holds:
 | V06 Facts for the compiler | v06b, v06a | |
 | V07 Frames | v07a, v07d | v07d is the least sure of the round: the compiler may have kept one of the arms out already |
 | V08 Width and reach | v08c, v08a, v08d | the third for its size: the head's whole inner loop |
-| V09 Reductions | v09a, v09b, v09d | |
+| V09 Reductions | v09a with v09b, v09d, v13b | v09a and v09b are one idea at two sites and count once |
 | V10 Transcendentals | v10b, v10a | both on modes that ask for probabilities; greedy decoding has none |
 | V11 Conversions | v11d, v11a | |
 | V12 Work on zeros | v12a, v12b | |
-| V13 Phantom work | v13a, v13b | |
+| V13 Phantom work | v13a | **one short**: v13b was V09's, see below |
 | V14 Tiles and loads | v14a, v14b | v14c and v14d wait for the listing: the compiler may do both already |
 | V15 Control plane | v15a, v15d, v15c | |
 
@@ -333,3 +333,49 @@ Fixed after the wins, each with a test that fails without it:
 - With two stop strings complete at once the server cut at the first in the request, not in the
   text.
 - A head file made from a model with a non-finite row was refused as made from another model.
+
+## Round 2, reviewed: rulings and repairs
+
+An independent reading of round 2 found no wrong output and no unsound access. No count, test run
+or lint run had finished when it was made or answered, so nothing here rests on one.
+
+Rulings on what counts:
+
+- **v13b is V09's win, not V13's.** The float maximum and the finiteness lanes it removed were both
+  read: one gave the scale, the other the early return. What replaces them is a cheaper reduction.
+  Only the widening of a row that is all zero or not finite was unread, and such rows are rare. Its
+  commit still says V13; this table is right.
+- **V13 is one short.** The step, the prefill, the screen and the tokenizer's loading were read again
+  for results nobody reads. What is left is the split halves of the 16-bit activation, read by one
+  aarch64 tier only: about 30,000 instructions a step, under 0.01 % of `decode`.
+- **v09a and v09b are one win**: v09b sends the GEMV's rows through the GEMM tile's pairwise adds.
+  Both savings are real and in different modes, but the idea is one. V09 stays full with v09d and
+  v13b beside them.
+- v06a and v09d are two mechanisms on one loop, v06a first. Each has to clear 0.1 % and 20,000
+  instructions on its own commit; if v06a does not, it is refuted and not added to v09d. The same
+  holds for v07d before v05b.
+- v10a and v10b, v02d and v04c, and v08a, v08c and v08d are separate wins.
+- Two fills that are always overwritten came in with this round: the four cleared accumulators for
+  every four rows of the GEMV (v09b) and the 192 bytes of `row_codes`' sums (v08d). Taking them out
+  would improve those commits and could not be credited to V01. Left as they are until the line
+  census shows what the compiler made of them; v09b's, filled in a loop of variable length, may go
+  through memory, and a fixed loop of four with a remainder is then the form to try.
+
+Repairs, one commit each:
+
+| of | what was wrong | repair |
+|---|---|---|
+| v15d | no test that runs would notice if a changed code were accepted | a tiny model's head file with one bit flipped in the first, a middle or the last code of every sampled row, or in one of the row's three numbers, must be refused for that row |
+| v10a | the tests compared the sum of four exponentials, which hides a lane wrong in its last bit about three times in four | the four lanes are a function of their own (`libm_exp4`), compared with `libm::exp` lane by lane in the strided, the edge, the logit and the exhaustive test, and they must refuse exactly the arguments outside `libm`'s main path. Same operations; counted as `v10a-fix` |
+| v10a | the crate's ledger still said that no SIMD form keeps `libm`'s bits | amended |
+| v15c | the hasher's comment, and its commit message, said a file made to collide costs no more than a longer one | the comment now says it: time in the square of the number of such keys at load, and a walk along them for every lookup that meets them. Accepted, because the model file is trusted |
+
+On v15c, a random start for each table was considered and left out. It would cost next to nothing at run time,
+but whether it is a defence is unproven for a hash with a fixed public multiplier, and it would make
+the counts of `load` and `tokenize` differ from run to run. Files from strangers would need a keyed
+hash, not this one with a secret start.
+
+Lints: `clippy-r2` checks the default lints only. This crate is its own workspace, sets no lint
+policy in its manifest and is in no clippy job of CI, so a green run says nothing about `pedantic` or
+`nursery`. Both groups are now queued, as warnings, at the campaign's base (`pedantic-base`) and at
+the tip (`pedantic-r3`); only what is new between the two is this campaign's.
