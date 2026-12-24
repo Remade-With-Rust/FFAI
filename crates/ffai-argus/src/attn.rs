@@ -16,10 +16,9 @@
 
 use std::mem::MaybeUninit;
 
-use ffai_core::fastmath::RowKernels;
-
 use crate::kern::{Aligned, Block, WIDE, depth, product};
 use crate::par::prelude::*;
+use crate::rows::Exp;
 use crate::text::rope_row;
 
 /// Rows of a register tile in [`product`].
@@ -75,7 +74,6 @@ unsafe fn attend_block(
     scores: &mut [MaybeUninit<f32>],
     dst: &mut [MaybeUninit<f32>],
     ds: usize,
-    rk: RowKernels,
 ) {
     let hd = head.hd;
     let m = q.len() / hd;
@@ -111,12 +109,12 @@ unsafe fn attend_block(
             product::<WIDE>(&b, m - top, q, hd, k, at.add(top * wide + from), wide, false);
         }
     }
+    let exp = Exp::new();
     let mut sums = [0f32; MOST_ROWS];
     for (r, sum) in sums[..m].iter_mut().enumerate() {
         // SAFETY: the keys row `r` sees, whose scores were written just above.
         let live = unsafe { std::slice::from_raw_parts_mut(at.add(r * wide), seen.by(r)) };
-        let max = (rk.max)(live);
-        *sum = (rk.exp_sub_rowmax_sum)(live, max);
+        *sum = exp.softmax_row(live);
         // The rows of a register tile are multiplied as far as its last one sees.
         for past in seen.by(r)..seen.by((r / TILE * TILE + TILE).min(m) - 1) {
             // SAFETY: below `keys`, inside row `r`.
@@ -278,7 +276,6 @@ impl Kv {
     ) {
         let (hd, seq, hidden) = (self.hd, rows.len() / wide, heads * self.hd);
         let reps = heads / self.heads;
-        let rk = ffai_core::fastmath::row_kernels();
         let keys = (pos + seq).next_multiple_of(WIDE);
         if seq == 1 {
             // One row a head: the heads that share keys make a block of them.
@@ -292,7 +289,7 @@ impl Kv {
                 // SAFETY: the features are there (asserted).
                 #[allow(unsafe_code)]
                 unsafe {
-                    attend_block(self.head(g), q, seen, reps, scores.spare_capacity_mut(), o, hd, rk);
+                    attend_block(self.head(g), q, seen, reps, scores.spare_capacity_mut(), o, hd);
                 }
             }
             return;
@@ -312,7 +309,7 @@ impl Kv {
                     // SAFETY: the features are there (asserted).
                     #[allow(unsafe_code)]
                     unsafe {
-                        attend_block(self.head(h / reps), q, seen, seq, scores, o, hidden, rk);
+                        attend_block(self.head(h / reps), q, seen, seq, scores, o, hidden);
                     }
                 }
             },
@@ -430,7 +427,6 @@ pub(crate) fn attend_all(x: &[f32], bias: &[f32], seq: usize, heads: usize, hd: 
         "{} floats for items of {seq}x3x{heads}x{hd}",
         x.len()
     );
-    let rk = ffai_core::fastmath::row_kernels();
     let threads = if parallel { crate::par::current_num_threads() } else { 1 };
     let keys = seq.next_multiple_of(WIDE);
     let m = block_rows(seq, keys, threads);
@@ -476,7 +472,7 @@ pub(crate) fn attend_all(x: &[f32], bias: &[f32], seq: usize, heads: usize, hd: 
                     rows_plus(q, &x[i * m * wide + h * hd..], wide, bias);
                     let q = std::slice::from_raw_parts(q.as_ptr().cast::<f32>(), len * hd);
                     let seen = Seen { first: seq, step: 0 };
-                    attend_block(head, q, seen, seq, scores.spare_capacity_mut(), &mut o[h * hd..], hidden, rk);
+                    attend_block(head, q, seen, seq, scores.spare_capacity_mut(), &mut o[h * hd..], hidden);
                 }
             }
         };
