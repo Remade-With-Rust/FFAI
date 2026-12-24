@@ -103,7 +103,6 @@ impl Panels {
     }
 
     /// `x @ w^T`: as many rows of `outs` as `x` has rows of `ins`.
-    #[cfg(test)]
     pub(crate) fn mul(&self, x: &[f32]) -> Vec<f32> {
         self.mul_some(x, 0, self.outs)
     }
@@ -121,13 +120,14 @@ impl Panels {
         out
     }
 
+    /// [`Panels::mul`] over floats that are there already.
+    pub(crate) fn mul_to(&self, x: &[f32], dst: &mut [f32]) {
+        self.write(x, 0, self.outs, as_room(dst), false);
+    }
+
     /// `dst += x @ w^T`.
     pub(crate) fn mul_add(&self, x: &[f32], dst: &mut [f32]) {
-        // SAFETY: the same floats under a type that asks less of them; `write`
-        // stores nothing but floats there.
-        #[allow(unsafe_code)]
-        let dst = unsafe { &mut *(std::ptr::from_mut(dst) as *mut [MaybeUninit<f32>]) };
-        self.write(x, 0, self.outs, dst, true);
+        self.write(x, 0, self.outs, as_room(dst), true);
     }
 
     /// Writes every element of `dst`, and reads none unless `add`, for which all
@@ -177,6 +177,16 @@ impl Panels {
                 .zip(x.par_chunks(share * self.ins))
                 .for_each(|(d, x)| part(x, from, n, d));
         }
+    }
+}
+
+/// Floats, for a kernel that takes room for them and leaves floats in it.
+pub(crate) fn as_room(floats: &mut [f32]) -> &mut [MaybeUninit<f32>] {
+    // SAFETY: the same memory under a type that asks less of it. Every kernel of
+    // this crate stores nothing but floats there.
+    #[allow(unsafe_code)]
+    unsafe {
+        &mut *(std::ptr::from_mut(floats) as *mut [MaybeUninit<f32>])
     }
 }
 

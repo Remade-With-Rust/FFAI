@@ -334,6 +334,14 @@ impl Weight {
         }
     }
 
+    /// The panels, where the tower's own kernel does the products.
+    pub(crate) const fn panels(&self) -> Option<&Panels> {
+        match self {
+            Self::Panels(p) => Some(p),
+            Self::Dense(_) => None,
+        }
+    }
+
     /// The checkpoint's own tensor, where gemm does the products.
     pub(crate) const fn dense(&self) -> Option<&Tensor> {
         match self {

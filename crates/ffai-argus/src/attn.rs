@@ -182,6 +182,14 @@ pub(crate) struct Turns<'a> {
     pub sin: &'a [f32],
 }
 
+/// What [`Kv::attend_one`] writes on its way. `scores` stays empty: only its
+/// room is used.
+#[derive(Default)]
+pub(crate) struct Scratch {
+    q: Vec<f32>,
+    scores: Vec<f32>,
+}
+
 /// One layer's KV cache.
 pub(crate) struct Kv {
     heads: usize,
@@ -265,6 +273,44 @@ impl Kv {
         out
     }
 
+    /// [`Kv::attend`] for one position, into the `heads * hd` floats of `out`: all
+    /// of them are written.
+    pub(crate) fn attend_one(
+        &self,
+        row: &[f32],
+        heads: usize,
+        pos: usize,
+        turns: Turns<'_>,
+        scratch: &mut Scratch,
+        out: &mut [MaybeUninit<f32>],
+    ) {
+        let (hd, reps) = (self.hd, heads / self.heads);
+        assert!(
+            crate::kern::have_fma()
+                && pos < self.cap
+                && reps * self.heads == heads
+                && out.len() == heads * hd
+                && row.len() >= out.len(),
+            "{heads} heads at {pos} of {}",
+            self.cap
+        );
+        // One row a head: the heads that share keys make a block of them.
+        let Scratch { q, scores } = scratch;
+        q.resize(heads * hd, 0.0);
+        for (q, x) in q.chunks_exact_mut(hd).zip(row.chunks_exact(hd)) {
+            rope_row(q, x, turns.cos, turns.sin, pos, hd);
+        }
+        scores.reserve(reps * (pos + 1).next_multiple_of(WIDE));
+        for (g, (o, q)) in out.chunks_mut(reps * hd).zip(q.chunks(reps * hd)).enumerate() {
+            let seen = Seen { first: pos + 1, step: 0 };
+            // SAFETY: the features are there (asserted).
+            #[allow(unsafe_code)]
+            unsafe {
+                attend_block(self.head(g), q, seen, reps, scores.spare_capacity_mut(), o, hd);
+            }
+        }
+    }
+
     /// [`Kv::attend`], its shapes checked, into `out`: every element is written.
     fn attend_into(
         &self,
@@ -279,20 +325,7 @@ impl Kv {
         let reps = heads / self.heads;
         let keys = (pos + seq).next_multiple_of(WIDE);
         if seq == 1 {
-            // One row a head: the heads that share keys make a block of them.
-            let mut q = vec![0f32; hidden];
-            for (q, x) in q.chunks_exact_mut(hd).zip(rows.chunks_exact(hd)) {
-                rope_row(q, x, turns.cos, turns.sin, pos, hd);
-            }
-            let mut scores = Vec::<f32>::with_capacity(reps * keys);
-            for (g, (o, q)) in out.chunks_mut(reps * hd).zip(q.chunks(reps * hd)).enumerate() {
-                let seen = Seen { first: pos + 1, step: 0 };
-                // SAFETY: the features are there (asserted).
-                #[allow(unsafe_code)]
-                unsafe {
-                    attend_block(self.head(g), q, seen, reps, scores.spare_capacity_mut(), o, hd);
-                }
-            }
+            self.attend_one(rows, heads, pos, turns, &mut Scratch::default(), out);
             return;
         }
         let m = block_rows(seq, keys, crate::par::current_num_threads());

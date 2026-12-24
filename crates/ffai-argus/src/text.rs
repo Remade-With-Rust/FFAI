@@ -319,6 +319,22 @@ fn rms_row_dispatch(fma: bool, o: &mut [f32], i: &[f32], w: &[f32], eps: f64) {
     rms_row(o, i, w, eps);
 }
 
+/// [`add_rms_row`], or its twin, as [`rms_row_dispatch`].
+#[inline(always)]
+fn add_rms_dispatch(fma: bool, s: &mut [f32], o: &mut [f32], x: &[f32], y: &[f32], w: &[f32], eps: f64) {
+    #[cfg(target_arch = "x86_64")]
+    if fma {
+        // SAFETY: probed by the caller; the kernel checks the lengths.
+        #[allow(unsafe_code)]
+        unsafe {
+            crate::rows::add_rms(s, o, x, y, w, eps);
+        }
+        return;
+    }
+    let _ = fma;
+    add_rms_row(s, o, x, y, w, eps);
+}
+
 fn rms_norm(xs: &Tensor, w: &Tensor, eps: f64) -> CandleResult<Tensor> {
     xs.contiguous()?.apply_op2_no_bwd(&w.contiguous()?, &RmsNorm { eps })
 }
@@ -615,9 +631,6 @@ impl candle_core::CustomOp2 for AddRmsOp {
         let n = a.len();
         let (w, eps) = (&self.w[..], self.eps);
         let fma = crate::kern::have_fma();
-        // Consumed only by the x86_64 arm below.
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = fma;
         let mut out: Vec<f32> = Vec::with_capacity(2 * n);
         {
             let spare = out.spare_capacity_mut();
@@ -628,18 +641,7 @@ impl candle_core::CustomOp2 for AddRmsOp {
             let dst: &mut [f32] =
                 unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<f32>(), 2 * n) };
             let (sum, normed) = dst.split_at_mut(n);
-            let row = |(((s, o), x), y): crate::siglip::RowPair<'_>| {
-                #[cfg(target_arch = "x86_64")]
-                if fma {
-                    // SAFETY: probed above; the kernel checks the lengths.
-                    #[allow(unsafe_code)]
-                    unsafe {
-                        crate::rows::add_rms(s, o, x, y, w, eps);
-                    }
-                    return;
-                }
-                add_rms_row(s, o, x, y, w, eps);
-            };
+            let row = |(((s, o), x), y): crate::siglip::RowPair<'_>| add_rms_dispatch(fma, s, o, x, y, w, eps);
             if n < SERIAL_BELOW {
                 sum.chunks_mut(h).zip(normed.chunks_mut(h)).zip(a.chunks(h)).zip(b.chunks(h)).for_each(row);
             } else {
@@ -1345,6 +1347,21 @@ impl candle_core::CustomOp1 for SwiGluOut {
     }
 }
 
+/// The rows one decode step writes, layer after layer.
+#[derive(Default)]
+struct Step {
+    /// The residual stream, and the sum that becomes the next one.
+    x: Vec<f32>,
+    sum: Vec<f32>,
+    normed: Vec<f32>,
+    /// q, k and v, and then gate and up.
+    wide: Vec<f32>,
+    attended: Vec<f32>,
+    out: Vec<f32>,
+    gated: Vec<f32>,
+    attention: crate::attn::Scratch,
+}
+
 /// The text tower: embeddings, blocks, final norm, `lm_head`.
 pub struct TextTower {
     embed: Tensor,
@@ -1365,6 +1382,8 @@ pub struct TextTower {
     /// checkpoint's head width can use them; `kv` stays empty then.
     own_kv: Vec<crate::attn::Kv>,
     own_attention: bool,
+    /// The buffers of [`TextTower::step`].
+    scratch: Step,
     /// Positions currently live in every cache buffer.
     kv_len: usize,
     /// Allocated capacity along the position axis.
@@ -1439,6 +1458,7 @@ impl TextTower {
         Ok(Self {
             own_attention,
             own_kv: Vec::new(),
+            scratch: Step::default(),
             cos_host: cos_host.into(),
             sin_host: sin_host.into(),
             embed,
@@ -1469,6 +1489,12 @@ impl TextTower {
     pub fn forward(&mut self, embeds: &Tensor, index_pos: usize) -> CandleResult<Tensor> {
         let (b, seq, _) = embeds.dims3()?;
         let c = self.cfg;
+        // A profiled run keeps to the path that times its operations.
+        if (b, seq) == (1, 1) && self.own_attention && !prof::on() {
+            let logits = crate::mm::with_floats(&embeds.contiguous()?, |x| self.step(x, index_pos))??;
+            let vocab = logits.len();
+            return Tensor::from_vec(logits, (1, vocab), embeds.device());
+        }
         let mut x = embeds.clone();
         for i in 0..c.layers {
             x = self.block(i, &x, index_pos, b, seq)?;
@@ -1506,6 +1532,86 @@ impl TextTower {
         ))
     }
 
+    /// Every layer's cache made, or grown, to hold `len` positions.
+    fn own_room(&mut self, len: usize) {
+        let c = self.cfg;
+        if self.own_kv.first().is_none_or(|kv| kv.cap() < len) {
+            // Headroom as in `attend_tensors`.
+            let want = len + 256;
+            self.own_kv = if self.own_kv.is_empty() {
+                (0..c.layers).map(|_| crate::attn::Kv::new(c.kv_heads, c.head_dim, want)).collect()
+            } else {
+                self.own_kv.iter().map(|kv| kv.grown(self.kv_len, want)).collect()
+            };
+        }
+    }
+
+    /// Do the `RoPE` tables reach `len` positions?
+    fn in_tables(&self, len: usize) -> CandleResult<()> {
+        if len * (self.cfg.head_dim / 2) > self.cos_host.len() {
+            candle_core::bail!("{len} positions are past the {} the tables hold", self.cfg.max_pos);
+        }
+        Ok(())
+    }
+
+    /// The whole tower for one position `x`, as [`TextTower::block`] does it and
+    /// to the same bits, on slices: every buffer is kept from step to step, so
+    /// nothing is allocated between the products but the logits.
+    fn step(&mut self, x: &[f32], pos: usize) -> CandleResult<Vec<f32>> {
+        let c = self.cfg;
+        self.in_tables(pos + 1)?;
+        self.own_room(pos + 1);
+        let mut s = std::mem::take(&mut self.scratch);
+        let (qw, kw) = (c.heads * c.head_dim, 2 * c.kv_heads * c.head_dim);
+        s.sum.resize(c.hidden, 0.0);
+        s.normed.resize(c.hidden, 0.0);
+        s.out.resize(c.hidden, 0.0);
+        s.wide.resize((qw + kw).max(2 * c.inter), 0.0);
+        s.attended.resize(qw, 0.0);
+        s.gated.resize(c.inter, 0.0);
+        s.x.clear();
+        s.x.extend_from_slice(x);
+        let turns = crate::attn::Turns { cos: &self.cos_host, sin: &self.sin_host };
+        let fma = crate::kern::have_fma();
+        let hd = c.hidden as u64;
+        for (blk, kv) in self.blocks.iter().zip(&mut self.own_kv) {
+            let (Some(qkv), Some(o), Some(gate_up), Some(down)) =
+                (blk.qkv.panels(), blk.o.panels(), blk.gate_up.panels(), blk.down.panels())
+            else {
+                candle_core::bail!("a step on slices needs every weight in panels")
+            };
+            crate::mm::with_floats(&blk.ln1, |w| rms_row_dispatch(fma, &mut s.normed, &s.x, w, c.eps))?;
+            let row = &mut s.wide[..qw + kw];
+            qkv.mul_to(&s.normed, row);
+            kv.append(row, qw + kw, qw, pos, turns);
+            kv.attend_one(row, c.heads, pos, turns, &mut s.attention, crate::kern::as_room(&mut s.attended));
+            o.mul_to(&s.attended, &mut s.out);
+            add_rms_dispatch(fma, &mut s.sum, &mut s.normed, &s.out, &s.x, &blk.ln2_host, c.eps);
+            let row = &mut s.wide[..2 * c.inter];
+            gate_up.mul_to(&s.normed, row);
+            let (gate, up) = row.split_at(c.inter);
+            crate::rows::silu_mul(&mut s.gated, gate, up);
+            down.mul_add(&s.gated, &mut s.sum);
+            std::mem::swap(&mut s.x, &mut s.sum);
+
+            crate::cost::matmul(1, 1, hd, (qw + kw) as u64);
+            crate::cost::matmul(c.heads as u64, 1, c.head_dim as u64, (pos + 1) as u64);
+            crate::cost::matmul(c.heads as u64, 1, (pos + 1) as u64, c.head_dim as u64);
+            crate::cost::matmul(1, 1, hd, hd);
+            crate::cost::matmul(2, 1, hd, c.inter as u64);
+            crate::cost::matmul(1, 1, c.inter as u64, hd);
+        }
+        self.kv_len = pos + 1;
+        crate::mm::with_floats(&self.norm, |w| rms_row_dispatch(fma, &mut s.normed, &s.x, w, c.eps))?;
+        let Some(lm_head) = self.lm_head.panels() else {
+            candle_core::bail!("a step on slices needs every weight in panels")
+        };
+        let logits = lm_head.mul(&s.normed);
+        crate::cost::matmul(1, 1, hd, lm_head.outs() as u64);
+        self.scratch = s;
+        Ok(logits)
+    }
+
     /// q, k, v and attention for layer `i`, on the cache of [`crate::attn`]:
     /// `(1, seq, hidden)` in, and the output of the last `rows` of them.
     ///
@@ -1514,9 +1620,7 @@ impl TextTower {
     fn attend_own(&mut self, i: usize, normed: &Tensor, pos: usize, rows: usize) -> CandleResult<Tensor> {
         let c = self.cfg;
         let (_, seq, _) = normed.dims3()?;
-        if (pos + seq) * (c.head_dim / 2) > self.cos_host.len() {
-            candle_core::bail!("positions {pos}+{seq} are past the {} the tables hold", c.max_pos);
-        }
+        self.in_tables(pos + seq)?;
         let t = prof::now();
         let (qw, kw) = (c.heads * c.head_dim, 2 * c.kv_heads * c.head_dim);
         let weight = &self.blocks[i].qkv;
@@ -1533,15 +1637,7 @@ impl TextTower {
         crate::cost::matmul(1, rq, c.hidden as u64, qw as u64);
         crate::cost::matmul(1, sq, c.hidden as u64, kw as u64);
         let t = prof::now();
-        if self.own_kv.first().is_none_or(|kv| kv.cap() < pos + seq) {
-            // Headroom as in `attend_tensors`.
-            let want = pos + seq + 256;
-            self.own_kv = if self.own_kv.is_empty() {
-                (0..c.layers).map(|_| crate::attn::Kv::new(c.kv_heads, c.head_dim, want)).collect()
-            } else {
-                self.own_kv.iter().map(|kv| kv.grown(self.kv_len, want)).collect()
-            };
-        }
+        self.own_room(pos + seq);
         let turns = crate::attn::Turns { cos: &self.cos_host, sin: &self.sin_host };
         let (cache, q_wide, kv_wide) = (&mut self.own_kv[i], q.dim(2)?, kv.dim(2)?);
         crate::mm::with_floats(&kv, |x| cache.append(x, kv_wide, at, pos, turns))?;
@@ -2393,6 +2489,28 @@ mod tests {
                 }
                 pos += len;
             }
+        }
+    }
+
+    #[test]
+    fn a_step_on_slices_is_the_step_on_tensors() {
+        let [mut slices, _] = both_ways(tiny::WIDE);
+        if !slices.own_attention {
+            return;
+        }
+        let [mut tensors, _] = both_ways(tiny::WIDE);
+        let bits = |l: Vec<f32>| l.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        // Past the headroom of an empty cache, so that both also grow theirs.
+        for pos in 0..300 {
+            let x = slices.embed(&Tensor::new(&[pos as u32 * 7 % 50], &Device::Cpu).expect("id")).expect("embed");
+            let a = slices.forward(&x, pos).and_then(|l| l.flatten_all()?.to_vec1::<f32>()).expect("logits");
+            let mut y = x;
+            for i in 0..tiny::WIDE.layers {
+                y = tensors.block(i, &y, pos, 1, 1).expect("block");
+            }
+            let y = rms_norm(&y, &tensors.norm, tiny::WIDE.eps).expect("norm");
+            let b = tensors.lm_head.mul(&y).and_then(|l| l.flatten_all()?.to_vec1::<f32>()).expect("logits");
+            assert_eq!(bits(a), bits(b), "position {pos}");
         }
     }
 
