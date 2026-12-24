@@ -296,3 +296,57 @@ plane_transforms!(
         (_mm_unpacklo_ps(y0, y1), _mm_unpackhi_ps(y0, y1))
     }
 );
+
+plane_transforms!(
+    avx2,
+    "avx2",
+    8,
+    _mm256_loadu_ps,
+    _mm256_storeu_ps,
+    _mm256_add_ps,
+    _mm256_sub_ps,
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn interleave(y0: __m256, y1: __m256) -> (__m256, __m256) {
+        // The unpacks work inside each half of a register.
+        let (a, b) = (_mm256_unpacklo_ps(y0, y1), _mm256_unpackhi_ps(y0, y1));
+        (_mm256_permute2f128_ps::<0x20>(a, b), _mm256_permute2f128_ps::<0x31>(a, b))
+    }
+);
+
+/// Narrowest plane the AVX2 transforms take: from here on both the tile row
+/// (`w.div_ceil(2)`) and the pairs of an output row (`w / 2`) fill a register.
+pub const AVX2_MIN_WIDTH: usize = 16;
+
+/// `e[i] = row[2 * i]`, `o[i] = row[2 * i + 1]` for `i < n`.
+///
+/// # Safety
+///
+/// `row` is valid for `2 * n` floats, `e` and `o` for `n`, neither overlaps
+/// anything else, `n >= 8`, and the CPU has AVX2.
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+pub unsafe fn split_pairs_avx2(n: usize, row: *const f32, e: *mut f32, o: *mut f32) {
+    use std::arch::x86_64::{
+        _mm256_castpd_ps, _mm256_castps_pd, _mm256_loadu_ps, _mm256_permute4x64_pd, _mm256_shuffle_ps, _mm256_storeu_ps,
+    };
+    let step = |i: usize| {
+        // SAFETY: every use has `i + 8 <= n`.
+        unsafe {
+            let (a, b) = (_mm256_loadu_ps(row.add(2 * i)), _mm256_loadu_ps(row.add(2 * i + 8)));
+            // Pairs of `a` and `b` alternate by half register; put them back.
+            let ev = _mm256_castps_pd(_mm256_shuffle_ps::<0x88>(a, b));
+            let od = _mm256_castps_pd(_mm256_shuffle_ps::<0xdd>(a, b));
+            _mm256_storeu_ps(e.add(i), _mm256_castpd_ps(_mm256_permute4x64_pd::<0xd8>(ev)));
+            _mm256_storeu_ps(o.add(i), _mm256_castpd_ps(_mm256_permute4x64_pd::<0xd8>(od)));
+        }
+    };
+    let mut i = 0;
+    while i + 8 <= n {
+        step(i);
+        i += 8;
+    }
+    if i < n {
+        step(n - 8);
+    }
+}

@@ -62,10 +62,12 @@ pub fn conv3x3_winograd(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>, act:
     let (th, tw) = (h.div_ceil(2), w.div_ceil(2));
     let t = th * tw;
 
+    let avx2 = crate::silu::avx2_enabled();
+
     // V: (16, Ci, T)
     let v = crate::profile::timed(|p| &p.im2col, || {
         crate::cpuop::SliceOp::new("ffai-winograd-in", move |xs, _| {
-            Ok((input_transform(xs, c_in, h, w), (16, c_in, t).into()))
+            Ok((input_transform(xs, c_in, h, w, avx2), (16, c_in, t).into()))
         })
         .run(x)
     })?;
@@ -78,7 +80,7 @@ pub fn conv3x3_winograd(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>, act:
         // SAFETY: `output_transform` writes every (co, oy, ox).
         #[allow(unsafe_code)]
         let mut out = unsafe { crate::cpuop::uninit_f32(c_out * h * w) };
-        output_transform(ms, c_out, h, w, &mut out);
+        output_transform(ms, c_out, h, w, &mut out, avx2);
         Ok((out, (c_out, h * w).into()))
     })
     .run(&m)?;
@@ -96,7 +98,9 @@ pub fn conv3x3_winograd(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>, act:
 /// Split one source row into padded halves of `w.div_ceil(2) + 1` floats:
 /// `o = [0, row[1], row[3], ..]` and `e = [row[0], row[2], ..]`, zero from the
 /// end of the data on.
-fn split_row(row: &[f32], e: &mut [f32], o: &mut [f32]) {
+///
+/// `avx2` asks for the vector form; the caller has checked the CPU for it.
+fn split_row(row: &[f32], e: &mut [f32], o: &mut [f32], avx2: bool) {
     let w = row.len();
     // Only the PAD cells are zeroed; the data cells are written by the
     // split. Both rows were zero-filled in full and then overwritten
@@ -104,11 +108,33 @@ fn split_row(row: &[f32], e: &mut [f32], o: &mut [f32]) {
     let half = w / 2;
     {
         let (ed, od) = (&mut e[..half], &mut o[1..=half]);
+        #[cfg(target_arch = "x86_64")]
+        if avx2 && half >= 8 {
+            // SAFETY: `row` holds `2 * half` floats, both halves `half`; the
+            // caller checked AVX2.
+            #[allow(unsafe_code)]
+            unsafe {
+                crate::winograd_x86::split_pairs_avx2(half, row.as_ptr(), ed.as_mut_ptr(), od.as_mut_ptr());
+            }
+            split_row_ends(row, e, o);
+            return;
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = avx2;
         for ((ed, od), pair) in ed.iter_mut().zip(od.iter_mut()).zip(row.chunks_exact(2)) {
             *ed = pair[0];
             *od = pair[1];
         }
     }
+    split_row_ends(row, e, o);
+}
+
+/// The cells of a split row that hold no pair: the pads, and the last sample
+/// of an odd width.
+#[inline]
+fn split_row_ends(row: &[f32], e: &mut [f32], o: &mut [f32]) {
+    let w = row.len();
+    let half = w / 2;
     o[0] = 0.0;
     o[half + 1..].fill(0.0);
     if w % 2 == 1 {
@@ -120,10 +146,12 @@ fn split_row(row: &[f32], e: &mut [f32], o: &mut [f32]) {
 }
 
 /// `V[ξ][ci][tile] = (Bᵀ d B)[ξ]` for every channel and 4x4 input tile (zero
-/// padded by one on every side), laid out `(16, Ci, T)`.
+/// padded by one on every side), laid out `(16, Ci, T)`. `avx2` says the CPU
+/// has it.
 #[cfg(target_arch = "x86_64")]
-fn input_transform(xs: &[f32], c_in: usize, h: usize, w: usize) -> Vec<f32> {
-    use crate::winograd_x86::{sse2, Forward};
+fn input_transform(xs: &[f32], c_in: usize, h: usize, w: usize, avx2: bool) -> Vec<f32> {
+    use crate::winograd_x86::{self, sse2, Forward};
+    let avx2 = avx2 && w >= winograd_x86::AVX2_MIN_WIDTH;
     let (th, tw) = (h.div_ceil(2), w.div_ceil(2));
     let t = th * tw;
     let n = 16 * c_in * t;
@@ -141,14 +169,15 @@ fn input_transform(xs: &[f32], c_in: usize, h: usize, w: usize) -> Vec<f32> {
     let out = v.as_mut_ptr();
     for (ci, plane) in xs[..c_in * h * w].chunks_exact(h * w).enumerate() {
         for ((row, e), o) in plane.chunks_exact(w).zip(even.chunks_exact_mut(pw)).zip(odd.chunks_exact_mut(pw)) {
-            split_row(row, e, o);
+            split_row(row, e, o, avx2);
         }
         // SAFETY: `odd`, `even` and `tmp` are sized just above as `Forward`
         // asks; output plane `k` of channel `ci` is `k * c_in * t + ci * t ..`
-        // `+ t`, inside `v` for `k < 16`; SSE2 is part of `x86_64`.
+        // `+ t`, inside `v` for `k < 16`; SSE2 is part of `x86_64`
+        // and `avx2` was checked by the caller.
         #[allow(unsafe_code)]
         unsafe {
-            sse2::forward(&Forward {
+            let p = Forward {
                 odd: odd.as_ptr(),
                 even: even.as_ptr(),
                 tmp: tmp.as_mut_ptr(),
@@ -157,16 +186,23 @@ fn input_transform(xs: &[f32], c_in: usize, h: usize, w: usize) -> Vec<f32> {
                 h,
                 th,
                 tw,
-            });
+            };
+            if avx2 {
+                winograd_x86::avx2::forward(&p);
+            } else {
+                sse2::forward(&p);
+            }
         }
     }
     v
 }
 
 /// `Y = Aᵀ M A` per (co, tile), written over the whole of `out: (Co, H, W)`.
+/// `avx2` says the CPU has it.
 #[cfg(target_arch = "x86_64")]
-fn output_transform(ms: &[f32], c_out: usize, h: usize, w: usize, out: &mut [f32]) {
-    use crate::winograd_x86::{sse2, Inverse};
+fn output_transform(ms: &[f32], c_out: usize, h: usize, w: usize, out: &mut [f32], avx2: bool) {
+    use crate::winograd_x86::{self, sse2, Inverse};
+    let avx2 = avx2 && w >= winograd_x86::AVX2_MIN_WIDTH;
     let (th, tw) = (h.div_ceil(2), w.div_ceil(2));
     let t = th * tw;
     let ms = &ms[..16 * c_out * t];
@@ -178,10 +214,11 @@ fn output_transform(ms: &[f32], c_out: usize, h: usize, w: usize, out: &mut [f32
     for (co, plane) in out.chunks_exact_mut(h * w).enumerate() {
         // SAFETY: input plane `k` of channel `co` is `k * c_out * t + co * t ..`
         // `+ t`, inside `ms` for `k < 16`; `tmp` is sized just above; `plane`
-        // is exactly `h * w`; SSE2 is part of `x86_64`.
+        // is exactly `h * w`; SSE2 is part of `x86_64` and `avx2` was checked
+        // by the caller.
         #[allow(unsafe_code)]
         unsafe {
-            sse2::inverse(&Inverse {
+            let p = Inverse {
                 m: ms.as_ptr().add(co * t),
                 stride: c_out * t,
                 tmp: tmp.as_mut_ptr(),
@@ -190,15 +227,25 @@ fn output_transform(ms: &[f32], c_out: usize, h: usize, w: usize, out: &mut [f32
                 w,
                 th,
                 tw,
-            });
+            };
+            if avx2 {
+                winograd_x86::avx2::inverse(&p);
+            } else {
+                sse2::inverse(&p);
+            }
         }
     }
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-use input_transform_portable as input_transform;
+fn input_transform(xs: &[f32], c_in: usize, h: usize, w: usize, _avx2: bool) -> Vec<f32> {
+    input_transform_portable(xs, c_in, h, w)
+}
+
 #[cfg(not(target_arch = "x86_64"))]
-use output_transform_portable as output_transform;
+fn output_transform(ms: &[f32], c_out: usize, h: usize, w: usize, out: &mut [f32], _avx2: bool) {
+    output_transform_portable(ms, c_out, h, w, out);
+}
 
 /// The forward transform in safe Rust: the only form off `x86_64`, and the
 /// oracle of the vector form there.
@@ -230,7 +277,7 @@ fn input_transform_portable(xs: &[f32], c_in: usize, h: usize, w: usize) -> Vec<
         let plane = &xs[ci * hw..(ci + 1) * hw];
         for (y, row) in plane.chunks_exact(w).enumerate() {
             let (o, e) = (&mut odd_p[y * pw..(y + 1) * pw], &mut even_p[y * pw..(y + 1) * pw]);
-            split_row(row, e, o);
+            split_row(row, e, o, false);
         }
         for ty in 0..th {
             // The four source rows of this tile row, resolved ONCE: the odd
@@ -453,15 +500,16 @@ mod tests {
             let xs = noise(c * h * w, 1 + i as u32);
             let ms = noise(16 * c * h.div_ceil(2) * w.div_ceil(2), 1000 + i as u32);
             let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-            assert_eq!(
-                bits(&input_transform(&xs, c, h, w)),
-                bits(&input_transform_portable(&xs, c, h, w)),
-                "forward {c}x{h}x{w}"
-            );
-            let (mut got, mut want) = (vec![f32::NAN; c * h * w], vec![f32::NAN; c * h * w]);
-            output_transform(&ms, c, h, w, &mut got);
+            let forward = bits(&input_transform_portable(&xs, c, h, w));
+            let mut want = vec![f32::NAN; c * h * w];
             output_transform_portable(&ms, c, h, w, &mut want);
-            assert_eq!(bits(&got), bits(&want), "inverse {c}x{h}x{w}");
+            // Without AVX2 the second round repeats the first.
+            for avx2 in [false, crate::silu_avx2::available()] {
+                assert_eq!(bits(&input_transform(&xs, c, h, w, avx2)), forward, "forward {c}x{h}x{w} avx2={avx2}");
+                let mut got = vec![f32::NAN; c * h * w];
+                output_transform(&ms, c, h, w, &mut got, avx2);
+                assert_eq!(bits(&got), bits(&want), "inverse {c}x{h}x{w} avx2={avx2}");
+            }
         }
     }
 
