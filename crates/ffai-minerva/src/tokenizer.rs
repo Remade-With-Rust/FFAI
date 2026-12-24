@@ -51,8 +51,8 @@ pub struct Tokenizer {
     specials: HashMap<String, u32>,
     /// Longest special-token text, in chars.
     special_max: usize,
-    /// The chars a special-token text starts with.
-    special_first: std::collections::HashSet<char>,
+    /// The bytes a special-token text starts with (never a continuation byte).
+    special_first: [bool; 256],
     /// Byte to its GPT-2 alphabet char.
     byte_char: [char; 256],
     /// Beginning of text, if the file names one.
@@ -178,7 +178,10 @@ impl Tokenizer {
             .map(|s| s.chars().count())
             .max()
             .unwrap_or(0);
-        let special_first = specials.keys().filter_map(|s| s.chars().next()).collect();
+        let mut special_first = [false; 256];
+        for b in specials.keys().filter_map(|s| s.bytes().next()) {
+            special_first[usize::from(b)] = true;
+        }
         Ok(Self {
             bytes,
             vocab,
@@ -245,11 +248,9 @@ impl Tokenizer {
     /// The first special-token string in `s`: its byte offset, byte length and id (the longest
     /// at the first position that has one).
     fn next_special(&self, s: &str) -> Option<(usize, usize, u32)> {
-        if self.specials.is_empty() {
-            return None;
-        }
-        for (at, c) in s.char_indices() {
-            if !self.special_first.contains(&c) {
+        // By bytes: a marked byte starts a char, so `at` is a char boundary.
+        for (at, b) in s.bytes().enumerate() {
+            if !self.special_first[usize::from(b)] {
                 continue;
             }
             let tail = &s[at..];
