@@ -952,7 +952,9 @@ impl OcrEngine for CraftCrnn {
         }
 
         // ---- detect ----
-        let content_kind = crate::content::classify(img);
+        // Only the PARSeq arm asks, to choose its word splitter.
+        let content_kind =
+            (self.rec == RecStage::Parseq).then(|| crate::content::classify(img));
         let gray = crate::profile::timed(|p| &p.det_pre, || image::to_gray_f32(img))?;
         // `scale` is carried so the crop stage can map detector coordinates
         // back to image pixels via `to_img` below; mobile-det already emits
@@ -1259,7 +1261,7 @@ impl OcrEngine for CraftCrnn {
                             // one box per line, so there are no per-word
                             // components to iterate and the gaps are all we
                             // have to go on.
-                            (_, crate::content::ContentKind::Rendered) | (true, _) => {
+                            (_, Some(crate::content::ContentKind::Rendered)) | (true, _) => {
                                 let lb_map = boxes::line_bbox(line);
                                 let bh = (to_img(lb_map.y1) - to_img(lb_map.y0)).max(1.0);
                                 let sy0 = (to_img(lb_map.y0) - bh * 0.12).max(0.0) as usize;
@@ -1284,7 +1286,7 @@ impl OcrEngine for CraftCrnn {
                             // measured far worse than the crop win (CORD
                             // 21.70 -> 32.5 %). Tight boxes for structure,
                             // expanded boxes for reading.
-                            (false, crate::content::ContentKind::Photographic) => line
+                            (false, _) => line
                                 .iter()
                                 .map(|b| {
                                     let (bx0, by0) = (to_img(b.x0), to_img(b.y0));
