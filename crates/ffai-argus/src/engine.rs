@@ -705,13 +705,14 @@ impl SmolVlm {
             tr.max_positions = m.max_positions;
             tr.split = split;
         }
-        let out = dec.generate_traced(
+        let out = dec.generate_until(
             &merged,
             opts.max_new_tokens.unwrap_or(DEFAULT_MAX_NEW_TOKENS),
             &m.stop_ids,
             &opts.decoding,
             opts.repetition_penalty,
             Some(&mut dtrace),
+            |so_far| said_a_stop(|ids| decoded(m, ids), so_far, &opts.stop),
         )?;
         drop(dec);
 
@@ -750,11 +751,26 @@ pub fn preprocess_for_probe(img: &ImageBuffer, split: bool) -> Result<crate::pre
 /// Factored out of `caption_traced` so `examples/ir_argus text` counts exactly
 /// the code a caption runs.
 fn detokenise(m: &Model, out: &[u32], stops: &[String]) -> Result<String> {
-    let decoded = match m.pieces.as_ref().and_then(|p| p.text(out)) {
-        Some(text) => text,
-        None => m.tokenizer.decode(out, true).map_err(|e| Error::Model(format!("detokenize: {e}")))?,
-    };
-    Ok(truncate_at_stop(&decoded, stops).trim().to_string())
+    Ok(truncate_at_stop(&decoded(m, out)?, stops).trim().to_string())
+}
+
+/// The text of generated ids, special tokens left out.
+fn decoded(m: &Model, ids: &[u32]) -> Result<String> {
+    match m.pieces.as_ref().and_then(|p| p.text(ids)) {
+        Some(text) => Ok(text),
+        None => m.tokenizer.decode(ids, true).map_err(|e| Error::Model(format!("detokenize: {e}"))),
+    }
+}
+
+/// Does the answer so far hold a stop string? Asked after every token; the answer
+/// is cut before the string by [`detokenise`], as ever.
+///
+/// The whole of it is decoded each time: a stop string can start in one token and
+/// end in another, and next to a pass through the tower this is nothing.
+fn said_a_stop(text: impl Fn(&[u32]) -> Result<String>, so_far: &[u32], stops: &[String]) -> bool {
+    // An error here is an error of the whole answer too, which reports it.
+    stops.iter().any(|s| !s.is_empty())
+        && text(so_far).is_ok_and(|text| truncate_at_stop(&text, stops).len() < text.len())
 }
 
 /// What a user turn opens with. The first text of the prompt follows the colon
@@ -1301,6 +1317,20 @@ pub(crate) mod tests {
         // three stages later inside the resampler.
         let e = to_rgb8(&img(PixelFormat::Rgb8, vec![1, 2, 3])).unwrap_err();
         assert!(format!("{e}").contains("needs 6 bytes"), "{e}");
+    }
+
+    #[test]
+    fn a_stop_string_is_heard_when_its_last_token_comes() {
+        let tk = mini_tokenizer();
+        let text = |ids: &[u32]| tk.decode(ids, true).map_err(|e| Error::Other(e.to_string()));
+        let ids = tk.encode("a cat\nUser: and more", false).unwrap().get_ids().to_vec();
+        let stops = ["\nUser:".to_string()];
+        let heard = (1..=ids.len()).find(|&n| said_a_stop(text, &ids[..n], &stops)).unwrap();
+        assert!(heard < ids.len(), "not only at the end");
+        assert_eq!(text(&ids[..heard]).unwrap(), "a cat\nUser:");
+        assert!(!said_a_stop(text, &ids, &[]), "no stop string");
+        assert!(!said_a_stop(text, &ids, &[String::new()]), "an empty one is none");
+        assert!(!said_a_stop(text, &ids, &["###".to_string()]));
     }
 
     #[test]

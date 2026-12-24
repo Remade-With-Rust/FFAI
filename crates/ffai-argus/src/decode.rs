@@ -438,7 +438,27 @@ impl TextDecoder {
         stop_ids: &[u32],
         decoding: &Decoding,
         repetition_penalty: Option<f32>,
+        trace: Option<&mut DecodeTrace>,
+    ) -> CandleResult<Vec<u32>> {
+        let whole = |_: &[u32]| false;
+        self.generate_until(inputs_embeds, max_new_tokens, stop_ids, decoding, repetition_penalty, trace, whole)
+    }
+
+    /// [`Self::generate_traced`], ended by `enough` as well: it sees the tokens so
+    /// far after each new one, and `true` makes that one the last.
+    ///
+    /// # Errors
+    /// Propagates `candle` errors from the forward passes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_until(
+        &mut self,
+        inputs_embeds: &Tensor,
+        max_new_tokens: usize,
+        stop_ids: &[u32],
+        decoding: &Decoding,
+        repetition_penalty: Option<f32>,
         mut trace: Option<&mut DecodeTrace>,
+        mut enough: impl FnMut(&[u32]) -> bool,
     ) -> CandleResult<Vec<u32>> {
         // Unconditional, at the top. A stale cache presents as "the second
         // caption is wrong", which is not a symptom anyone attributes to a
@@ -515,9 +535,9 @@ impl TextDecoder {
                 break;
             }
             out.push(next);
-            // The last token the budget allows is in `out`: nobody will ask
-            // what follows it.
-            let done = out.len() == max_new_tokens;
+            // The last token the budget allows, or the caller wants, is in `out`:
+            // nobody will ask what follows it.
+            let done = out.len() == max_new_tokens || enough(&out);
             // One token at a time, cache-appended — the step the KV cache
             // exists for. Re-running the whole prefix each step would be
             // correct and quadratic.
@@ -527,6 +547,9 @@ impl TextDecoder {
             if let Some(t) = trace.as_deref_mut() {
                 t.steps_ms.push(t_step.elapsed().as_secs_f64() * 1e3);
                 t.passes += usize::from(!done);
+            }
+            if done {
+                break;
             }
         }
         Ok(out)
@@ -708,6 +731,22 @@ mod tests {
                 .expect("the text there is");
             assert_eq!((out.len(), trace.passes), (5, 4));
         }
+    }
+
+    #[test]
+    fn an_answer_ends_when_its_reader_has_enough() {
+        let (all, _) = traced(6, &[]);
+        let d = Device::Cpu;
+        let (vb, config) = crate::text::tiny::checkpoint(50);
+        let mut dec = TextDecoder::load_vb(vb, &config, &d).expect("load");
+        let x = dec.embed(&Tensor::new(&[3u32, 1, 4, 1, 5], &d).expect("ids")).expect("embed");
+        let mut trace = DecodeTrace::default();
+        let out = dec
+            .generate_until(&x, 6, &[], &Decoding::Greedy, None, Some(&mut trace), |so_far| so_far.len() == 3)
+            .expect("generate");
+        // The third token ends it, and no pass was made to follow it.
+        assert_eq!(out, all[..3]);
+        assert_eq!((trace.steps_ms.len(), trace.passes), (3, 2));
     }
 
     #[test]
