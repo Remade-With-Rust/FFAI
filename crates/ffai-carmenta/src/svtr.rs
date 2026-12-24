@@ -1076,26 +1076,42 @@ mod tests {
         }
     }
 
-    /// The in-place softmax against candle's: close element by element, rows
-    /// that sum to one, the same winner where the logits have a clear one.
+    /// The in-place softmax against the exact one: close element by element,
+    /// rows that sum to one, the same winner where the logits have a clear one.
     /// Lengths on both sides of the kernel's lanes, and the head's own.
+    ///
+    /// The reference is formed in `f64` from the logits, not by candle: over
+    /// 18,385 classes candle's single `f32` running sum is itself off by up to
+    /// 2.7e-5, more than the bar.
     #[test]
-    fn softmax_rows_matches_candle() {
-        let d = Device::Cpu;
-        for n in [1, 5, 8, 19, 18_385] {
-            let x = (Tensor::randn(0f32, 1.0, (2, 3, n), &d).unwrap() * 6.0).unwrap();
-            let want = candle_nn::ops::softmax(&x, 2).unwrap();
-            let logits = x.flatten_all().unwrap().to_vec1::<f32>().unwrap();
-            let got = softmax_rows(x.copy().unwrap()).unwrap();
-            assert_eq!(got.dims(), want.dims());
-            let (got, want) = (
-                got.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
-                want.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
-            );
-            for (g, w) in got.iter().zip(&want) {
-                assert!((g - w).abs() <= 2e-5 * w + 1e-30, "{n} classes: {g} against {w}");
+    fn softmax_rows_matches_exact() {
+        // Sums of twelve uniform draws: logits spread like a head's, and the
+        // same ones on every run.
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut draw = || {
+            let mut sum = 0u64;
+            for _ in 0..12 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                sum += seed >> 40;
             }
+            (sum as f32 / (1u64 << 24) as f32 - 6.0) * 6.0
+        };
+        for n in [1, 5, 8, 19, 18_385] {
+            let logits: Vec<f32> = (0..6 * n).map(|_| draw()).collect();
+            let x = Tensor::from_slice(&logits, (2, 3, n), &Device::Cpu).unwrap();
+            let got = softmax_rows(x).unwrap();
+            assert_eq!(got.dims(), [2, 3, n]);
+            let got = got.flatten_all().unwrap().to_vec1::<f32>().unwrap();
             for (row, logits) in got.chunks(n).zip(logits.chunks(n)) {
+                let max = f64::from(logits.iter().copied().fold(f32::MIN, f32::max));
+                let exact: Vec<f64> = logits.iter().map(|&v| (f64::from(v) - max).exp()).collect();
+                let sum: f64 = exact.iter().sum();
+                for (&g, e) in row.iter().zip(&exact) {
+                    let (g, w) = (f64::from(g), e / sum);
+                    assert!((g - w).abs() <= 2e-5 * w + 1e-30, "{n} classes: {g} against {w}");
+                }
                 assert!((row.iter().sum::<f32>() - 1.0).abs() < 1e-3);
                 let top = |v: &[f32]| (0..n).max_by(|&a, &b| v[a].total_cmp(&v[b])).unwrap();
                 let (best, picked) = (top(logits), top(row));
