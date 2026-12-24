@@ -1,0 +1,328 @@
+//! Attention on keys and values that lie in the kernel's own order.
+//!
+//! `softmax(q @ K^T) @ V` as two gemm calls packs K and V again on every call.
+//! A decode step pays that for the whole history to use it for one token, and a
+//! prompt pays it once a block of rows. Here the KV cache *is* the packed form:
+//! a head's keys lie 32 to a panel, so that one vector holds the same dimension
+//! of eight keys, and its values as rows, which is how `p @ V` reads them.
+//! Appending a position writes one lane of a panel and one row.
+//!
+//! A block of query rows is taken through all three steps at once, so its scores
+//! stay in the L2 cache and nothing the size of `rows x keys` is ever made.
+//!
+//! Causality is in how far each row looks ([`Seen`]), the attention scale in q's
+//! weights, and the softmax's divide is done on the output, 64 floats a row.
+
+use std::mem::MaybeUninit;
+
+use ffai_core::fastmath::RowKernels;
+
+use crate::kern::{Aligned, Block, WIDE, depth, product};
+use crate::par::prelude::*;
+use crate::text::rope_row;
+
+/// Most query rows in a block: whole register tiles of three.
+const MOST_ROWS: usize = 63;
+/// Most floats of scores in a block.
+const MOST_SCORES: usize = 48 * 1024;
+
+/// Head widths the kernel has a stride for.
+pub(crate) const fn takes(hd: usize) -> bool {
+    hd == 32 || hd == 64
+}
+
+/// One head's keys, in panels, and values, in rows.
+#[derive(Clone, Copy)]
+struct Head<'a> {
+    keys: &'a [f32],
+    values: &'a [f32],
+    hd: usize,
+}
+
+/// How many keys, from the first one on, each query row of a block looks at:
+/// row `r` sees `first + r * step`.
+#[derive(Clone, Copy)]
+struct Seen {
+    first: usize,
+    step: usize,
+}
+
+impl Seen {
+    const fn by(self, row: usize) -> usize {
+        self.first + row * self.step
+    }
+}
+
+/// Attention of the query rows `q` (`hd` floats each) over one head, written to
+/// rows of `hd` floats every `ds` in `dst`.
+///
+/// `rows` is the number of query rows in the whole product this block is a part
+/// of: it decides the order of the sums, so that the split into blocks does not.
+///
+/// # Safety
+/// The features [`product`] needs ([`crate::kern::have_fma`]).
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+#[allow(unsafe_code, clippy::too_many_arguments)]
+unsafe fn attend_block(
+    head: Head<'_>,
+    q: &[f32],
+    seen: Seen,
+    rows: usize,
+    scores: &mut [MaybeUninit<f32>],
+    dst: &mut [f32],
+    ds: usize,
+    rk: RowKernels,
+) {
+    let hd = head.hd;
+    let m = q.len() / hd;
+    if m == 0 {
+        return;
+    }
+    let keys = seen.by(m - 1);
+    let wide = keys.next_multiple_of(WIDE);
+    assert!(
+        takes(hd)
+            && m <= MOST_ROWS
+            && q.len() == m * hd
+            && seen.first > 0
+            && head.keys.len() >= wide * hd
+            && head.values.len() >= keys * hd
+            && scores.len() >= m * wide
+            && dst.len() >= (m - 1) * ds + hd,
+        "attention of {m} rows over {keys} keys of {hd}"
+    );
+    let at = scores.as_mut_ptr().cast::<f32>();
+    // SAFETY: `m` rows of `hd` at `q`, whole panels of `hd * 32` for `wide`
+    // keys, and `m` rows of `wide` floats at `scores` (asserted).
+    unsafe {
+        let b = Block { panel: WIDE * hd, ins: hd, outs: wide, depth: hd };
+        product::<WIDE>(&b, m, q.as_ptr(), hd, head.keys.as_ptr(), at, wide, false);
+    }
+    let mut sums = [0f32; MOST_ROWS];
+    for (r, sum) in sums[..m].iter_mut().enumerate() {
+        // SAFETY: row `r` of the scores, all of it written just above.
+        let row = unsafe { std::slice::from_raw_parts_mut(at.add(r * wide), keys) };
+        let (live, past) = row.split_at_mut(seen.by(r));
+        let max = (rk.max)(live);
+        *sum = (rk.exp_sub_rowmax_sum)(live, max);
+        for x in past {
+            *x = 0.0;
+        }
+    }
+    let b = Block { panel: WIDE, ins: keys, outs: hd, depth: depth(rows, keys) };
+    // SAFETY: `m` rows of `keys` probabilities every `wide`, `keys` rows of `hd`
+    // values, and `m` rows of `hd` floats every `ds` (asserted). A row of values
+    // is `hd / 32` panels side by side.
+    unsafe {
+        let (v, o) = (head.values.as_ptr(), dst.as_mut_ptr());
+        if hd == 64 {
+            product::<64>(&b, m, at, wide, v, o, ds, false);
+        } else {
+            product::<32>(&b, m, at, wide, v, o, ds, false);
+        }
+    }
+    for (o, sum) in dst.chunks_mut(ds).zip(&sums[..m]) {
+        // A row's largest score adds exp(0), so its sum is at least 1.
+        let inv = 1.0 / sum;
+        for x in &mut o[..hd] {
+            *x *= inv;
+        }
+    }
+}
+
+/// Query rows a task, for `rows` of them over up to `keys` keys.
+fn block_rows(rows: usize, keys: usize) -> usize {
+    let most = (MOST_SCORES / keys.next_multiple_of(WIDE)).clamp(3, MOST_ROWS) / 3 * 3;
+    match crate::par::current_num_threads() {
+        1 => most,
+        n => rows.div_ceil(2 * n).next_multiple_of(3).min(most),
+    }
+}
+
+/// `RoPE`'s cos and sin tables, `hd / 2` floats a position.
+#[derive(Clone, Copy)]
+pub(crate) struct Turns<'a> {
+    pub cos: &'a [f32],
+    pub sin: &'a [f32],
+}
+
+/// One layer's KV cache.
+pub(crate) struct Kv {
+    heads: usize,
+    hd: usize,
+    cap: usize,
+    keys: Aligned,
+    values: Aligned,
+}
+
+impl Kv {
+    /// Room for `cap` positions, and no fewer.
+    pub(crate) fn new(heads: usize, hd: usize, cap: usize) -> Self {
+        let cap = cap.next_multiple_of(WIDE);
+        let zeroed = || Aligned::zeroed(heads * cap * hd);
+        Self { heads, hd, cap, keys: zeroed(), values: zeroed() }
+    }
+
+    pub(crate) const fn cap(&self) -> usize {
+        self.cap
+    }
+
+    /// The same `live` positions with room for `cap`.
+    pub(crate) fn grown(&self, live: usize, cap: usize) -> Self {
+        let mut new = Self::new(self.heads, self.hd, cap);
+        let live = live.next_multiple_of(WIDE) * self.hd;
+        for h in 0..self.heads {
+            let (from, to) = (h * self.cap * self.hd, h * new.cap * self.hd);
+            new.keys[to..to + live].copy_from_slice(&self.keys[from..from + live]);
+            new.values[to..to + live].copy_from_slice(&self.values[from..from + live]);
+        }
+        new
+    }
+
+    fn head(&self, h: usize) -> Head<'_> {
+        let all = h * self.cap * self.hd..(h + 1) * self.cap * self.hd;
+        Head { keys: &self.keys[all.clone()], values: &self.values[all], hd: self.hd }
+    }
+
+    /// Positions `pos` on, from rows of `wide` floats whose keys start at column
+    /// `at` and whose values come right after them.
+    pub(crate) fn append(&mut self, rows: &[f32], wide: usize, at: usize, pos: usize, turns: Turns<'_>) {
+        let (heads, hd, cap) = (self.heads, self.hd, self.cap);
+        assert!(pos + rows.len() / wide <= cap && at + 2 * heads * hd <= wide, "no room at {pos} of {cap}");
+        let mut key = [0f32; 64];
+        let key = &mut key[..hd];
+        for (t, row) in (pos..).zip(rows.chunks_exact(wide)) {
+            let (k, v) = row[at..at + 2 * heads * hd].split_at(heads * hd);
+            for (h, (k, v)) in k.chunks_exact(hd).zip(v.chunks_exact(hd)).enumerate() {
+                let head = h * cap * hd;
+                rope_row(key, k, turns.cos, turns.sin, t, hd);
+                let panel = &mut self.keys[head + t / WIDE * WIDE * hd..][..WIDE * hd];
+                for (to, &x) in panel[t % WIDE..].iter_mut().step_by(WIDE).zip(&*key) {
+                    *to = x;
+                }
+                self.values[head + t * hd..][..hd].copy_from_slice(v);
+            }
+        }
+    }
+
+    /// Causal attention for the positions `pos` on, whose `heads` queries start
+    /// the rows of `wide` floats; the cache already holds their own keys.
+    /// Returns rows of `heads * hd`.
+    ///
+    /// Query heads share the cache's in equal runs (GQA).
+    pub(crate) fn attend(&self, rows: &[f32], wide: usize, heads: usize, pos: usize, turns: Turns<'_>) -> Vec<f32> {
+        let (hd, seq, hidden) = (self.hd, rows.len() / wide, heads * self.hd);
+        let reps = heads / self.heads;
+        assert!(
+            crate::kern::have_fma() && pos + seq <= self.cap && hidden <= wide && reps * self.heads == heads,
+            "{heads} heads at {pos}+{seq} of {}",
+            self.cap
+        );
+        let rk = ffai_core::fastmath::row_kernels();
+        let keys = (pos + seq).next_multiple_of(WIDE);
+        let mut out = vec![0f32; seq * hidden];
+        if seq == 1 {
+            // One row a head: the heads that share keys make a block of them.
+            let mut q = vec![0f32; hidden];
+            for (q, x) in q.chunks_exact_mut(hd).zip(rows.chunks_exact(hd)) {
+                rope_row(q, x, turns.cos, turns.sin, pos, hd);
+            }
+            let mut scores = Vec::<f32>::with_capacity(reps * keys);
+            for (g, (o, q)) in out.chunks_mut(reps * hd).zip(q.chunks(reps * hd)).enumerate() {
+                let seen = Seen { first: pos + 1, step: 0 };
+                // SAFETY: the features are there (asserted).
+                #[allow(unsafe_code)]
+                unsafe {
+                    attend_block(self.head(g), q, seen, reps, scores.spare_capacity_mut(), o, hd, rk);
+                }
+            }
+            return out;
+        }
+        let m = block_rows(seq, keys);
+        out.par_chunks_mut(m * hidden).enumerate().for_each_init(
+            || (vec![0f32; m * hd], Vec::<f32>::with_capacity(m * keys)),
+            |(q, scores), (i, o)| {
+                let from = i * m;
+                let len = o.len() / hidden;
+                for h in 0..heads {
+                    for (t, q) in (from..from + len).zip(q.chunks_exact_mut(hd)) {
+                        rope_row(q, &rows[t * wide + h * hd..][..hd], turns.cos, turns.sin, pos + t, hd);
+                    }
+                    let (q, seen) = (&q[..len * hd], Seen { first: pos + from + 1, step: 1 });
+                    let (scores, o) = (scores.spare_capacity_mut(), &mut o[h * hd..]);
+                    // SAFETY: the features are there (asserted).
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        attend_block(self.head(h / reps), q, seen, seq, scores, o, hidden, rk);
+                    }
+                }
+            },
+        );
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kern::tests::noise;
+
+    /// The same attention in f64, one score at a time.
+    fn plain(q: &[f32], k: &[f32], v: &[f32], hd: usize, keys: usize) -> Vec<f64> {
+        let s: Vec<f64> = (0..keys)
+            .map(|j| q.iter().zip(&k[j * hd..]).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum())
+            .collect();
+        let max = s.iter().fold(f64::MIN, |m, &x| m.max(x));
+        let p: Vec<f64> = s.iter().map(|x| (x - max).exp()).collect();
+        let sum: f64 = p.iter().sum();
+        (0..hd).map(|d| (0..keys).map(|j| p[j] * f64::from(v[j * hd + d])).sum::<f64>() / sum).collect()
+    }
+
+    #[test]
+    fn attention_matches_the_plain_sums() {
+        if !crate::kern::have_fma() {
+            return;
+        }
+        for hd in [32, 64] {
+            let (heads, kv_heads) = (6, 2);
+            let wide = (heads + 2 * kv_heads) * hd;
+            let half = 512 * hd / 2;
+            let turn = noise(half, 21);
+            let (cos, sin): (Vec<f32>, Vec<f32>) = turn.iter().map(|a| (a.cos(), a.sin())).unzip();
+            let turns = Turns { cos: &cos, sin: &sin };
+            let mut kv = Kv::new(kv_heads, hd, 40);
+            // Every row so far, to work the answers out from.
+            let mut all: Vec<f32> = Vec::new();
+            let mut pos = 0;
+            for len in [33, 1, 1, 130, 1, 2, 64] {
+                let rows: Vec<f32> = noise(len * wide, 1 + pos as u32).iter().map(|x| x * 0.5).collect();
+                if kv.cap() < pos + len {
+                    kv = kv.grown(pos, pos + len + 7);
+                }
+                kv.append(&rows, wide, heads * hd, pos, turns);
+                all.extend(&rows);
+                let got = kv.attend(&rows, wide, heads, pos, turns);
+                assert_eq!(got.len(), len * heads * hd);
+                let turned = |t: usize, at: usize| {
+                    let mut o = vec![0f32; hd];
+                    rope_row(&mut o, &all[t * wide + at..][..hd], &cos, &sin, t, hd);
+                    o
+                };
+                for h in 0..heads {
+                    let g = heads + h / (heads / kv_heads);
+                    let k: Vec<f32> = (0..pos + len).flat_map(|t| turned(t, g * hd)).collect();
+                    let v: Vec<f32> =
+                        (0..pos + len).flat_map(|t| all[t * wide + (g + kv_heads) * hd..][..hd].to_vec()).collect();
+                    for t in pos..pos + len {
+                        let want = plain(&turned(t, h * hd), &k, &v, hd, t + 1);
+                        let got = &got[(t - pos) * heads * hd + h * hd..][..hd];
+                        for (d, (&a, b)) in got.iter().zip(want).enumerate() {
+                            assert!((f64::from(a) - b).abs() < 2e-6, "{hd}: head {h}, row {t}, {d}: {a} for {b}");
+                        }
+                    }
+                }
+                pos += len;
+            }
+        }
+    }
+}

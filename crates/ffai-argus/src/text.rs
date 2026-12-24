@@ -706,7 +706,7 @@ struct RopeHeads {
 
 /// Rotate one `hd`-float row at absolute position `p` from `src` into `o`.
 #[inline(always)]
-fn rope_row(o: &mut [f32], src: &[f32], cos: &[f32], sin: &[f32], p: usize, hd: usize) {
+pub(crate) fn rope_row(o: &mut [f32], src: &[f32], cos: &[f32], sin: &[f32], p: usize, hd: usize) {
     let half = hd / 2;
     let (cs, sn) = (&cos[p * half..(p + 1) * half], &sin[p * half..(p + 1) * half]);
     let (x1, x2) = src.split_at(half);
@@ -1358,6 +1358,10 @@ pub struct TextTower {
     /// each is live. Appending writes in place — see [`KvAppend`] for the
     /// quadratic `Tensor::cat` this replaced.
     kv: Vec<Option<(Tensor, Tensor)>>,
+    /// The caches of [`crate::attn`], one a layer, where this machine and this
+    /// checkpoint's head width can use them; `kv` stays empty then.
+    own_kv: Vec<crate::attn::Kv>,
+    own_attention: bool,
     /// Positions currently live in every cache buffer.
     kv_len: usize,
     /// Allocated capacity along the position axis.
@@ -1424,7 +1428,14 @@ impl TextTower {
         let (cos, sin) = rope_tables(&cfg, device)?;
         let cos_host: Vec<f32> = cos.flatten_all()?.to_vec1()?;
         let sin_host: Vec<f32> = sin.flatten_all()?.to_vec1()?;
+        // The measurement arms are arms of the path on tensors.
+        let own_attention = blocks.first().is_some_and(|b| b.qkv.dense().is_none())
+            && crate::attn::takes(cfg.head_dim)
+            && decode_attn_arm() == DecodeArm::Gemm
+            && text_late_norm();
         Ok(Self {
+            own_attention,
+            own_kv: Vec::new(),
             cos_host: cos_host.into(),
             sin_host: sin_host.into(),
             embed,
@@ -1443,6 +1454,7 @@ impl TextTower {
         for slot in &mut self.kv {
             *slot = None;
         }
+        self.own_kv.clear();
         self.kv_len = 0;
         self.kv_cap = 0;
     }
@@ -1491,22 +1503,54 @@ impl TextTower {
         ))
     }
 
-    fn block(
-        &mut self,
-        i: usize,
-        xs: &Tensor,
-        index_pos: usize,
-        b: usize,
-        seq: usize,
-    ) -> CandleResult<Tensor> {
+    /// q, k, v and attention for layer `i`, on the cache of [`crate::attn`]:
+    /// `(1, seq, hidden)` in, the same shape out.
+    fn attend_own(&mut self, i: usize, normed: &Tensor, pos: usize) -> CandleResult<Tensor> {
         let c = self.cfg;
+        let (_, seq, _) = normed.dims3()?;
+        if (pos + seq) * (c.head_dim / 2) > self.cos_host.len() {
+            candle_core::bail!("positions {pos}+{seq} are past the {} the tables hold", c.max_pos);
+        }
+        let t = prof::now();
+        let qkv = self.blocks[i].qkv.mul(normed)?;
+        prof::add("qkv proj", t);
+        let (sq, hd) = (seq as u64, c.head_dim as u64);
+        crate::cost::matmul(1, sq, c.hidden as u64, (c.heads + 2 * c.kv_heads) as u64 * hd);
+        let t = prof::now();
+        if self.own_kv.first().is_none_or(|kv| kv.cap() < pos + seq) {
+            // Headroom as in `attend_tensors`.
+            let want = pos + seq + 256;
+            self.own_kv = if self.own_kv.is_empty() {
+                (0..c.layers).map(|_| crate::attn::Kv::new(c.kv_heads, c.head_dim, want)).collect()
+            } else {
+                self.own_kv.iter().map(|kv| kv.grown(self.kv_len, want)).collect()
+            };
+        }
+        let turns = crate::attn::Turns { cos: &self.cos_host, sin: &self.sin_host };
+        let (wide, kv) = ((c.heads + 2 * c.kv_heads) * c.head_dim, &mut self.own_kv[i]);
+        let y = crate::mm::with_floats(&qkv, |rows| {
+            kv.append(rows, wide, c.heads * c.head_dim, pos, turns);
+            prof::add("kv cache", t);
+            let t = prof::now();
+            let y = kv.attend(rows, wide, c.heads, pos, turns);
+            prof::add("attention", t);
+            y
+        })?;
+        self.kv_len = pos + seq;
+        let keys = (pos + seq) as u64;
+        crate::cost::matmul(c.heads as u64, sq, hd, keys);
+        crate::cost::matmul(c.heads as u64, sq, keys, hd);
+        Tensor::from_vec(y, (1, seq, c.heads * c.head_dim), qkv.device())
+    }
+
+    /// The same on candle tensors and gemm: machines without the kernels of
+    /// [`crate::kern`], head widths they do not take, batches, and the
+    /// measurement arms.
+    fn attend_tensors(&mut self, i: usize, normed: &Tensor, index_pos: usize) -> CandleResult<Tensor> {
+        let c = self.cfg;
+        let (b, seq, _) = normed.dims3()?;
         let (bu, sq, hd) = (b as u64, seq as u64, c.hidden as u64);
         let blk = &self.blocks[i];
-
-        // ---- attention ----------------------------------------------------
-        let t = prof::now();
-        let normed = rms_norm(xs, &blk.ln1, c.eps)?;
-        prof::add("rms_norm", t);
         let t = prof::now();
         // One product for q, k and v, each consumer below reading its own
         // columns of the fused output. Only gemm at decode (one row) does
@@ -1515,14 +1559,14 @@ impl TextTower {
         let (qw, kw) = (c.heads * c.head_dim, c.kv_heads * c.head_dim);
         let (q, k, v, kcol, vcol) = match blk.qkv.dense() {
             Some(w) if seq == 1 => (
-                linear(&normed, &w.narrow(0, 0, qw)?)?,
-                linear(&normed, &w.narrow(0, qw, kw)?)?,
-                linear(&normed, &w.narrow(0, qw + kw, kw)?)?,
+                linear(normed, &w.narrow(0, 0, qw)?)?,
+                linear(normed, &w.narrow(0, qw, kw)?)?,
+                linear(normed, &w.narrow(0, qw + kw, kw)?)?,
                 0,
                 0,
             ),
             _ => {
-                let qkv = blk.qkv.mul(&normed)?;
+                let qkv = blk.qkv.mul(normed)?;
                 (qkv.clone(), qkv.clone(), qkv, qw, qw + kw)
             }
         };
@@ -1632,6 +1676,30 @@ impl TextTower {
             attend(&q, &k, &v, index_pos, &c)?
         };
         prof::add("attention", t);
+        Ok(y)
+    }
+
+    fn block(
+        &mut self,
+        i: usize,
+        xs: &Tensor,
+        index_pos: usize,
+        b: usize,
+        seq: usize,
+    ) -> CandleResult<Tensor> {
+        let c = self.cfg;
+        let (bu, sq, hd) = (b as u64, seq as u64, c.hidden as u64);
+
+        // ---- attention ----------------------------------------------------
+        let t = prof::now();
+        let normed = rms_norm(xs, &self.blocks[i].ln1, c.eps)?;
+        prof::add("rms_norm", t);
+        let y = if self.own_attention && b == 1 {
+            self.attend_own(i, &normed, index_pos)?
+        } else {
+            self.attend_tensors(i, &normed, index_pos)?
+        };
+        let blk = &self.blocks[i];
         let t = prof::now();
         let y = blk.o.mul(&y)?;
         prof::add("o proj", t);

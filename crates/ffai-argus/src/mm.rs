@@ -363,7 +363,7 @@ impl candle_core::InplaceOp2 for AddProduct<'_> {
 }
 
 /// The floats of a contiguous CPU tensor.
-fn with_floats<R>(x: &Tensor, f: impl FnOnce(&[f32]) -> R) -> Result<R> {
+pub(crate) fn with_floats<R>(x: &Tensor, f: impl FnOnce(&[f32]) -> R) -> Result<R> {
     let (storage, layout) = x.storage_and_layout();
     let (Storage::Cpu(CpuStorage::F32(v)), Some((from, to))) = (&*storage, layout.contiguous_offsets()) else {
         candle_core::bail!("expected a contiguous f32 tensor on the CPU, got {:?}", x.shape())

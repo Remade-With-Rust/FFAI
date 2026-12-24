@@ -18,6 +18,7 @@
 //! `cargo publish` refuses a git dependency — a constraint that has already
 //! made every downstream `FFai` crate unpublishable once.
 
+mod attn;
 pub mod clock;
 pub mod cost;
 pub mod decode;
