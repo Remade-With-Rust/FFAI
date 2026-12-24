@@ -368,13 +368,11 @@ fn forward(m: &Model, input: &Tensor, opts: &DetectOptions) -> Result<Vec<crate:
     use crate::profile::timed;
     let b = timed(|p| &p.backbone, || m.backbone.forward(input).map_err(candle_err))?;
     let n = timed(|p| &p.neck, || m.neck.forward(&b).map_err(candle_err))?;
-    let (per_level, boxes, scores, anchors) = timed(|p| &p.head, || {
+    let (per_level, anchors) = timed(|p| &p.head, || {
         let per_level = m.head.forward(&n).map_err(candle_err)?;
-        let (boxes, scores) = m.head.concat_levels(&per_level).map_err(candle_err)?;
         let anchors = m.head.anchors(&per_level).map_err(candle_err)?;
-        Ok::<_, Error>((per_level, boxes, scores, anchors))
+        Ok::<_, Error>((per_level, anchors))
     })?;
-    let _ = per_level;
     // Decode exactly what the caller asked for, capped by the checkpoint's
     // declared `max_det`.
     //
@@ -403,5 +401,5 @@ fn forward(m: &Model, input: &Tensor, opts: &DetectOptions) -> Result<Vec<crate:
     } else {
         opts.max_detections.min(m.cfg.max_det).max(1)
     };
-    timed(|p| &p.decode, || m.head.decode(&boxes, &scores, &anchors, k).map_err(candle_err))
+    timed(|p| &p.decode, || m.head.decode_levels(&per_level, &anchors, k).map_err(candle_err))
 }

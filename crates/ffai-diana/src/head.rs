@@ -234,15 +234,40 @@ impl Head {
         anchors: &AnchorGrid,
         max_det: usize,
     ) -> Result<Vec<DecodedBox>> {
-        let (_, _, a) = boxes.dims3()?;
+        self.decode_parts(&[(boxes, scores)], anchors, max_det)
+    }
+
+    /// [`Self::decode`] of the per-level outputs of [`Self::forward`] as they
+    /// are, without [`Self::concat_levels`]: same rows, same order.
+    pub fn decode_levels(
+        &self,
+        per_level: &[(Tensor, Tensor)],
+        anchors: &AnchorGrid,
+        max_det: usize,
+    ) -> Result<Vec<DecodedBox>> {
+        let parts: Vec<(&Tensor, &Tensor)> = per_level.iter().map(|(b, s)| (b, s)).collect();
+        self.decode_parts(&parts, anchors, max_det)
+    }
+
+    /// The decode over `(boxes, scores)` parts that follow each other in
+    /// anchor order; each holds `4` and `nc` rows of its own anchors.
+    fn decode_parts(&self, parts: &[(&Tensor, &Tensor)], anchors: &AnchorGrid, max_det: usize) -> Result<Vec<DecodedBox>> {
         let nc = self.nc;
         // Borrow the head's outputs IN PLACE. `flatten_all().to_vec1()` copied
         // `(4 + nc) * A` floats — half a megabyte per image at the n tier —
         // to read them once. `storage_and_layout` hands out the buffer the
-        // tensor already owns; both tensors are fresh `cat` outputs, so the
-        // layout is contiguous and the view is the whole buffer.
-        let (b_store, b_layout) = boxes.storage_and_layout();
-        let b = crate::cpuop::storage_f32(&b_store, b_layout)?;
+        // tensor already owns; the parts are fresh outputs of a matmul or a
+        // `cat`, so the layout is contiguous and the view is the whole buffer.
+        let stores: Vec<_> = parts.iter().map(|(b, s)| (b.storage_and_layout(), s.storage_and_layout())).collect();
+        let mut views = Vec::with_capacity(parts.len());
+        let mut a = 0;
+        for ((b_store, b_layout), (s_store, s_layout)) in &stores {
+            let b = crate::cpuop::storage_f32(b_store, b_layout)?;
+            let s = crate::cpuop::storage_f32(s_store, s_layout)?;
+            let here = b.len() / 4;
+            views.push(Part { first: a, a: here, b: &b[..4 * here], s: &s[..nc * here] });
+            a += here;
+        }
 
         // RAW LOGITS. The sigmoid is deferred to the survivors.
         //
@@ -255,9 +280,7 @@ impl Head {
         // The transform is exact, not approximate: same survivors, same
         // order, same reported scores, because sigmoid is still applied — to
         // the ones that survive.
-        let (s_store, s_layout) = scores.storage_and_layout();
-        let s = crate::cpuop::storage_f32(&s_store, s_layout)?;
-
+        //
         // Stage one: best class per anchor, then the top `k` anchors.
         let k = max_det.min(a);
         // Class-OUTER, anchor-inner. The scores are `[nc, A]`, so the per-
@@ -267,8 +290,10 @@ impl Head {
         // both sides and compiles to packed compares. Same strict `>`, so
         // the maximum (and its treatment of NaN) is unchanged; the result
         // only records the value, never which class produced it.
-        let maxes = class_maxima(&s[..nc * a], a);
-        let mut best: Vec<(usize, f32)> = maxes.into_iter().enumerate().collect();
+        let mut best: Vec<(usize, f32)> = Vec::with_capacity(a);
+        for p in &views {
+            best.extend((p.first..).zip(class_maxima(p.s, p.a)));
+        }
         // Partition, do not sort. Stage one only needs the top-k SET — its
         // order is irrelevant because stage two re-ranks the whole block. A
         // full sort of 8400 to keep 300 is ~13x the comparisons of a
@@ -298,8 +323,9 @@ impl Head {
         };
         let mut cand: Vec<(usize, usize, f32)> = Vec::with_capacity(k * nc);
         for &(i, _) in &best {
+            let p = part_of(&views, i);
             for c in 0..nc {
-                let v = s[c * a + i];
+                let v = p.s[c * p.a + i - p.first];
                 if v >= floor {
                     cand.push((i, c, v));
                 }
@@ -320,7 +346,9 @@ impl Head {
                 // Sigmoid HERE, on the survivors only.
                 let score = 1.0 / (1.0 + (-logit).exp());
                 let (ax, ay, stride) = anchors.at(i);
-                let (l, t, r, btm) = (b[i], b[a + i], b[2 * a + i], b[3 * a + i]);
+                let p = part_of(&views, i);
+                let side = |k: usize| p.b[k * p.a + i - p.first];
+                let (l, t, r, btm) = (side(0), side(1), side(2), side(3));
                 DecodedBox {
                     x0: (ax - l) * stride,
                     y0: (ay - t) * stride,
@@ -362,6 +390,21 @@ impl Head {
         debug_assert_eq!(out.dims()[0], n);
         Ok(out)
     }
+}
+
+/// One run of anchors of the decode: `a` of them from position `first` on,
+/// with their four rows of box sides and their rows of class scores.
+struct Part<'a> {
+    first: usize,
+    a: usize,
+    b: &'a [f32],
+    s: &'a [f32],
+}
+
+/// The part that holds position `i`, which must be one of theirs.
+fn part_of<'p, 'a>(parts: &'p [Part<'a>], i: usize) -> &'p Part<'a> {
+    let after = parts.iter().position(|p| i < p.first + p.a);
+    &parts[after.unwrap_or(parts.len() - 1)]
 }
 
 /// The anchor grid, described rather than materialized.
@@ -513,6 +556,38 @@ unsafe fn raise_maxima_avx2(rows: &[f32], maxes: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The levels as they are and the levels joined: the same rows in the same
+    /// order, with scores coarse enough to tie at every cut.
+    #[test]
+    fn decode_levels_matches_the_joined_form() {
+        let nc = 7;
+        let head = Head { boxes: Vec::new(), scores: Vec::new(), nc, strides: vec![8.0, 16.0, 32.0] };
+        let mut s = 3u32;
+        let mut draw = |n: usize, steps: f32| -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    ((s >> 8) as f32 / 16_777_216.0 * steps).floor() * 0.25 - 4.0
+                })
+                .collect()
+        };
+        for sizes in [[(8usize, 12usize), (4, 6), (2, 3)], [(1, 1), (1, 1), (1, 1)], [(20, 20), (10, 10), (5, 5)]] {
+            let mut levels = Vec::new();
+            for (h, w) in sizes {
+                let b = Tensor::from_vec(draw(4 * h * w, 40.0), (1, 4, h, w), &candle_core::Device::Cpu).unwrap();
+                let c = Tensor::from_vec(draw(nc * h * w, 24.0), (1, nc, h, w), &candle_core::Device::Cpu).unwrap();
+                levels.push((b, c));
+            }
+            let grid = head.anchors(&levels).unwrap();
+            let (b, c) = head.concat_levels(&levels).unwrap();
+            for k in [1usize, 2, 10, 100, 300, 1000] {
+                let want = head.decode(&b, &c, &grid, k).unwrap();
+                assert!(!want.is_empty());
+                assert_eq!(head.decode_levels(&levels, &grid, k).unwrap(), want, "{sizes:?} k={k}");
+            }
+        }
+    }
 
     /// Every number of classes modulo the walk and of anchors modulo a vector,
     /// with NaN, infinities and both zeros in the rows.
