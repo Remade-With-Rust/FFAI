@@ -45,7 +45,6 @@ use std::sync::OnceLock;
 use rayon::prelude::*;
 
 use crate::model::Model;
-use crate::numerics::f16_table;
 use crate::simd::{self, Isa};
 
 /// Vocabulary rows a thread screens at a time.
@@ -127,7 +126,7 @@ impl HeadQ8 {
         let mut scale = vec![0f32; rows];
         let mut c = vec![0f32; rows];
         let mut sq = vec![0f32; rows];
-        let t16 = f16_table();
+        let isa = Isa::from_env();
         q.par_chunks_mut(CHUNK * cols)
             .zip(scale.par_chunks_mut(CHUNK))
             .zip(c.par_chunks_mut(CHUNK))
@@ -144,7 +143,7 @@ impl HeadQ8 {
                         .zip(nc.iter_mut())
                         .enumerate()
                     {
-                        (*s, *b, *n) = quantise_row(m.f16_row(m.head, cols, r0 + j), t16, w, qr);
+                        (*s, *b, *n) = quantise_row(isa, m.f16_row(m.head, cols, r0 + j), w, qr);
                     }
                     m.release_head_rows(r0..r0 + sc.len());
                 },
@@ -241,10 +240,10 @@ impl HeadQ8 {
         };
         let (scale, c, sq) = (floats(0), floats(1), floats(2));
         let codes = &b[at_codes..];
-        let t16 = f16_table();
+        let isa = Isa::from_env();
         let (mut w, mut qr) = (vec![0f32; cols], vec![0i8; cols]);
         for r in (0..rows).step_by(SAMPLE) {
-            let got = quantise_row(m.f16_row(m.head, cols, r), t16, &mut w, &mut qr);
+            let got = quantise_row(isa, m.f16_row(m.head, cols, r), &mut w, &mut qr);
             let same = got.0.to_bits() == scale[r].to_bits()
                 && got.1.to_bits() == c[r].to_bits()
                 && got.2.to_bits() == sq[r].to_bits()
@@ -335,10 +334,8 @@ fn map_file(f: &std::fs::File) -> std::io::Result<memmap2::Mmap> {
 
 /// One row: `w` (scratch) its `f32` values, `qr` its codes. Returns its scale, its bound
 /// coefficient and `s ‖q‖₂`.
-fn quantise_row(bytes: &[u8], t16: &[f32], w: &mut [f32], qr: &mut [i8]) -> (f32, f32, f32) {
-    for (v, x) in w.iter_mut().zip(bytes.chunks_exact(2)) {
-        *v = t16[usize::from(u16::from_le_bytes([x[0], x[1]]))];
-    }
+fn quantise_row(isa: Isa, bytes: &[u8], w: &mut [f32], qr: &mut [i8]) -> (f32, f32, f32) {
+    simd::f16_bytes_to_f32(isa, bytes, w);
     // Fixed-width lanes, so the folds vectorise on every target (a strict-order fold cannot). The
     // norms' summation order is not part of the bound: its 1e-4 slack covers any.
     let mut m8 = [0f32; W];
@@ -623,6 +620,46 @@ impl Lazy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A row quantises to the same codes and the same three numbers, bit for bit, whichever
+    /// twin widens its halves: ordinary rows, every tail length, zeros, subnormals, and rows
+    /// with an infinity or a NaN (signalling or not) anywhere.
+    #[test]
+    fn a_row_quantises_alike_at_every_tier() {
+        let mut rng = crate::tiny::Rng(11);
+        for cols in [1usize, 7, 8, 9, 31, 64, 100, 256] {
+            for odd in [
+                None,
+                Some(0x7c00u16),
+                Some(0xfc00),
+                Some(0x7e00),
+                Some(0x7c01),
+            ] {
+                let mut halves: Vec<u16> = (0..cols)
+                    .map(|i| match i % 11 {
+                        3 => 0x8000,
+                        5 => 0x0001,
+                        _ => half::f16::from_f32(rng.f32(1.5)).to_bits(),
+                    })
+                    .collect();
+                if let Some(h) = odd {
+                    halves[rng.next() as usize % cols] = h;
+                }
+                for h in [halves, vec![0; cols]] {
+                    let bytes: Vec<u8> = h.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    let run = |isa: Isa| {
+                        let (mut w, mut q) = (vec![0f32; cols], vec![9i8; cols]);
+                        let (s, c, n) = quantise_row(isa, &bytes, &mut w, &mut q);
+                        (q, [s, c, n].map(f32::to_bits))
+                    };
+                    let want = run(Isa::SCALAR);
+                    for isa in Isa::all() {
+                        assert_eq!(run(isa), want, "{} cols {cols} {odd:?}", isa.name());
+                    }
+                }
+            }
+        }
+    }
 
     /// The real model, from `MINERVA_GGUF` (the ignored tests need it).
     fn ours() -> String {
