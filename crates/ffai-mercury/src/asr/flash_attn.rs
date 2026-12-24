@@ -17,9 +17,10 @@
 //!
 //! The first lost because a dot product ends in a horizontal reduction. The
 //! second still moved the score tile through memory once per contraction step.
-//! This one keeps a 4×16 output tile in registers across the whole 64-step
-//! contraction, and replaces the scalar `exp` — 13.5 M of them per 30 s
-//! window, enough to rival the rest of the kernel — with a vectorized one.
+//! This one keeps a 6×16 output tile (4×16 where the rows do not divide by six)
+//! in registers across the whole 64-step contraction, and replaces the scalar
+//! `exp` — 13.5 M of them per 30 s window, enough to rival the rest of the
+//! kernel — with a vectorized one.
 //!
 //! Applies only where all of these hold, falling back to the three-op path
 //! otherwise: CPU, f32, no mask, `head_dim` 64 (every Whisper size), a query
@@ -370,8 +371,8 @@ pub fn attend(q: &Tensor, kt: &Tensor, v: &Tensor, masked: bool) -> CandleResult
         return Ok(None);
     }
     // Two shapes, two kernels. The encoder tiles 64 query rows and holds a
-    // 4x16 register block; the decoder has ONE query row, so there is no reuse
-    // to tile and the right kernel is a streaming one instead.
+    // 6x16 register block, 4x16 to fill up; the decoder has ONE query row, so
+    // there is no reuse to tile and the right kernel is a streaming one instead.
     match qlen {
         1 => {}
         n if n == keys => {}
