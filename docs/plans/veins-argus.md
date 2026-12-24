@@ -423,6 +423,7 @@ hold. Nothing below is counted either.
 | v03b-fix | `as_room` was a safe function that let its caller leave floats uninitialised | `unsafe`, with a reason at each of the three calls |
 | v14f-fix | with a tile loop, the whole vision attention ran on the tile worker's thread, where its two products used to take the pool | shared out over the pool whenever there is one, like the linear layers around it |
 | (tests) | v12c's claim that a row's bits do not depend on its block was held by a test with a tolerance; v08a's and v14f's tests of sharing out used the global pool, which may have one thread | bits compared over four sizes of block; pools of their own |
+| (tests) | the strides test held two sums of up to 200 terms to 2e-5 of each other, whatever their size: at 24.96, where one step of an f32 is 1.9e-6, the kernel and its oracle are 2.1e-5 apart, each within 1.3 % of what rounding allows | both against the f64 sum, within `(n + 1) u` of the sum of magnitudes; the test also asserts that a dropped, repeated or shifted input would be over twice that |
 
 `v10b-fix` is the same machine code as the tip of round 2, so it is the base for the counts of the other repairs. None of them should
 move by more than a rebuild does: with one thread the pool of `v14f-fix` is the serial path.

@@ -584,6 +584,20 @@ pub mod tests {
         }
     }
 
+    /// How far from the true sum `n` products and a start may end up in f32, if
+    /// `size` is the sum of their magnitudes.
+    ///
+    /// Rounding moves a value by at most `u = 2^-24` of itself, and no term is
+    /// rounded more than `n + 1` times, so the sum is off by at most
+    /// `(1 + u)^(n + 1) - 1` of `size`, which is below `k / (1 - k)` for
+    /// `k = (n + 1) * u`. One element at a time those are its product and at most
+    /// `n` sums; fused, at most `n` steps and the start; in `c` cuts of `d` inputs,
+    /// `d` steps and `c` sums, which are no more than `n + 1` either.
+    fn bound(n: usize, size: f64) -> f64 {
+        let k = (n + 1) as f64 * f64::from(f32::EPSILON) / 2.0;
+        k / (1.0 - k) * size
+    }
+
     #[test]
     fn a_product_with_strides_matches_the_plain_one() {
         if !have_fma() {
@@ -594,8 +608,17 @@ pub mod tests {
         let (xs, ds) = (230, 70);
         for (m, ins) in [(1, 9), (1, 200), (3, 200), (5, 193), (7, 64)] {
             let (x, w) = (noise(m * xs, 17), noise(ins * 64, 19));
-            let mut out = [vec![0.5f32; m * ds], vec![0.5f32; m * ds]];
+            // Input `i` of row `r` by the weight that input `j` has for output `o`.
+            let term = |r: usize, i: usize, j: usize, o: usize| f64::from(x[r * xs + i]) * f64::from(w[j * 64 + o]);
+            // What the output should be, and how far off f32 may be. The sum in f64
+            // is off by 2^-29 of that.
+            let exact = |r: usize, o: usize, start: f64| {
+                let terms = (0..ins).map(|i| term(r, i, i, o));
+                let (sum, size) = terms.fold((start, start), |(s, m), p| (s + p, m + p.abs()));
+                (sum, bound(ins, size))
+            };
             for add in [false, true] {
+                let mut out = [vec![0.5f32; m * ds], vec![0.5f32; m * ds]];
                 let b = Block { panel: WIDE, ins, outs: 64, depth: depth(m, ins) };
                 let [a, p] = &mut out;
                 // SAFETY: the buffers were made for this shape; the features
@@ -605,8 +628,32 @@ pub mod tests {
                     product::<64>(&b, m, x.as_ptr(), xs, w.as_ptr(), a.as_mut_ptr(), ds, add);
                     plain_product::<64>(&b, m, x.as_ptr(), xs, w.as_ptr(), p.as_mut_ptr(), ds, add);
                 }
-                for (i, (a, p)) in a.iter().zip(&*p).enumerate() {
-                    assert!((a - p).abs() < 2e-5, "{m}x{ins}, add {add}, {i}: {a} for {p}");
+                for (who, out) in ["kernel", "oracle"].iter().zip(&out) {
+                    for (r, row) in out.chunks(ds).enumerate() {
+                        for (o, &got) in row[..64].iter().enumerate() {
+                            let (want, off) = exact(r, o, if add { 0.5 } else { 0.0 });
+                            assert!(
+                                (f64::from(got) - want).abs() <= off,
+                                "{who}, {m}x{ins}, add {add}, row {r}, {o}: {got} for {want}, give or take {off}"
+                            );
+                        }
+                        assert!(row[64..].iter().all(|v| v.to_bits() == 0.5f32.to_bits()), "{who}: between the rows");
+                    }
+                }
+            }
+            // And a wrong kernel is further off than that. With any one input left
+            // out, taken twice, or multiplied by the weights of the next, every vector
+            // of outputs has one that is off by more than twice the bound, which
+            // rounding cannot bring back inside it.
+            for i in 0..ins {
+                let next = (i + 1) % ins;
+                for from in (0..64).step_by(8) {
+                    let shows = |wrong: &dyn Fn(usize, usize) -> f64| {
+                        (0..m).any(|r| (from..from + 8).any(|o| wrong(r, o).abs() > 2.0 * exact(r, o, 0.5).1))
+                    };
+                    let shifted = |r, o| term(r, i, next, o) - term(r, i, i, o);
+                    assert!(shows(&|r, o| term(r, i, i, o)), "{m}x{ins}: input {i} dropped or repeated, at {from}");
+                    assert!(shows(&shifted), "{m}x{ins}: input {i} shifted, at {from}");
                 }
             }
         }
