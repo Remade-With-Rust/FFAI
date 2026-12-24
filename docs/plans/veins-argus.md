@@ -334,12 +334,12 @@ without the change (`fix-kv-growth-fix`).
 | v08b | V08 | the text tower's linear layers on panels, one-row products included | prefill160, decode160, decode1142, generate | float-close: decode_oracle, engine_oracle |
 | v14d | V14 | text attention a block of rows at a time, on a key cache kept in panels | the same | float-close: the same |
 | v01d | V01 | attention's output is not zeroed first | prefill160 | exact |
-| v12c | V12 | nothing past the causal diagonal is computed but a register tile's corner | prefill160 | exact but for the sign of a zero |
+| v12c | V12 | nothing past the causal diagonal is computed but a register tile's corner | prefill160, which overstates it: see the review | exact but for the sign of a zero |
 | v14f | V14 | vision attention a block of rows at a time; no 50 MB score matrix | tile2, caption_lite | float-close: vision_oracle |
 | v07c | V07 | the softmax row compiled into its block, constants once a block, no calls through pointers | attention everywhere | exact |
 | v10a | V10 | a shorter exp for the softmax row; the last partial vector under a mask | attention everywhere | float-close: 2e-5 of an element |
 | v09b | V09 | the row maximum on four vectors | attention everywhere | exact |
-| v06d | V06 | the rotary turn of a row vectorises | text modes | exact |
+| v06d | V06 or V08, by the count of `v06d-cut` | the rotary turn of a row vectorises: six slices cut to one length, and an AVX2 twin | text modes | exact |
 | v09a | V09 | RMS norm's sums on four vectors | text modes | float-close: 2e-6 of an element |
 | v10b | V10 | SiLU and GELU on the shorter exp | tile2, text modes | float-close: 8e-6 |
 | v13a | V13 | the last layer answers for the last token only | prefill160, generate, caption_lite | float-close: decode_oracle |
@@ -355,22 +355,22 @@ without the change (`fix-kv-growth-fix`).
 | V03 | v03c, v03b | |
 | V04 | v04b, v04a, v04d | |
 | V05 | v05b, v05c | |
-| V06 | v06a, v06d | |
+| V06 | v06a, and v06d if its slice cut clears the bar alone | else v06d is V08's and V06 has one |
 | V07 | v07c | one. gemm's driver (v07a) went with gemm in v08a and v08b; v07b is far below the bar |
-| V08 | v08c, v08a, v08b | |
+| V08 | v08c, v08a with v08b | two: panels packed at load are one idea, landed a tower at a time |
 | V09 | v09b, v09a | v09b was priced just below the bar in the old tower; it stands or falls with the count |
-| V10 | v10a, v10b | the same holds for v10b |
+| V10 | v10a with v10b | one: the same exp in three places. What is v10b's own, GELU's folded constants, is below the bar |
 | V11 | v11b, v11a, v11c | |
 | V12 | v12b, v12c | |
 | V13 | v13d, v13b, v13a | |
-| V14 | v14c, v14d, v14f | |
-| V15 | v15a, v15e | v15a's site is gone where the panels run: it is worth what it is worth where it stands |
+| V14 | v14c, v14d with v14f | two: blocks of rows on keys in panels are one idea, landed a tower at a time |
+| V15 | v15a, v15e | v15a's site is gone where the panels run: it is worth what it is worth where it stands, and must not be added to v08a and v08b in a total |
 
 ### Why the vision attention can be blocked now
 
 Every earlier attempt gave each block to gemm, which packed all the keys again for it. Here the keys are laid out once a layer, in
-the order the kernel reads, and no block packs anything. That removes the reason for those losses on paper; they were losses of
-wall clock, so only a clock can close this one.
+the order the kernel reads, and no block packs anything. That removes one reason for those losses, on paper. As it landed it had
+another of its own, idle cores (`v14f-fix` below). They were losses of wall clock, so only a clock can close this one.
 
 ### Not built
 
@@ -407,3 +407,54 @@ FFAI_ARGUS_ORACLE=<dumps> FFAI_CACHE=<models> cargo test --release -p ffai-argus
 - The wall clock, with threads. One-row products share their panels out over the pool, and the tower's threads and the tile
   loop's workers now meet in other places than gemm's.
 - `ffai-demo` prints the pass count of `v13b-fix` and was not type-checked with it.
+
+## The review of round 2
+
+An independent reading of every commit, with nothing counted and no test run yet. Each finding was checked against the code; all
+hold. Nothing below is counted either.
+
+### Repairs
+
+| label | what was wrong | now |
+|---|---|---|
+| v10b-fix | a constant with more digits than its f32 prints with: clippy's `excessive_precision`, an error in CI. `clippy-r2` is of the code before this and should fail on it | the same float, a digit less |
+| v14d-fix | the block attention looked at the head width alone: 64 heads over one key head, and heads that do not divide by the key heads, panicked under the lock on the decoder | such checkpoints stay on tensors. Two tests; `red3-r3` shows them fail without it |
+| v08a-fix | on rows of 64 values the weight pointer of the second panel ended up to 32 floats outside the allocation: undefined even though nothing is read there | it wraps. No run-time test can show it; Miri on the strides test can, and has not been run |
+| v03b-fix | `as_room` was a safe function that let its caller leave floats uninitialised | `unsafe`, with a reason at each of the three calls |
+| v14f-fix | with a tile loop, the whole vision attention ran on the tile worker's thread, where its two products used to take the pool | shared out over the pool whenever there is one, like the linear layers around it |
+| (tests) | v12c's claim that a row's bits do not depend on its block was held by a test with a tolerance; v08a's and v14f's tests of sharing out used the global pool, which may have one thread | bits compared over four sizes of block; pools of their own |
+
+`v10b-fix` is the same machine code as the tip of round 2, so it is the base for the counts of the other repairs. None of them should
+move by more than a rebuild does: with one thread the pool of `v14f-fix` is the serial path.
+
+### Rulings on credit
+
+- **v08a and v08b are one win**, and so are **v14d and v14f**, and **v10a and v10b**. Each pair is one mechanism in two places. The
+  counts stay apart, the credit does not.
+- **v06d** did two things. `v06d-cut` counts the slice cut without the AVX2 twin, against v09b, its parent. If that is 0.1 % and
+  20,000 Ir, v06d is V06 and the twin is extra. If not, it is V08's (the map's v08d) and V06 keeps one.
+- **v14f is not credited before a clock**: a split still at 8 and at 24 cores, against the commit before it. The rig counts one thread
+  and one tile worker and cannot see what the repair is about.
+- v09a and v09b stay two, each on its own count. v01d counts on `prefill160` only: for one-row steps the zero fill was v14d's own.
+- V07 and V10 have one win each, and V06 perhaps one.
+
+### Claims corrected
+
+- **v12c.** The message says half of every score block lies past the diagonal, and that it was overwritten with minus infinity. Each
+  block was already scored only as far as its last row sees, and the rest was written as zero. What was wasted is the corner between
+  a block's first and last row, half of the first block only. With one thread that is 26 % of the scores at 160 positions (blocks of
+  63 rows) and **3.4 % at the 1,142 of a real caption** (blocks of 42). The share of `prefill160` overstates a caption about
+  sevenfold and must not be quoted without the other number.
+- **v07c.** The message says each call looked up the CPU again. The table of row kernels probes once and hands out entries that do
+  not. What went is two calls through pointers a row, their constants loaded again, and the sum of the lanes through memory.
+- **v08a.** The message gives gemm's 8-row tile and its edges as the reason. The tile is 16x6, and the reason is the one in
+  `kern.rs`: strides on both sides, 29 instructions for a step of 12 multiply-adds where the panels take 20.
+
+### Open, for the clock
+
+- v14f, as above.
+- The decode step: q, k and v are one product of 552,960 multiply-adds, just over the limit of 524,288 from which a product is shared
+  out, so with 24 threads it goes to the pool in 15 pieces. The three gemm products it replaced were each under gemm's limit of
+  589,824 and ran on one core. Its weights are 2.2 MB, more than an L2 cache, so sharing may as well gain as lose; not changed
+  without a number.
+- The number of tile workers was chosen against a 50 MB score matrix a tower, which is no longer made where the panels run.
