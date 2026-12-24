@@ -236,19 +236,34 @@ fn decimated_gray(img: &ImageBuffer) -> Result<Vec<f32>> {
     let (w, h) = (img.width as usize, img.height as usize);
     let bpp = img.format.bytes_per_pixel();
     let (ws, hs) = (w.div_ceil(2), h.div_ceil(2));
-    let mut out = Vec::with_capacity(ws * hs);
-    for y in (0..h).step_by(2) {
-        for x in (0..w).step_by(2) {
-            let i = (y * w + x) * bpp;
-            let v = match img.format {
-                ffai_core::types::PixelFormat::Gray8 => f32::from(img.data[i]),
-                _ => {
-                    0.299 * f32::from(img.data[i])
-                        + 0.587 * f32::from(img.data[i + 1])
-                        + 0.114 * f32::from(img.data[i + 2])
+    if ws * hs == 0 {
+        return Ok(Vec::new());
+    }
+    // Every second row, and in it the first pixel of every pair (an odd width
+    // ends on a pair of one). The format is asked once per frame and a pair's
+    // length once per pair, not both of them for every sample.
+    let mut out = vec![0f32; ws * hs];
+    let rows = out.chunks_exact_mut(ws).zip(img.data[..w * h * bpp].chunks(2 * w * bpp));
+    match img.format {
+        ffai_core::types::PixelFormat::Gray8 => {
+            for (o, row) in rows {
+                for (o, pair) in o.iter_mut().zip(row[..w].chunks(2)) {
+                    *o = f32::from(pair[0]);
                 }
-            };
-            out.push(v);
+            }
+        }
+        ffai_core::types::PixelFormat::Rgb8 | ffai_core::types::PixelFormat::Rgba8 => {
+            for (o, row) in rows {
+                let row = &row[..w * bpp];
+                let whole = row.chunks_exact(2 * bpp);
+                let rest = whole.remainder();
+                for (o, p) in o.iter_mut().zip(whole) {
+                    *o = crate::image::luma(p[0], p[1], p[2]);
+                }
+                if let ([.., o], [r, g, b, ..]) = (o, rest) {
+                    *o = crate::image::luma(*r, *g, *b);
+                }
+            }
         }
     }
     Ok(out)
@@ -528,6 +543,36 @@ mod tests {
     use super::*;
     use ffai_core::engine::{EngineInfo, EngineStatus, Task};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The change gate's plane, against the sample-by-sample index it replaced:
+    /// every format, odd and even sizes down to one pixel.
+    #[test]
+    fn decimated_gray_matches_the_indexed_loop() {
+        use ffai_core::types::PixelFormat;
+        for (w, h) in [(1usize, 1usize), (2, 1), (1, 4), (7, 5), (8, 6), (33, 3)] {
+            for format in [PixelFormat::Gray8, PixelFormat::Rgb8, PixelFormat::Rgba8] {
+                let bpp = format.bytes_per_pixel();
+                let data: Vec<u8> = (0..w * h * bpp).map(|i| (i * 131 + i / 7) as u8).collect();
+                let img = ImageBuffer { width: w as u32, height: h as u32, format, data };
+                let mut want = Vec::new();
+                for y in (0..h).step_by(2) {
+                    for x in (0..w).step_by(2) {
+                        let i = (y * w + x) * bpp;
+                        want.push(if bpp == 1 {
+                            f32::from(img.data[i])
+                        } else {
+                            0.299 * f32::from(img.data[i])
+                                + 0.587 * f32::from(img.data[i + 1])
+                                + 0.114 * f32::from(img.data[i + 2])
+                        });
+                    }
+                }
+                let got = decimated_gray(&img).unwrap();
+                assert_eq!(got.len(), want.len(), "{w}x{h} {format:?}");
+                assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "{w}x{h} {format:?}");
+            }
+        }
+    }
 
     /// Counts real calls; answers with a text derived from the frame's first
     /// pixel so tests can force "same pixels" vs "changed pixels".
