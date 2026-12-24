@@ -520,13 +520,12 @@ fn transpose_channel(xv: &[f32], wv: &[f32], shape: TransposeShape, co: usize, r
         // Output positions t = phase, phase+s, ... : n_phase of them.
         let n_phase = (l_out + stride - 1 - phase) / stride;
         phase_acc[..n_phase].iter_mut().for_each(|a| *a = 0.0);
+        // The taps that reach this phase are every `stride`-th one from here.
+        let first_tap = (phase + pad) % stride;
         for ci in 0..c_in {
             let xrow = &xv[ci * len..(ci + 1) * len];
             let wrow = &wv[(ci * c_out + co) * k..(ci * c_out + co + 1) * k];
-            for j in 0..k {
-                if (j + stride * k).wrapping_sub(pad) % stride != phase % stride {
-                    continue;
-                }
+            for j in (first_tap..k).step_by(stride) {
                 let wcoef = wrow[j];
                 // i = n + d with d = (phase + pad − j)/s (integer by
                 // the phase condition; may be negative).
@@ -1426,6 +1425,27 @@ mod tests {
             .zip(&bv)
             .map(|(x, y)| (x - y).abs())
             .fold(0f32, f32::max)
+    }
+
+    /// The taps stepped to are the taps the phase condition picks, in order.
+    #[test]
+    fn the_taps_of_a_phase_are_every_stride_th_one() {
+        for (k, pad, stride) in [
+            (16, 4, 8),
+            (8, 2, 4),
+            (4, 1, 2),
+            (5, 1, 3),
+            (7, 9, 4),
+            (3, 0, 5),
+        ] {
+            for phase in 0..stride {
+                let stepped: Vec<usize> = ((phase + pad) % stride..k).step_by(stride).collect();
+                let picked: Vec<usize> = (0..k)
+                    .filter(|j| (j + stride * pad - pad) % stride == phase)
+                    .collect();
+                assert_eq!(stepped, picked, "k{k} pad {pad} s{stride} phase {phase}");
+            }
+        }
     }
 
     /// Whatever lanes the dispatcher picks, a transposed conv gives the bits of
