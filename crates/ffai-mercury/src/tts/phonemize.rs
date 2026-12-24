@@ -924,6 +924,25 @@ edge EH1 JH\n";
         );
     }
 
+    /// Two numbers with a foot or minute mark between them are two words.
+    #[test]
+    fn a_mark_between_numbers_separates_them() {
+        for (text, want) in [
+            ("5\u{2019}10\u{201d} tall.", "five ten tall ."),
+            ("5'10\" tall.", "five ten tall ."),
+            ("40\u{b0}26\u{2019}46\u{201d}", "forty twenty six forty six"),
+        ] {
+            let words: Vec<String> = tokenize(&normalize(text))
+                .into_iter()
+                .map(|t| match t {
+                    Token::Word(w) => w,
+                    Token::Punct(c) => c.to_string(),
+                })
+                .collect();
+            assert_eq!(words.join(" "), want, "{text}");
+        }
+    }
+
     #[test]
     fn oov_words_produce_something_speakable_not_an_error() {
         let p = phonemizer();
