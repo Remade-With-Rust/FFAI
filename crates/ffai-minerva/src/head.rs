@@ -335,34 +335,26 @@ fn map_file(f: &std::fs::File) -> std::io::Result<memmap2::Mmap> {
 /// One row: `w` (scratch) its `f32` values, `qr` its codes. Returns its scale, its bound
 /// coefficient and `s ‖q‖₂`.
 fn quantise_row(isa: Isa, bytes: &[u8], w: &mut [f32], qr: &mut [i8]) -> (f32, f32, f32) {
-    simd::f16_bytes_to_f32(isa, bytes, w);
-    // Fixed-width lanes, so the folds vectorise on every target (a strict-order fold cannot). The
-    // norms' summation order is not part of the bound: its 1e-4 slack covers any.
-    let mut m8 = [0f32; W];
-    let mut bad = [0u32; W];
-    let (wc, wt) = w.as_chunks::<W>();
-    for c in wc {
-        for ((m, b), v) in m8.iter_mut().zip(&mut bad).zip(c) {
-            let a = v.abs();
-            *m = if a > *m { a } else { *m };
-            *b |= u32::from(!a.is_finite());
-        }
-    }
-    let mut amax = m8.iter().fold(0f32, |a, &v| a.max(v));
-    let mut finite = bad.iter().all(|&b| b == 0);
-    for v in wt {
-        amax = amax.max(v.abs());
-        finite &= v.is_finite();
-    }
-    if !finite {
+    // A half's magnitude bits, read as an integer, order as its magnitude does, with infinity
+    // (0x7c00) above every finite one and NaN above that. So one integer maximum over the halves
+    // as they lie says both whether the row is finite and what its largest weight is.
+    let top = bytes.as_chunks::<2>().0.iter().fold(0i16, |m, &b| {
+        let a = i16::from_le_bytes(b) & 0x7fff;
+        if a > m { a } else { m }
+    });
+    if top >= 0x7c00 {
         // A non-finite weight: the row can never be ruled out.
         return (0.0, f32::INFINITY, f32::INFINITY);
     }
-    let sc = amax / 127.0;
+    let sc = half::f16::from_bits(top.cast_unsigned()).to_f32() / 127.0;
     if sc <= 0.0 {
         qr.fill(0);
         return (0.0, 0.0, 0.0);
     }
+    simd::f16_bytes_to_f32(isa, bytes, w);
+    // Fixed-width lanes, so the folds vectorise on every target (a strict-order fold cannot). The
+    // norms' summation order is not part of the bound: its 1e-4 slack covers any.
+    let (wc, wt) = w.as_chunks::<W>();
     let (mut e8, mut w8, mut q8) = ([0f64; W], [0f64; W], [0f64; W]);
     let mut lane = |q: &mut i8, v: f32, l: usize| {
         // Round to nearest, ties to even, by the magic number (`round_ties_even` is a libm call
@@ -657,6 +649,27 @@ mod tests {
                         assert_eq!(run(isa), want, "{} cols {cols} {odd:?}", isa.name());
                     }
                 }
+            }
+        }
+    }
+
+    /// The scale and the finiteness a row's integer maximum gives are those its floats give: for
+    /// every half as the largest of a row, of either sign, at the row's ends and inside it.
+    #[test]
+    fn the_largest_half_is_the_largest_weight() {
+        for h in 0..=u16::MAX {
+            let mut row = [0x0001u16, 0x8000, 0, 0x8001, 0, 0, 0, 0x0001, 0x8000];
+            row[usize::from(h) % 9] = h;
+            let bytes: Vec<u8> = row.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let floats = row.map(|x| half::f16::from_bits(x).to_f32());
+            let (mut w, mut q) = ([0f32; 9], [0i8; 9]);
+            let (s, c, _) = quantise_row(Isa::SCALAR, &bytes, &mut w, &mut q);
+            if floats.iter().all(|v| v.is_finite()) {
+                let most = floats.iter().fold(0f32, |m, v| m.max(v.abs()));
+                assert_eq!(s.to_bits(), (most / 127.0).to_bits(), "{h:#06x}");
+                assert!(c.is_finite());
+            } else {
+                assert!(s == 0.0 && c.is_infinite(), "{h:#06x}");
             }
         }
     }
