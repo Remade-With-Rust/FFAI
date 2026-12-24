@@ -174,7 +174,7 @@ fn exp8(v: __m256) -> __m256 {
 // I2_S GEMV: codes 0/1/2 times int8 activations by `pmaddubsw` (a pair is at most 2·2·128 =
 // 512, or 768 for an invalid code 3; four pairs per 16-bit lane per block stay under 3,072),
 // widened to i32 by `pmaddwd` (once a block in the SSSE3 twin, once a batch of blocks in the AVX2
-// one), then `Σ code·a − Σ a = Σ trit·a`.
+// one, which also keeps half the codes at 4 times their value), then `Σ code·a − Σ a = Σ trit·a`.
 
 /// # Safety
 /// SSSE3; `codes.len() == y.len() * a.len() / 4`, `a.len() % 128 == 0`.
@@ -220,13 +220,15 @@ pub(super) unsafe fn gemv_ssse3(codes: &[u8], a: &[i8], a_sum: i32, y: &mut [i32
     }
 }
 
-/// Blocks [`gemv_avx2`] sums in i16 before widening: three trips of four. With codes <= 2 (code 3
-/// is refused at load) a block adds at most 4 x 512 = 2,048 to a lane, and 12 x 2,048 < 32,767.
-const GEMV_BATCH: usize = 12;
+/// Blocks [`gemv_avx2`] sums in i16 before widening. Its weight-4 lanes hold codes times 4 (0, 4
+/// or 8; code 3 is refused at load): a block adds two pairs of at most 2 x 8 x 128, so eight stay
+/// inside -32,768 (activations of -128) and 32,512 (of 127).
+const GEMV_BATCH: usize = 8;
 
-/// Four blocks a trip: the loop's own step is a sixth of a one-block trip's instructions, and
-/// with i16 sums alone (one widening a batch, still one block a trip) the compiler spent what the
-/// widening saved on the second loop.
+/// The codes are split from their byte by one shift a block, not three: with `t = c >> 4`,
+/// `c & 3` and `t & 3` are two groups' codes, `c & 12` and `t & 12` the other two's times 4. Each
+/// kind has its own i16 lanes; the second's are exact multiples of 4, divided once a batch. Eight
+/// blocks a trip, so the widening and the loop's step are paid once for eight.
 ///
 /// # Safety
 /// AVX2; `codes.len() == y.len() * a.len() / 4`, `a.len() % 128 == 0`, every code <= 2.
@@ -235,46 +237,54 @@ pub(super) unsafe fn gemv_avx2(codes: &[u8], a: &[i8], a_sum: i32, y: &mut [i32]
     let cols = a.len();
     let rpc = cols / 4;
     let blocks = cols / 128;
-    let mask = _mm256_set1_epi8(3);
+    let (m1, m4) = (_mm256_set1_epi8(3), _mm256_set1_epi8(12));
     let ones = _mm256_set1_epi16(1);
     for (r, out) in y.iter_mut().enumerate() {
-        // SAFETY: as `gemv_ssse3`: every read is inside row `r` and the activations (`block!`
+        // SAFETY: as `gemv_ssse3`: every read is inside row `r` and the activations (`sum!`
         // takes blocks below `blocks` only).
         unsafe {
             let row = codes.as_ptr().add(r * rpc);
-            macro_rules! block {
-                ($s:ident, $b:expr) => {
-                    let b = $b;
-                    let c = _mm256_loadu_si256(row.add(b * 32).cast());
-                    let ab = a.as_ptr().add(b * 128);
-                    block!($s, _mm256_srli_epi16::<6>(c), ab);
-                    block!($s, _mm256_srli_epi16::<4>(c), ab.add(32));
-                    block!($s, _mm256_srli_epi16::<2>(c), ab.add(64));
-                    block!($s, c, ab.add(96));
-                };
-                ($s:ident, $c:expr, $a:expr) => {
-                    let q = _mm256_and_si256($c, mask);
-                    let p = _mm256_maddubs_epi16(q, _mm256_loadu_si256($a.cast()));
+            macro_rules! sum {
+                ($s1:ident, $s4:ident, $($b:expr),+) => {$(
+                    let c = _mm256_loadu_si256(row.add($b * 32).cast());
+                    let t = _mm256_srli_epi16::<4>(c);
+                    let ab = a.as_ptr().add($b * 128);
+                    sum!($s4 += t & m4, ab);
+                    sum!($s1 += t & m1, ab.add(32));
+                    sum!($s4 += c & m4, ab.add(64));
+                    sum!($s1 += c & m1, ab.add(96));
+                )+};
+                ($s:ident += $c:ident & $m:ident, $a:expr) => {
+                    let p = _mm256_maddubs_epi16(
+                        _mm256_and_si256($c, $m),
+                        _mm256_loadu_si256($a.cast()),
+                    );
                     $s = _mm256_add_epi16($s, p);
                 };
             }
+            // A batch's two kinds of lanes, brought to one weight (at most 16,384) and widened.
+            let widen = |s1: __m256i, s4: __m256i| {
+                _mm256_madd_epi16(_mm256_add_epi16(s1, _mm256_srai_epi16::<2>(s4)), ones)
+            };
             let mut acc = _mm256_setzero_si256();
             let mut b = 0;
-            while b < blocks {
-                let end = (b + GEMV_BATCH).min(blocks);
-                let mut s = _mm256_setzero_si256();
-                while b + 4 <= end {
-                    block!(s, b);
-                    block!(s, b + 1);
-                    block!(s, b + 2);
-                    block!(s, b + 3);
+            while b + GEMV_BATCH <= blocks {
+                let (mut s1, mut s4) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+                sum!(s1, s4, b, b + 1, b + 2, b + 3, b + 4, b + 5, b + 6, b + 7);
+                acc = _mm256_add_epi32(acc, widen(s1, s4));
+                b += GEMV_BATCH;
+            }
+            if b < blocks {
+                let (mut s1, mut s4) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+                if b + 4 <= blocks {
+                    sum!(s1, s4, b, b + 1, b + 2, b + 3);
                     b += 4;
                 }
-                while b < end {
-                    block!(s, b);
+                while b < blocks {
+                    sum!(s1, s4, b);
                     b += 1;
                 }
-                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(s, ones));
+                acc = _mm256_add_epi32(acc, widen(s1, s4));
             }
             let h = _mm_add_epi32(
                 _mm256_castsi256_si128(acc),
@@ -388,24 +398,35 @@ macro_rules! tail_tile {
 
 /// AVX-VNNI GEMV: `vpdpbusd` (unsigned codes <= 2 times signed activations, four products summed
 /// straight into each i32 lane, no saturating step) replaces `pmaddubsw` + `paddw` + `pmaddwd` +
-/// `paddd`.
+/// `paddd`. No code is shifted into place: each of a byte's four codes is multiplied where it
+/// lies, at 1, 4, 16 or 64 times its value, into an accumulator of its own, whose lanes (at most
+/// 4 x 128 x 128 a block) are exact multiples of that weight, divided once a row.
 ///
 /// # Safety
-/// AVX2 + AVX-VNNI; shapes as [`gemv_avx2`].
+/// AVX2 + AVX-VNNI; shapes and codes as [`gemv_avx2`].
 #[target_feature(enable = "avx2,avxvnni")]
 pub(super) unsafe fn gemv_vnni(codes: &[u8], a: &[i8], a_sum: i32, y: &mut [i32]) {
     let cols = a.len();
     let rpc = cols / 4;
-    let mask = _mm256_set1_epi8(3);
-    let h = |v: __m256i| {
+    // The groups in activation order: bits 7-6 (weight 64), 5-4, 3-2, 1-0.
+    let masks = [
+        _mm256_set1_epi8(-64),
+        _mm256_set1_epi8(48),
+        _mm256_set1_epi8(12),
+        _mm256_set1_epi8(3),
+    ];
+    let total = |v: [__m256i; 4]| {
+        let v = _mm256_add_epi32(
+            _mm256_add_epi32(_mm256_srai_epi32::<6>(v[0]), _mm256_srai_epi32::<4>(v[1])),
+            _mm256_add_epi32(_mm256_srai_epi32::<2>(v[2]), v[3]),
+        );
         hsum_epi32(_mm_add_epi32(
             _mm256_castsi256_si128(v),
             _mm256_extracti128_si256::<1>(v),
         ))
     };
-    // Rows in pairs: the four activation vectors of a block are loaded once for both rows,
-    // and each row keeps two accumulators (groups 0-1 and 2-3), so four independent vpdpbusd
-    // chains run instead of one 4-deep chain a block. Exact integers: any grouping is equal.
+    // Rows in pairs: the four activation vectors of a block are loaded once for both rows.
+    // Exact integers: any grouping is equal.
     let mut r = 0;
     while r + 2 <= y.len() {
         // SAFETY: rows `r` and `r + 1` span `rpc` bytes inside `codes`; block `b` reads their
@@ -415,37 +436,22 @@ pub(super) unsafe fn gemv_vnni(codes: &[u8], a: &[i8], a_sum: i32, y: &mut [i32]
                 codes.as_ptr().add(r * rpc),
                 codes.as_ptr().add((r + 1) * rpc),
             );
-            let (mut a0, mut b0, mut a1, mut b1) = (
-                _mm256_setzero_si256(),
-                _mm256_setzero_si256(),
-                _mm256_setzero_si256(),
-                _mm256_setzero_si256(),
-            );
+            let mut acc0 = [_mm256_setzero_si256(); 4];
+            let mut acc1 = [_mm256_setzero_si256(); 4];
             for b in 0..cols / 128 {
                 let c0 = _mm256_loadu_si256(r0.add(b * 32).cast());
                 let c1 = _mm256_loadu_si256(r1.add(b * 32).cast());
                 let ab = a.as_ptr().add(b * 128);
-                let v0 = _mm256_loadu_si256(ab.cast());
-                let v1 = _mm256_loadu_si256(ab.add(32).cast());
-                let v2 = _mm256_loadu_si256(ab.add(64).cast());
-                let v3 = _mm256_loadu_si256(ab.add(96).cast());
-                let q = |c: __m256i, sh: i32| match sh {
-                    6 => _mm256_and_si256(_mm256_srli_epi16::<6>(c), mask),
-                    4 => _mm256_and_si256(_mm256_srli_epi16::<4>(c), mask),
-                    2 => _mm256_and_si256(_mm256_srli_epi16::<2>(c), mask),
-                    _ => _mm256_and_si256(c, mask),
-                };
-                a0 = _mm256_dpbusd_avx_epi32(a0, q(c0, 6), v0);
-                a1 = _mm256_dpbusd_avx_epi32(a1, q(c1, 6), v0);
-                b0 = _mm256_dpbusd_avx_epi32(b0, q(c0, 2), v2);
-                b1 = _mm256_dpbusd_avx_epi32(b1, q(c1, 2), v2);
-                a0 = _mm256_dpbusd_avx_epi32(a0, q(c0, 4), v1);
-                a1 = _mm256_dpbusd_avx_epi32(a1, q(c1, 4), v1);
-                b0 = _mm256_dpbusd_avx_epi32(b0, q(c0, 0), v3);
-                b1 = _mm256_dpbusd_avx_epi32(b1, q(c1, 0), v3);
+                for g in 0..4 {
+                    let v = _mm256_loadu_si256(ab.add(g * 32).cast());
+                    let q0 = _mm256_and_si256(c0, masks[g]);
+                    let q1 = _mm256_and_si256(c1, masks[g]);
+                    acc0[g] = _mm256_dpbusd_avx_epi32(acc0[g], q0, v);
+                    acc1[g] = _mm256_dpbusd_avx_epi32(acc1[g], q1, v);
+                }
             }
-            y[r] = h(_mm256_add_epi32(a0, b0)) - a_sum;
-            y[r + 1] = h(_mm256_add_epi32(a1, b1)) - a_sum;
+            y[r] = total(acc0) - a_sum;
+            y[r + 1] = total(acc1) - a_sum;
         }
         r += 2;
     }
@@ -453,32 +459,16 @@ pub(super) unsafe fn gemv_vnni(codes: &[u8], a: &[i8], a_sum: i32, y: &mut [i32]
         // SAFETY: as above, for the last row.
         unsafe {
             let row = codes.as_ptr().add(r * rpc);
-            let (mut acc, mut acc2) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+            let mut acc = [_mm256_setzero_si256(); 4];
             for b in 0..cols / 128 {
                 let c = _mm256_loadu_si256(row.add(b * 32).cast());
                 let ab = a.as_ptr().add(b * 128);
-                acc = _mm256_dpbusd_avx_epi32(
-                    acc,
-                    _mm256_and_si256(_mm256_srli_epi16::<6>(c), mask),
-                    _mm256_loadu_si256(ab.cast()),
-                );
-                acc2 = _mm256_dpbusd_avx_epi32(
-                    acc2,
-                    _mm256_and_si256(_mm256_srli_epi16::<2>(c), mask),
-                    _mm256_loadu_si256(ab.add(64).cast()),
-                );
-                acc = _mm256_dpbusd_avx_epi32(
-                    acc,
-                    _mm256_and_si256(_mm256_srli_epi16::<4>(c), mask),
-                    _mm256_loadu_si256(ab.add(32).cast()),
-                );
-                acc2 = _mm256_dpbusd_avx_epi32(
-                    acc2,
-                    _mm256_and_si256(c, mask),
-                    _mm256_loadu_si256(ab.add(96).cast()),
-                );
+                for g in 0..4 {
+                    let v = _mm256_loadu_si256(ab.add(g * 32).cast());
+                    acc[g] = _mm256_dpbusd_avx_epi32(acc[g], _mm256_and_si256(c, masks[g]), v);
+                }
             }
-            y[r] = h(_mm256_add_epi32(acc, acc2)) - a_sum;
+            y[r] = total(acc) - a_sum;
         }
     }
 }
