@@ -282,7 +282,7 @@ impl Tokenizer {
     }
 
     fn encode_plain(&self, text: &str, buf: &mut WordBuf, out: &mut Vec<u32>) {
-        for word in split_llama3(text) {
+        for word in words(text) {
             self.encode_word(word, buf, out);
         }
     }
@@ -459,90 +459,73 @@ fn is_newline(c: char) -> bool {
 /// whose last alternatives need a look-ahead), cutting `text` into the words BPE encodes.
 #[must_use]
 pub fn split_llama3(text: &str) -> Vec<&str> {
-    let cs: Vec<(usize, char)> = text.char_indices().collect();
-    let n = cs.len();
-    let at = |i: usize| cs.get(i).map(|x| x.1);
-    let byte = |i: usize| cs.get(i).map_or(text.len(), |x| x.0);
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < n {
-        let c = cs[i].1;
-        let end = 'm: {
-            // Contractions, ASCII case-insensitive.
-            if c == '\''
-                && let Some(c1) = at(i + 1)
-            {
-                let l1 = c1.to_ascii_lowercase();
-                if let Some(c2) = at(i + 2) {
-                    let l2 = c2.to_ascii_lowercase();
-                    if matches!((l1, l2), ('r', 'e') | ('v', 'e') | ('l', 'l')) {
-                        break 'm i + 3;
-                    }
-                }
-                if matches!(l1, 's' | 't' | 'm' | 'd') {
-                    break 'm i + 2;
-                }
+    words(text).collect()
+}
+
+/// [`split_llama3`]'s words, each found as it is asked for.
+fn words(mut rest: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        let c = rest.chars().next()?;
+        let word;
+        (word, rest) = rest.split_at(first_word(rest, c));
+        Some(word)
+    })
+}
+
+/// The bytes of `s`'s leading chars that are all `of`.
+fn run(s: &str, of: impl Fn(char) -> bool) -> usize {
+    s.find(|c| !of(c)).unwrap_or(s.len())
+}
+
+/// The bytes of the word that `text`, whose first char is `c`, begins with.
+fn first_word(text: &str, c: char) -> usize {
+    let one = c.len_utf8();
+    let after = &text[one..];
+    let mut ahead = after.chars();
+    let next = ahead.next();
+    // Contractions, ASCII case-insensitive (so a byte a char).
+    if c == '\''
+        && let Some(c1) = next
+    {
+        let l1 = c1.to_ascii_lowercase();
+        if let Some(c2) = ahead.next() {
+            let l2 = c2.to_ascii_lowercase();
+            if matches!((l1, l2), ('r', 'e') | ('v', 'e') | ('l', 'l')) {
+                return 3;
             }
-            // [^\r\n\p{L}\p{N}]?\p{L}+
-            let lead = !is_newline(c) && !is_letter(c) && !is_number(c);
-            if is_letter(c) || (lead && at(i + 1).is_some_and(is_letter)) {
-                let mut j = i + 1;
-                while at(j).is_some_and(is_letter) {
-                    j += 1;
-                }
-                break 'm j;
-            }
-            // \p{N}{1,3}
-            if is_number(c) {
-                let mut j = i + 1;
-                while j < i + 3 && at(j).is_some_and(is_number) {
-                    j += 1;
-                }
-                break 'm j;
-            }
-            // ` ?[^\s\p{L}\p{N}]+[\r\n]*`
-            let other = |x: char| !x.is_whitespace() && !is_letter(x) && !is_number(x);
-            let start = if c == ' ' && at(i + 1).is_some_and(other) {
-                Some(i + 1)
-            } else if other(c) {
-                Some(i)
-            } else {
-                None
-            };
-            if let Some(s) = start {
-                let mut j = s;
-                while at(j).is_some_and(other) {
-                    j += 1;
-                }
-                while at(j).is_some_and(is_newline) {
-                    j += 1;
-                }
-                break 'm j;
-            }
-            // Whitespace: c is whitespace here.
-            let mut e = i;
-            while at(e).is_some_and(char::is_whitespace) {
-                e += 1;
-            }
-            // \s*[\r\n]+ : up to the last newline in the run.
-            if let Some(last) = (i..e).rev().find(|&k| is_newline(cs[k].1)) {
-                break 'm last + 1;
-            }
-            // \s+(?!\S) : the run, less its last char when a non-space follows.
-            if e == n {
-                break 'm e;
-            }
-            if e - i >= 2 {
-                break 'm e - 1;
-            }
-            // \s+
-            e
-        };
-        let end = end.max(i + 1);
-        out.push(&text[byte(i)..byte(end)]);
-        i = end;
+        }
+        if matches!(l1, 's' | 't' | 'm' | 'd') {
+            return 2;
+        }
     }
-    out
+    // [^\r\n\p{L}\p{N}]?\p{L}+
+    let lead = !is_newline(c) && !is_letter(c) && !is_number(c);
+    if is_letter(c) || (lead && next.is_some_and(is_letter)) {
+        return one + run(after, is_letter);
+    }
+    // \p{N}{1,3}
+    if is_number(c) {
+        let more = after.chars().take(2).take_while(|&x| is_number(x));
+        return one + more.map(char::len_utf8).sum::<usize>();
+    }
+    // ` ?[^\s\p{L}\p{N}]+[\r\n]*`
+    let other = |x: char| !x.is_whitespace() && !is_letter(x) && !is_number(x);
+    if other(c) || (c == ' ' && next.is_some_and(other)) {
+        let end = one + run(after, other);
+        return end + run(&text[end..], is_newline);
+    }
+    // Whitespace: c is whitespace here.
+    let end = run(text, char::is_whitespace);
+    let space = &text[..end];
+    // \s*[\r\n]+ : up to the last newline in the run.
+    if let Some(last) = space.rfind(is_newline) {
+        return last + 1;
+    }
+    // \s+(?!\S) : the run, less its last char when a non-space follows; \s+ when that is all.
+    match space.char_indices().next_back() {
+        Some((last, _)) if end < text.len() && last > 0 => last,
+        _ => end,
+    }
 }
 
 #[cfg(test)]
@@ -560,6 +543,153 @@ mod tests {
         assert_eq!(split_llama3("ok!!! ?"), vec!["ok", "!!!", " ?"]);
         assert_eq!(split_llama3("a\n  b"), vec!["a", "\n", " ", " b"]);
         assert_eq!(split_llama3(""), Vec::<&str>::new());
+    }
+
+    /// The splitter as first gated on the reference data, over the text's chars by index.
+    fn split_by_index(text: &str) -> Vec<&str> {
+        let cs: Vec<(usize, char)> = text.char_indices().collect();
+        let n = cs.len();
+        let at = |i: usize| cs.get(i).map(|x| x.1);
+        let byte = |i: usize| cs.get(i).map_or(text.len(), |x| x.0);
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < n {
+            let c = cs[i].1;
+            let end = 'm: {
+                // Contractions, ASCII case-insensitive.
+                if c == '\''
+                    && let Some(c1) = at(i + 1)
+                {
+                    let l1 = c1.to_ascii_lowercase();
+                    if let Some(c2) = at(i + 2) {
+                        let l2 = c2.to_ascii_lowercase();
+                        if matches!((l1, l2), ('r', 'e') | ('v', 'e') | ('l', 'l')) {
+                            break 'm i + 3;
+                        }
+                    }
+                    if matches!(l1, 's' | 't' | 'm' | 'd') {
+                        break 'm i + 2;
+                    }
+                }
+                // [^\r\n\p{L}\p{N}]?\p{L}+
+                let lead = !is_newline(c) && !is_letter(c) && !is_number(c);
+                if is_letter(c) || (lead && at(i + 1).is_some_and(is_letter)) {
+                    let mut j = i + 1;
+                    while at(j).is_some_and(is_letter) {
+                        j += 1;
+                    }
+                    break 'm j;
+                }
+                // \p{N}{1,3}
+                if is_number(c) {
+                    let mut j = i + 1;
+                    while j < i + 3 && at(j).is_some_and(is_number) {
+                        j += 1;
+                    }
+                    break 'm j;
+                }
+                // ` ?[^\s\p{L}\p{N}]+[\r\n]*`
+                let other = |x: char| !x.is_whitespace() && !is_letter(x) && !is_number(x);
+                let start = if c == ' ' && at(i + 1).is_some_and(other) {
+                    Some(i + 1)
+                } else if other(c) {
+                    Some(i)
+                } else {
+                    None
+                };
+                if let Some(s) = start {
+                    let mut j = s;
+                    while at(j).is_some_and(other) {
+                        j += 1;
+                    }
+                    while at(j).is_some_and(is_newline) {
+                        j += 1;
+                    }
+                    break 'm j;
+                }
+                // Whitespace: c is whitespace here.
+                let mut e = i;
+                while at(e).is_some_and(char::is_whitespace) {
+                    e += 1;
+                }
+                // \s*[\r\n]+ : up to the last newline in the run.
+                if let Some(last) = (i..e).rev().find(|&k| is_newline(cs[k].1)) {
+                    break 'm last + 1;
+                }
+                // \s+(?!\S) : the run, less its last char when a non-space follows.
+                if e == n {
+                    break 'm e;
+                }
+                if e - i >= 2 {
+                    break 'm e - 1;
+                }
+                // \s+
+                e
+            };
+            let end = end.max(i + 1);
+            out.push(&text[byte(i)..byte(end)]);
+            i = end;
+        }
+        out
+    }
+
+    #[test]
+    fn the_words_are_the_plain_splitters() {
+        let pieces = [
+            "a",
+            "Z",
+            "it",
+            "\u{e9}",
+            "\u{65e5}",
+            "\u{2b0}",
+            "e\u{301}",
+            "'",
+            "'s",
+            "'RE",
+            "'v",
+            "'l",
+            "'\u{17f}",
+            "1",
+            "23",
+            "4567",
+            "\u{b2}",
+            "\u{2167}",
+            "\u{0663}",
+            " ",
+            "  ",
+            "\t",
+            "\u{a0}",
+            "\u{3000}",
+            "\u{85}",
+            "\n",
+            "\r\n",
+            "\r",
+            "\u{2028}",
+            "!",
+            "?!",
+            "_",
+            "\0",
+            "\u{1f600}",
+            "\u{200b}",
+            "\u{10ffff}",
+        ];
+        for a in pieces {
+            for b in pieces {
+                for c in pieces {
+                    let s = [a, b, c].concat();
+                    assert_eq!(split_llama3(&s), split_by_index(&s), "{s:?}");
+                }
+            }
+        }
+        let mut rng = crate::tiny::Rng(17);
+        for _ in 0..4000 {
+            let s: String = (0..rng.next() % 40)
+                .map(|_| pieces[rng.next() as usize % pieces.len()])
+                .collect();
+            let words = split_llama3(&s);
+            assert_eq!(words, split_by_index(&s), "{s:?}");
+            assert_eq!(words.concat(), s);
+        }
     }
 
     #[test]
@@ -707,7 +837,7 @@ mod tests {
             loop {
                 let next = self.next_special(rest);
                 let plain = next.map_or(rest, |(at, _, _)| &rest[..at]);
-                for w in split_llama3(plain) {
+                for w in split_by_index(plain) {
                     self.word(w, &mut out);
                 }
                 let Some((at, len, id)) = next else {
