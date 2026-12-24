@@ -214,8 +214,12 @@ impl TdnnBlock {
     }
 
     fn forward(&self, x: &Tensor) -> CandleResult<Tensor> {
-        self.norm
-            .forward_t(&conv1d_rows(&self.conv, x)?.relu()?, false)
+        self.finish(&conv1d_rows(&self.conv, x)?)
+    }
+
+    /// `ReLU` and `BatchNorm`, for a caller that ran the convolution itself.
+    fn finish(&self, y: &Tensor) -> CandleResult<Tensor> {
+        self.norm.forward_t(&y.relu()?, false)
     }
 }
 
@@ -390,8 +394,44 @@ impl AttentiveStatsPooling {
         })
     }
 
+    /// The attention TDNN's convolution over `[x; mean; std]`, where the
+    /// statistics are the same in every frame.
+    ///
+    /// The kernel is one frame wide, so the product splits by input channel:
+    /// `W . [x; m; s] = Wx . x + Wms . [m; s]`, and the second term is one
+    /// vector for the whole utterance. Two thirds of the product, and the
+    /// `(3 * channels, frames)` tensor built to hold the repeats, go.
+    ///
+    /// Equal to [`Self::with_context_by_cat`] up to the order of summation.
+    fn with_context(&self, x: &Tensor, mean: &Tensor, std: &Tensor) -> CandleResult<Tensor> {
+        let conv = &self.tdnn.conv;
+        let (batch, c, t) = x.dims3()?;
+        let (c_out, c_in, k) = conv.weight().dims3()?;
+        if batch != 1 || k != 1 || c_in != 3 * c || conv.config().padding != 0 {
+            return self.with_context_by_cat(x, mean, std);
+        }
+        let w = conv.weight().reshape((c_out, c_in))?;
+        let stats = Tensor::cat(&[mean, std], 1)?.reshape((2 * c, 1))?;
+        let shared = w.narrow(1, c, 2 * c)?.matmul(&stats)?;
+        let shared = match conv.bias() {
+            Some(b) => (shared + b.reshape((c_out, 1))?)?,
+            None => shared,
+        };
+        w.narrow(1, 0, c)?
+            .matmul(&x.reshape((c, t))?)?
+            .broadcast_add(&shared)?
+            .reshape((1, c_out, t))
+    }
+
+    /// The plain form: repeat the statistics over time, concatenate, convolve.
+    /// Serves the shapes [`Self::with_context`] does not, and is its oracle.
+    fn with_context_by_cat(&self, x: &Tensor, mean: &Tensor, std: &Tensor) -> CandleResult<Tensor> {
+        let shape = x.dims3()?;
+        let ctx = Tensor::cat(&[x, &mean.expand(shape)?, &std.expand(shape)?], 1)?;
+        conv1d_rows(&self.tdnn.conv, &ctx)
+    }
+
     fn forward(&self, x: &Tensor) -> CandleResult<Tensor> {
-        let t = x.dim(2)?;
         let eps = 1e-12f64;
 
         let mean = x.mean_keepdim(2)?;
@@ -399,13 +439,10 @@ impl AttentiveStatsPooling {
         let std = (var + eps)?.sqrt()?;
 
         // Global context: every frame sees the utterance-level statistics.
-        let mean_b = mean.expand((x.dim(0)?, x.dim(1)?, t))?;
-        let std_b = std.expand((x.dim(0)?, x.dim(1)?, t))?;
-        let ctx = Tensor::cat(&[x, &mean_b, &std_b], 1)?;
-
+        let ctx = self.with_context(x, &mean, &std)?;
         let attn = conv1d_rows(
             &self.conv,
-            &ffai_core::fastops::tanh(&self.tdnn.forward(&ctx)?)?,
+            &ffai_core::fastops::tanh(&self.tdnn.finish(&ctx)?)?,
         )?;
         // Softmax over TIME, not channels: the weights answer "which frames
         // matter", and normalising the wrong axis produces a plausible tensor
@@ -620,6 +657,38 @@ mod tests {
                     .fold(0f32, f32::max);
                 assert!(worst < 2e-5, "k{k} d{dil} p{pad} t{t}: off by {worst:e}");
             }
+        }
+    }
+
+    /// The split product against the concatenated one it replaces, at the real
+    /// shape and on a short input.
+    #[test]
+    fn context_split_matches_the_concatenation() {
+        let dev = Device::Cpu;
+        let (c, att) = (3072usize, 128usize);
+        let map = VarMap::new();
+        let vb = VarBuilder::from_varmap(&map, DType::F32, &dev);
+        let asp = AttentiveStatsPooling::load(c, att, vb).expect("loads");
+        for t in [5usize, 151] {
+            let x = Tensor::randn(0f32, 1.0, (1, c, t), &dev).expect("x");
+            let mean = Tensor::randn(0f32, 0.5, (1, c, 1), &dev).expect("mean");
+            let std = Tensor::rand(0f32, 2.0, (1, c, 1), &dev).expect("std");
+            let flat =
+                |t: Tensor| -> Vec<f32> { t.flatten_all().expect("flat").to_vec1().expect("vec") };
+            let got = asp.with_context(&x, &mean, &std).expect("split");
+            let want = asp.with_context_by_cat(&x, &mean, &std).expect("cat");
+            assert_eq!(got.dims(), want.dims());
+            let (got, want) = (flat(got), flat(want));
+            let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let worst = got
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(
+                worst <= 2e-5 * scale,
+                "t {t}: off by {worst:e} of {scale:e}"
+            );
         }
     }
 
