@@ -1429,41 +1429,68 @@ mod tests {
             .fold(0f32, f32::max)
     }
 
-    /// The taps stepped to are the taps the phase condition picks, in order.
-    #[test]
-    fn the_taps_of_a_phase_are_every_stride_th_one() {
-        for (k, pad, stride) in [
-            (16, 4, 8),
-            (8, 2, 4),
-            (4, 1, 2),
-            (5, 1, 3),
-            (7, 9, 4),
-            (3, 0, 5),
-        ] {
-            for phase in 0..stride {
-                let stepped: Vec<usize> = ((phase + pad) % stride..k).step_by(stride).collect();
-                let picked: Vec<usize> = (0..k)
-                    .filter(|j| (j + stride * pad - pad) % stride == phase)
-                    .collect();
-                assert_eq!(stepped, picked, "k{k} pad {pad} s{stride} phase {phase}");
+    /// The definition [`transpose_channel`] has to agree with: every tap of the
+    /// kernel is asked whether it reaches the phase.
+    fn transpose_channel_every_tap(
+        xv: &[f32],
+        wv: &[f32],
+        shape: TransposeShape,
+        co: usize,
+        row: &mut [f32],
+    ) {
+        let TransposeShape {
+            c_in,
+            len,
+            c_out,
+            k,
+            pad,
+            stride,
+        } = shape;
+        let l_out = row.len();
+        for phase in 0..stride {
+            let n_phase = (l_out + stride - 1 - phase) / stride;
+            let mut acc = vec![0f32; n_phase];
+            for ci in 0..c_in {
+                for j in 0..k {
+                    if (j + stride * pad - pad) % stride != phase {
+                        continue;
+                    }
+                    let coef = wv[(ci * c_out + co) * k + j];
+                    let d = (phase as isize + pad as isize - j as isize) / stride as isize;
+                    for (n, a) in acc.iter_mut().enumerate() {
+                        if let Some(i) = n.checked_add_signed(d).filter(|&i| i < len) {
+                            *a += coef * xv[ci * len + i];
+                        }
+                    }
+                }
+            }
+            for (n, &v) in acc.iter().enumerate() {
+                row[n * stride + phase] += v;
             }
         }
     }
 
     /// Whatever lanes the dispatcher picks, a transposed conv gives the bits of
-    /// the plain loop: the three upsampler shapes, and lengths that leave a
-    /// tail behind the lanes.
+    /// the loop that tests every tap: the three upsampler shapes, strides that do
+    /// not divide the kernel, a padding and a stride wider than the kernel, and
+    /// lengths that leave a tail behind the lanes.
     #[test]
-    fn transpose_channel_matches_scalar() {
+    fn transpose_channel_matches_every_tap() {
         let wave =
             |n: usize, f: f32| -> Vec<f32> { (0..n).map(|i| ((i as f32) * f).sin()).collect() };
         for (c_in, c_out, k, pad, stride) in [
             (24, 12, 16, 4, 8),
             (12, 8, 16, 4, 8),
             (8, 4, 8, 2, 4),
+            (6, 3, 4, 1, 2),
             (3, 2, 5, 1, 3),
+            (3, 2, 7, 9, 4),
+            (3, 2, 3, 0, 5),
         ] {
             for len in [1usize, 2, 7, 8, 9, 41, 130] {
+                if (len - 1) * stride + k <= 2 * pad {
+                    continue; // nothing is left of the output
+                }
                 let (x, w, b) = (
                     wave(c_in * len, 0.37),
                     wave(c_in * c_out * k, 0.71),
@@ -1481,9 +1508,14 @@ mod tests {
                 };
                 for (co, row) in got.chunks(l_out).enumerate() {
                     let mut want = vec![b[co]; l_out];
-                    transpose_channel(&x, &w, shape, co, &mut want);
-                    for (t, (g, w)) in row.iter().zip(&want).enumerate() {
-                        assert_eq!(g.to_bits(), w.to_bits(), "k{k} s{stride} len {len} at {t}");
+                    transpose_channel_every_tap(&x, &w, shape, co, &mut want);
+                    // The body itself, in the lanes every CPU has.
+                    let mut plain = vec![b[co]; l_out];
+                    transpose_channel(&x, &w, shape, co, &mut plain);
+                    for (t, want) in want.iter().enumerate() {
+                        let at = format!("k{k} pad {pad} s{stride} len {len} at {t}");
+                        assert_eq!(row[t].to_bits(), want.to_bits(), "{at}");
+                        assert_eq!(plain[t].to_bits(), want.to_bits(), "{at}, plain");
                     }
                 }
             }
