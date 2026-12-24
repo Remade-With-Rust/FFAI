@@ -241,13 +241,16 @@ impl HeadQ8 {
         let (mut w, mut qr) = (vec![0f32; cols], vec![0i8; cols]);
         for r in (0..rows).step_by(SAMPLE) {
             let got = quantise_row(isa, m.f16_row(m.head, cols, r), &mut w, &mut qr);
+            // Every code, with no way out at the first difference: that makes it a vector loop,
+            // and in a file that is accepted there is none.
+            let differ = qr
+                .iter()
+                .zip(&codes[r * cols..(r + 1) * cols])
+                .fold(0u8, |d, (a, &b)| d | (a.cast_unsigned() ^ b));
             let same = got.0.to_bits() == scale[r].to_bits()
                 && got.1.to_bits() == c[r].to_bits()
                 && got.2.to_bits() == sq[r].to_bits()
-                && qr
-                    .iter()
-                    .zip(&codes[r * cols..(r + 1) * cols])
-                    .all(|(a, &b)| a.cast_unsigned() == b);
+                && differ == 0;
             if !same {
                 return Err(format!(
                     "head file row {r} differs from this model quantised by this build"
