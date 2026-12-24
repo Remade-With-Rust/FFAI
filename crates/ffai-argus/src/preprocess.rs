@@ -481,16 +481,19 @@ pub fn resize_lanczos_u8(
 #[inline(always)]
 fn vertical_row(acc: &mut [i32], orow: &mut [u8], mid: &[u8], start: usize, taps: &[i32], wide: usize) {
     let seed = 1 << (PRECISION_BITS - 1);
+    // At a whole-number scale some samples sit exactly on the kernel's zeros:
+    // 5 taps of 18 going from 1536 to 512. Their rows add nothing.
+    let mut taps = taps.iter().enumerate().filter(|&(_, &w)| w != 0);
     // The first tap starts the sum, so the accumulator is never filled first.
-    if let Some(&w) = taps.first() {
-        let src = &mid[start * wide..(start + 1) * wide];
+    if let Some((kk, &w)) = taps.next() {
+        let src = &mid[(start + kk) * wide..(start + kk + 1) * wide];
         for (a, &s) in acc.iter_mut().zip(src) {
             *a = seed + i32::from(s) * w;
         }
     } else {
         acc.fill(seed);
     }
-    for (kk, &w) in taps.iter().enumerate().skip(1) {
+    for (kk, &w) in taps {
         let src = &mid[(start + kk) * wide..(start + kk + 1) * wide];
         for (a, &s) in acc.iter_mut().zip(src) {
             *a += i32::from(s) * w;
@@ -988,6 +991,13 @@ mod tests {
     }
 
     #[test]
+    fn a_scale_of_three_has_taps_that_weigh_nothing() {
+        let t = build_fixed_taps(1536, 512);
+        let w = t.weights(&t.wins[256]);
+        assert_eq!((w.len(), w.iter().filter(|&&w| w == 0).count()), (18, 5));
+    }
+
+    #[test]
     fn the_fixed_point_resize_matches_the_plain_one() {
         // Widths around the vector steps, heights that upscale, downscale and
         // stay, and channel counts other than three.
@@ -1003,6 +1013,7 @@ mod tests {
             (1, 1, 5, 9),
             (90, 45, 1, 1),
             (129, 7, 22, 21),
+            (96, 96, 32, 32),
         ] {
             for ch in [1, 3, 4] {
                 let src = noise(sw * sh * ch);
