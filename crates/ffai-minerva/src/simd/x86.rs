@@ -504,6 +504,21 @@ fn hsum_tile<const T: usize>(acc: [__m256i; T]) -> __m256i {
     )
 }
 
+/// `T <= 8` tokens' activation sums, the other lanes 0.
+///
+/// # Safety
+/// AVX2; `sums` readable for `T` values.
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn load_sums<const T: usize>(sums: *const i32) -> __m256i {
+    let mut all = [0i32; 8];
+    // SAFETY: `T <= 8` values from the caller's pointer, then 32 bytes of `all`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(sums, all.as_mut_ptr(), T);
+        _mm256_loadu_si256(all.as_ptr().cast())
+    }
+}
+
 /// The first `T <= 8` lanes of `v` to `y`, and nothing past them (the next tile's or the next
 /// row's results lie there).
 ///
@@ -527,13 +542,14 @@ unsafe fn store_tile<const T: usize>(y: *mut i32, v: __m256i) {
 }
 
 /// # Safety
-/// AVX2 + AVX-VNNI; as [`gemm_tile_ssse3`].
+/// AVX2 + AVX-VNNI; as [`gemm_tile_ssse3`], and `sums` readable for `T` values.
 #[target_feature(enable = "avx2,avxvnni")]
 #[inline]
 unsafe fn gemm_tile_vnni<const T: usize>(
     row: *const u8,
     a: *const i8,
     cols: usize,
+    sums: *const i32,
     out: &mut [i32],
 ) {
     let mask = _mm256_set1_epi8(3);
@@ -556,8 +572,11 @@ unsafe fn gemm_tile_vnni<const T: usize>(
         }
     }
     assert!(out.len() >= T);
-    // SAFETY: `T` values fit in `out`.
-    unsafe { store_tile::<T>(out.as_mut_ptr(), hsum_tile(acc)) };
+    // SAFETY: `T` values fit in `out`; the caller's `sums` hold `T`.
+    unsafe {
+        let v = _mm256_sub_epi32(hsum_tile(acc), load_sums::<T>(sums));
+        store_tile::<T>(out.as_mut_ptr(), v);
+    }
 }
 
 /// Two rows by `T` tokens: each activation load feeds two `vpdpbusd` (one a row) and each
@@ -570,7 +589,7 @@ unsafe fn gemm_tile_vnni<const T: usize>(
 ///
 /// # Safety
 /// AVX2 + AVX-VNNI; `codes` readable for `2 pairs` rows of `cols / 4` bytes, `a` for `T` tokens
-/// of `cols`; `y + rm .. y + rm + T` writable for every row `r`.
+/// of `cols`, `sums` for their activation sums; `y + rm .. y + rm + T` writable for every row `r`.
 #[target_feature(enable = "avx2,avxvnni")]
 unsafe fn gemm_tile_vnni_2r<const T: usize>(
     codes: *const u8,
@@ -578,9 +597,12 @@ unsafe fn gemm_tile_vnni_2r<const T: usize>(
     a: *const i8,
     cols: usize,
     m: usize,
+    sums: *const i32,
     y: *mut i32,
 ) {
     let mask = _mm256_set1_epi8(3);
+    // SAFETY: the caller vouches for `T` sums.
+    let sums = unsafe { load_sums::<T>(sums) };
     for p in 0..pairs {
         // SAFETY: both rows and both outputs are inside what the caller vouches for.
         let (r0, r1, o0, o1) = unsafe {
@@ -613,8 +635,8 @@ unsafe fn gemm_tile_vnni_2r<const T: usize>(
         }
         // SAFETY: the caller's outputs hold `T` tokens a row.
         unsafe {
-            store_tile::<T>(o0, hsum_tile(acc0));
-            store_tile::<T>(o1, hsum_tile(acc1));
+            store_tile::<T>(o0, _mm256_sub_epi32(hsum_tile(acc0), sums));
+            store_tile::<T>(o1, _mm256_sub_epi32(hsum_tile(acc1), sums));
         }
     }
 }
@@ -638,17 +660,17 @@ pub(super) unsafe fn gemm_vnni(
     let rpc = cols / 4;
     let rows = y.len() / m;
     let pairs = rows / 2;
-    let (cp, ap, yp) = (codes.as_ptr(), a.as_ptr(), y.as_mut_ptr());
+    let (cp, ap, sp, yp) = (codes.as_ptr(), a.as_ptr(), a_sums.as_ptr(), y.as_mut_ptr());
     // SAFETY: every pair of rows and every tile's tokens are inside the slices; tokens
     // `t..t + T`, `t + T <= m`, of rows below `2 * pairs` are what a tile writes.
     unsafe {
         let mut t = 0;
         while t + 4 <= m {
-            gemm_tile_vnni_2r::<4>(cp, pairs, ap.add(t * cols), cols, m, yp.add(t));
+            gemm_tile_vnni_2r::<4>(cp, pairs, ap.add(t * cols), cols, m, sp.add(t), yp.add(t));
             t += 4;
         }
-        let (at, yt) = (ap.add(t * cols), yp.add(t));
-        tail_tile!(m - t, [1 2 3], gemm_tile_vnni_2r(cp, pairs, at, cols, m, yt));
+        let (at, st, yt) = (ap.add(t * cols), sp.add(t), yp.add(t));
+        tail_tile!(m - t, [1 2 3], gemm_tile_vnni_2r(cp, pairs, at, cols, m, st, yt));
     }
     if rows % 2 == 1 {
         let yr = &mut y[(rows - 1) * m..];
@@ -659,19 +681,15 @@ pub(super) unsafe fn gemm_vnni(
             while t + GEMM_TILE <= m {
                 gemm_tile_vnni::<GEMM_TILE>(
                     row,
-                    a.as_ptr().add(t * cols),
+                    ap.add(t * cols),
                     cols,
+                    sp.add(t),
                     &mut yr[t..t + GEMM_TILE],
                 );
                 t += GEMM_TILE;
             }
-            let (at, yt) = (a.as_ptr().add(t * cols), &mut yr[t..]);
-            tail_tile!(m - t, [1 2 3 4 5 6 7], gemm_tile_vnni(row, at, cols, yt));
-        }
-    }
-    for yr in y.chunks_exact_mut(m) {
-        for (o, &s) in yr.iter_mut().zip(a_sums) {
-            *o -= s;
+            let (at, st, yt) = (ap.add(t * cols), sp.add(t), &mut yr[t..]);
+            tail_tile!(m - t, [1 2 3 4 5 6 7], gemm_tile_vnni(row, at, cols, st, yt));
         }
     }
 }
@@ -687,7 +705,7 @@ const GEMM_TILE: usize = 8;
 ///
 /// # Safety
 /// AVX2; `codes` readable for `rows` rows of `cols / 4` bytes, `a` for `T` tokens of `cols`, a
-/// whole number of 128-weight blocks and at least one;
+/// whole number of 128-weight blocks and at least one, `sums` for their activation sums;
 /// `y + rm .. y + rm + T` writable for every row `r`.
 #[target_feature(enable = "avx2")]
 unsafe fn gemm_tile_avx2<const T: usize>(
@@ -696,10 +714,13 @@ unsafe fn gemm_tile_avx2<const T: usize>(
     a: *const i8,
     cols: usize,
     m: usize,
+    sums: *const i32,
     y: *mut i32,
 ) {
     let mask = _mm256_set1_epi8(3);
     let ones = _mm256_set1_epi16(1);
+    // SAFETY: the caller vouches for `T` sums.
+    let sums = unsafe { load_sums::<T>(sums) };
     let blocks = cols / 128;
     for r in 0..rows {
         // SAFETY: row `r` and its `T` outputs are inside what the caller vouches for.
@@ -751,7 +772,7 @@ unsafe fn gemm_tile_avx2<const T: usize>(
             b0 += I16_BLOCKS;
         }
         // SAFETY: the caller's outputs hold `T` tokens a row.
-        unsafe { store_tile::<T>(out, hsum_tile(acc)) };
+        unsafe { store_tile::<T>(out, _mm256_sub_epi32(hsum_tile(acc), sums)) };
     }
 }
 
@@ -774,22 +795,17 @@ pub(super) unsafe fn gemm_avx2(
         return;
     }
     let rows = y.len() / m;
-    let (cp, ap, yp) = (codes.as_ptr(), a.as_ptr(), y.as_mut_ptr());
+    let (cp, ap, sp, yp) = (codes.as_ptr(), a.as_ptr(), a_sums.as_ptr(), y.as_mut_ptr());
     // SAFETY: the rows and every tile's tokens are inside the slices (asserted by the caller);
     // a tile writes tokens `t..t + T`, `t + T <= m`, of each row.
     unsafe {
         let mut t = 0;
         while t + GEMM_TILE <= m {
-            gemm_tile_avx2::<GEMM_TILE>(cp, rows, ap.add(t * cols), cols, m, yp.add(t));
+            gemm_tile_avx2::<GEMM_TILE>(cp, rows, ap.add(t * cols), cols, m, sp.add(t), yp.add(t));
             t += GEMM_TILE;
         }
-        let (at, yt) = (ap.add(t * cols), yp.add(t));
-        tail_tile!(m - t, [1 2 3 4 5 6 7], gemm_tile_avx2(cp, rows, at, cols, m, yt));
-    }
-    for yr in y.chunks_exact_mut(m) {
-        for (o, &s) in yr.iter_mut().zip(a_sums) {
-            *o -= s;
-        }
+        let (at, st, yt) = (ap.add(t * cols), sp.add(t), yp.add(t));
+        tail_tile!(m - t, [1 2 3 4 5 6 7], gemm_tile_avx2(cp, rows, at, cols, m, st, yt));
     }
 }
 
