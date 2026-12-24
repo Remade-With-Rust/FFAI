@@ -1473,6 +1473,54 @@ mod tests {
     }
 
     #[test]
+    fn im2col_k3_writes_every_element() {
+        for (c, t) in [(1usize, 1usize), (1, 2), (3, 7), (5, 64)] {
+            let x: Vec<f32> = (1..=c * t).map(|v| v as f32).collect();
+            let mut col = vec![f32::NAN; c * 3 * t + 1];
+            im2col_k3_into(&x, c, t, &mut col);
+            for ci in 0..c {
+                for j in 0..3 {
+                    for i in 0..t {
+                        // Output i of tap j reads x[i + j - 1], zero outside.
+                        let want = (i + j)
+                            .checked_sub(1)
+                            .filter(|&at| at < t)
+                            .map_or(0.0, |at| x[ci * t + at]);
+                        assert_eq!(col[(ci * 3 + j) * t + i], want, "c{ci} j{j} i{i}");
+                    }
+                }
+            }
+            assert!(col[c * 3 * t].is_nan(), "wrote past the matrix");
+        }
+    }
+
+    #[test]
+    fn conv1d_k3_gemm_matches_candle() {
+        let dev = Device::Cpu;
+        let (c_in, c_out, t) = (24usize, 40usize, 37usize);
+        let w = Tensor::randn(0f32, 0.2f32, (c_out, c_in, 3), &dev).unwrap();
+        let bias = Tensor::randn(0f32, 0.2f32, (c_out,), &dev).unwrap();
+        let dense = Tensor::randn(0f32, 1f32, (1, c_in, t), &dev).unwrap();
+        // The input is read in place, so a strided view has to be read as one.
+        let strided = Tensor::randn(0f32, 1f32, (1, t, c_in), &dev)
+            .unwrap()
+            .transpose(1, 2)
+            .unwrap();
+        for x in [dense, strided] {
+            let reference = x
+                .contiguous()
+                .unwrap()
+                .conv1d(&w, 1, 1, 1, 1)
+                .unwrap()
+                .broadcast_add(&bias.reshape((1, c_out, 1)).unwrap())
+                .unwrap();
+            let ours = conv1d_k3_gemm(&x, &w, &bias, &dev).unwrap();
+            let d = max_delta(&reference, &ours);
+            assert!(d < 1e-4, "max delta {d}");
+        }
+    }
+
+    #[test]
     fn transpose_kernel_matches_candle_on_the_three_upsamplers() {
         let dev = Device::Cpu;
         for (c_in, c_out, k, stride, pad, len) in [
@@ -1515,20 +1563,12 @@ pub fn conv1d_k3_gemm(x: &Tensor, w: &Tensor, bias: &Tensor, device: &Device) ->
     let (_, c_in, t) = e(x.dims3())?;
     let (c_out, _, k) = e(w.dims3())?;
     debug_assert_eq!(k, 3);
-    let xv: Vec<f32> = e(e(x.flatten_all())?.to_vec1())?;
-
     // [C_in*3, T]: row (ci*3 + j) holds x[ci] shifted so output i reads
-    // x[i + j - 1], zero outside the sequence (pad = 1).
-    let mut col = vec![0f32; c_in * k * t];
-    for ci in 0..c_in {
-        let src = &xv[ci * t..(ci + 1) * t];
-        // j = 0 -> reads i-1, so output 0 is pad and the copy starts at 1
-        col[(ci * k) * t + 1..(ci * k) * t + t].copy_from_slice(&src[..t - 1]);
-        // j = 1 -> reads i
-        col[(ci * k + 1) * t..(ci * k + 1) * t + t].copy_from_slice(src);
-        // j = 2 -> reads i+1, so the last output is pad
-        col[(ci * k + 2) * t..(ci * k + 2) * t + t - 1].copy_from_slice(&src[1..]);
-    }
+    // x[i + j - 1], zero outside the sequence (pad = 1). Read in place and
+    // written once: `im2col_k3_into` stores the padding too.
+    let col = e(crate::buf::with_f32(&e(x.flatten_all())?, |xv| {
+        crate::buf::filled_f32(c_in * 3 * t, |col| im2col_k3_into(xv, c_in, t, col))
+    }))?;
 
     let cm = e(Tensor::from_vec(col, (c_in * k, t), device))?;
     let w2 = e(w.reshape((c_out, c_in * k)))?;
@@ -1692,7 +1732,8 @@ fn erf_as(x: f32) -> f32 {
 /// be about GEMM orientation: candle's `[T,K]x[K,Co]` against our
 /// `[Co,K]x[K,T]` is 1.02x, i.e. nothing.
 ///
-/// `col` must be at least `c * 3 * t` long; only that prefix is written.
+/// `col` must be at least `c * 3 * t` long; all of that prefix is written, the
+/// padding included, and nothing after it.
 pub fn im2col_k3_into(x: &[f32], c: usize, t: usize, col: &mut [f32]) {
     debug_assert!(col.len() >= c * 3 * t);
     for ci in 0..c {
