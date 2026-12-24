@@ -224,7 +224,8 @@ fn partial_stop(text: &str, stops: &[String]) -> usize {
     let mut keep = 0;
     for s in stops {
         for k in (1..s.len()).rev() {
-            if k > keep && text.ends_with(&s[..k.min(s.len())]) && s.is_char_boundary(k) {
+            // Only whole chars: slicing inside one panics, and `text` never ends inside one.
+            if k > keep && s.is_char_boundary(k) && text.ends_with(&s[..k]) {
                 keep = k;
                 break;
             }
@@ -645,5 +646,22 @@ fn main() -> std::process::ExitCode {
             eprintln!("minerva-server: {e}");
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stop_of_long_chars_is_held_back_by_whole_chars() {
+        let stops = ["\u{65e5}\u{672c}".to_owned(), "\n\nUser".to_owned()];
+        assert_eq!(partial_stop("abc", &stops), 0);
+        assert_eq!(partial_stop("abc\u{65e5}", &stops), 3);
+        assert_eq!(partial_stop("abc\n\nUs", &stops), 4);
+        assert_eq!(partial_stop("abc\n", &stops), 1);
+        // A whole stop is the caller's to find; here it only ends in no shorter start of one.
+        assert_eq!(partial_stop("\u{65e5}\u{672c}", &stops), 0);
+        assert_eq!(partial_stop("", &stops), 0);
     }
 }
