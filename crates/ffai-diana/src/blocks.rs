@@ -324,8 +324,11 @@ impl ConvAct {
 
     /// [`forward_residual`](Self::forward_residual) with the result written
     /// into channels `[c0, c0 + c_out)` of `dst`, a `(1, C, h, w)`
-    /// concatenation buffer that `x` may be another part of. The caller has
-    /// checked [`residual_goes_into`](Self::residual_goes_into).
+    /// concatenation buffer. For a 3x3, `x` may be another part of `dst`: it is
+    /// read before `dst` is written. A 1x1 needs `x` in storage of its own: the
+    /// product takes the write lock of `dst` and then the read lock of `x`, and
+    /// with one storage behind both it waits for itself. The caller has checked
+    /// [`residual_goes_into`](Self::residual_goes_into).
     pub(crate) fn forward_residual_into(&self, x: &Tensor, res: Residual, dst: &Tensor, c0: usize) -> Result<()> {
         let Some(bias) = &self.bias_v else {
             candle_core::bail!("forward_residual_into: a convolution without bias");
