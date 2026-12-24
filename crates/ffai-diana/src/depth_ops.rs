@@ -123,8 +123,128 @@ pub fn convtranspose2x(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Re
         None => vec![0f32; c_out],
     };
     let (oh, ow) = (h * 2, w * 2);
-    let out = convtranspose2x_rows(&xs, &ws, &bs, (n, c_in, c_out, h, w));
-    Tensor::from_vec(out, (n, c_out, oh, ow), x.device())
+    let dims = (n, c_in, c_out, h, w);
+    #[cfg(target_arch = "x86_64")]
+    if crate::silu::avx2_enabled() {
+        // SAFETY: `avx2_enabled()` verified AVX2 at runtime.
+        #[allow(unsafe_code)]
+        let out = unsafe { convtranspose2x_tiles(&xs, &ws, &bs, dims) };
+        return Tensor::from_vec(out, (n, c_out, oh, ow), x.device());
+    }
+    Tensor::from_vec(convtranspose2x_rows(&xs, &ws, &bs, dims), (n, c_out, oh, ow), x.device())
+}
+
+/// Input columns in one tile of [`convtranspose2x_tiles`].
+#[cfg(target_arch = "x86_64")]
+const TILE: usize = 16;
+
+/// [`convtranspose2x_rows`] in tiles of [`TILE`] input columns, whose four
+/// times two accumulator registers never leave the CPU while the input
+/// channels pass.
+///
+/// The input rows of a tile are packed side by side first: every output
+/// channel reads them, and in the tensor they lie one whole plane apart. A
+/// last tile that would run over the row starts early instead; the columns it
+/// repeats get the same values again. Each element is `bias + sum_ic in[ic] *
+/// w[ic]`, `ic` ascending, a multiply and an add that each round, as in the
+/// row form.
+///
+/// aarch64 and wasm32 keep the row form, which vectorizes from source.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn convtranspose2x_tiles(
+    xs: &[f32],
+    ws: &[f32],
+    bs: &[f32],
+    (n, c_in, c_out, h, w): (usize, usize, usize, usize, usize),
+) -> Vec<f32> {
+    let (hw, ow) = (h * w, w * 2);
+    let mut out = vec![0f32; n * c_out * hw * 4];
+    if out.is_empty() {
+        return out;
+    }
+    // The kernels of one output channel next to each other, in the order the
+    // tile reads them.
+    let ws = &ws[..c_in * c_out * 4];
+    let mut taps = Vec::with_capacity(c_in * c_out);
+    for oc in 0..c_out {
+        taps.extend((0..c_in).map(|ic| {
+            let k = &ws[(ic * c_out + oc) * 4..][..4];
+            [k[0], k[1], k[2], k[3]]
+        }));
+    }
+    let mut panel = vec![[0f32; TILE]; c_in];
+    for (b, dst) in out.chunks_exact_mut(c_out * hw * 4).enumerate() {
+        let planes = &xs[b * c_in * hw..][..c_in * hw];
+        for y in 0..h {
+            for x in (0..w).step_by(TILE) {
+                let x = x.min(w.saturating_sub(TILE));
+                for (ic, p) in panel.iter_mut().enumerate() {
+                    let row = &planes[ic * hw + y * w..][..w];
+                    match row[x..].first_chunk() {
+                        Some(whole) => *p = *whole,
+                        // Narrower than a tile: the zeros behind it are not read back.
+                        None => p[..w].copy_from_slice(row),
+                    }
+                }
+                for oc in 0..c_out {
+                    let (top, bottom) = dst[oc * hw * 4 + 2 * y * ow..][..2 * ow].split_at_mut(ow);
+                    let (top, bottom) = (&mut top[2 * x..], &mut bottom[2 * x..]);
+                    let k = &taps[oc * c_in..][..c_in];
+                    if let (Some(top), Some(bottom)) = (top.first_chunk_mut(), bottom.first_chunk_mut()) {
+                        tile_avx2(&panel, k, bs[oc], top, bottom);
+                    } else {
+                        let (mut t, mut u) = ([0f32; 2 * TILE], [0f32; 2 * TILE]);
+                        tile_avx2(&panel, k, bs[oc], &mut t, &mut u);
+                        top.copy_from_slice(&t[..ow]);
+                        bottom.copy_from_slice(&u[..ow]);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// One tile of one output channel: `TILE` columns of all the input channels
+/// in `panel`, their kernels in `taps`, and the two output rows.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+fn tile_avx2(panel: &[[f32; TILE]], taps: &[[f32; 4]], bias: f32, top: &mut [f32; 2 * TILE], bottom: &mut [f32; 2 * TILE]) {
+    #[allow(clippy::wildcard_imports)]
+    use std::arch::x86_64::*;
+
+    let start = _mm256_set1_ps(bias);
+    let (mut a0, mut a1, mut a2, mut a3) = ([start; 2], [start; 2], [start; 2], [start; 2]);
+    for (p, k) in panel.iter().zip(taps) {
+        // SAFETY: the two loads cover the 16 floats of `p`.
+        let v = unsafe { [_mm256_loadu_ps(p.as_ptr()), _mm256_loadu_ps(p.as_ptr().add(8))] };
+        let add = |a: &mut [__m256; 2], k: f32| {
+            let k = _mm256_set1_ps(k);
+            a[0] = _mm256_add_ps(a[0], _mm256_mul_ps(v[0], k));
+            a[1] = _mm256_add_ps(a[1], _mm256_mul_ps(v[1], k));
+        };
+        add(&mut a0, k[0]);
+        add(&mut a1, k[1]);
+        add(&mut a2, k[2]);
+        add(&mut a3, k[3]);
+    }
+    // `dst = [a[0], b[0], a[1], b[1], ..]`: the unpacks pair within each half
+    // of a register, the permutes put the halves in order.
+    let interleave = |dst: &mut [f32; 2 * TILE], a: [__m256; 2], b: [__m256; 2]| {
+        for i in 0..2 {
+            let (lo, hi) = (_mm256_unpacklo_ps(a[i], b[i]), _mm256_unpackhi_ps(a[i], b[i]));
+            // SAFETY: `i < 2`, so the two stores end at `16 * i + 16 <= 32`,
+            // the length of `dst`.
+            unsafe {
+                _mm256_storeu_ps(dst.as_mut_ptr().add(16 * i), _mm256_permute2f128_ps::<0x20>(lo, hi));
+                _mm256_storeu_ps(dst.as_mut_ptr().add(16 * i + 8), _mm256_permute2f128_ps::<0x31>(lo, hi));
+            }
+        }
+    };
+    interleave(top, a0, a1);
+    interleave(bottom, a2, a3);
 }
 
 /// [`convtranspose2x`] over plain slices, whole rows at a time.
@@ -360,18 +480,29 @@ mod tests {
     /// a vector remainder.
     #[test]
     fn rows_match_the_per_pixel_form() {
-        for &(n, c_in, c_out, h, w) in
-            &[(1, 16, 16, 7, 10), (1, 5, 3, 3, 1), (2, 3, 4, 2, 13), (1, 1, 1, 1, 1), (1, 32, 8, 4, 40), (1, 7, 2, 5, 19)]
-        {
+        for &(n, c_in, c_out, h, w) in &[
+            (1, 16, 16, 7, 10),
+            (1, 5, 3, 3, 1),
+            (2, 3, 4, 2, 13),
+            (1, 1, 1, 1, 1),
+            (1, 32, 8, 4, 40),
+            (1, 7, 2, 5, 19),
+            (2, 4, 3, 2, 16),
+            (1, 3, 5, 3, 17),
+        ] {
             let xs = noise(n * c_in * h * w, 7);
             let ws = noise(c_in * c_out * 4, 11);
             let bs = noise(c_out, 13);
             let dims = (n, c_in, c_out, h, w);
-            assert_same_bits(
-                &convtranspose2x_rows(&xs, &ws, &bs, dims),
-                &convtranspose2x_scalar(&xs, &ws, &bs, dims),
-                &format!("{dims:?}"),
-            );
+            let want = convtranspose2x_scalar(&xs, &ws, &bs, dims);
+            assert_same_bits(&convtranspose2x_rows(&xs, &ws, &bs, dims), &want, &format!("rows {dims:?}"));
+            #[cfg(target_arch = "x86_64")]
+            if crate::silu_avx2::available() {
+                // SAFETY: AVX2 checked above.
+                #[allow(unsafe_code)]
+                let got = unsafe { convtranspose2x_tiles(&xs, &ws, &bs, dims) };
+                assert_same_bits(&got, &want, &format!("tiles {dims:?}"));
+            }
         }
     }
 }
