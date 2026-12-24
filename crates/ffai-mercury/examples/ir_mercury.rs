@@ -60,11 +60,13 @@ const LONG_CLIP: &str = "2094-142345-0009.wav";
 
 // ---- the toggled regions ----------------------------------------------------
 
+#[must_use]
 #[inline(never)]
 pub fn ir_region_asr(engine: &WhisperCandle, audio: &AudioBuffer, opts: &AsrOptions) -> Transcript {
     engine.transcribe(audio, opts).expect("transcribe")
 }
 
+#[must_use]
 #[inline(never)]
 pub fn ir_region_tts(
     g2p: &Phonemizer,
@@ -77,6 +79,7 @@ pub fn ir_region_tts(
     vits.synthesize_ids(&ids, opts).expect("synthesize")
 }
 
+#[must_use]
 #[inline(never)]
 pub fn ir_region_diarize(
     d: &Diarizer,
@@ -86,6 +89,7 @@ pub fn ir_region_diarize(
     d.diarize(samples, regions, 0.80, None)
 }
 
+#[must_use]
 #[inline(never)]
 pub fn ir_region_align(
     a: &Aligner,
@@ -95,11 +99,13 @@ pub fn ir_region_align(
     a.align_segments(samples, segments).expect("align")
 }
 
+#[must_use]
 #[inline(never)]
 pub fn ir_region_mel(m: &MelSpectrogram, samples: &[f32]) -> MelChunk {
     m.compute_window(samples, N_SAMPLES)
 }
 
+#[must_use]
 #[inline(never)]
 pub fn ir_region_vad(samples: &[f32]) -> (Vec<TimedSegment<()>>, Vec<VadWindow>) {
     let regions = vad::detect(samples, 0.5);
@@ -107,11 +113,13 @@ pub fn ir_region_vad(samples: &[f32]) -> (Vec<TimedSegment<()>>, Vec<VadWindow>)
     (regions, windows)
 }
 
+#[must_use]
 #[inline(never)]
 pub fn ir_region_cluster(embeddings: &[Vec<f32>]) -> Vec<usize> {
     diarize::cluster(embeddings, 0.80, None)
 }
 
+#[must_use]
 #[inline(never)]
 pub fn ir_region_phon(g2p: &Phonemizer, vits: &Vits, sentences: &[String]) -> Vec<Vec<i64>> {
     let mut out = Vec::with_capacity(sentences.len());
@@ -122,11 +130,13 @@ pub fn ir_region_phon(g2p: &Phonemizer, vits: &Vits, sentences: &[String]) -> Ve
     out
 }
 
+#[must_use]
 #[inline(never)]
 pub fn ir_region_lex(path: &Path) -> Lexicon {
     Lexicon::load(path).expect("lexicon")
 }
 
+#[must_use]
 #[inline(never)]
 pub fn ir_region_voice(onnx: &Path, config: &Path) -> Vits {
     Vits::load_onnx(onnx, config).expect("voice")

@@ -603,10 +603,10 @@ mod tests {
             for a in 0..n {
                 for b in a + 1..n {
                     let mut d = (next() % steps) as f32 / steps as f32 * 2.0;
-                    if round % 6 == 0 && next() % 9 == 0 {
+                    if round.is_multiple_of(6) && next().is_multiple_of(9) {
                         d = f32::NAN;
                     }
-                    if round % 12 == 0 && (a, b) == (0, 1) {
+                    if round.is_multiple_of(12) && (a, b) == (0, 1) {
                         d = f32::NAN;
                     }
                     dist[a * n + b] = d;

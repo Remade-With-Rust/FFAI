@@ -1566,7 +1566,8 @@ mod tests {
             leaky_inplace(&mut inplace, slope);
             for (i, w) in want.iter().enumerate() {
                 // `-0.0` and `0.0` are one value here: which of them min / max
-                // of two zeros gives is not specified.
+                // of two zeros gives is not specified. Hence the float compare.
+                #[allow(clippy::float_cmp)]
                 let same = |a: f32| a == *w || a.to_bits() == w.to_bits();
                 assert!(same(into[i]), "into, x = {}: {} against {w}", x[i], into[i]);
                 assert!(
@@ -1648,7 +1649,8 @@ mod tests {
                             .checked_sub(1)
                             .filter(|&at| at < t)
                             .map_or(0.0, |at| x[ci * t + at]);
-                        assert_eq!(col[(ci * 3 + j) * t + i], want, "c{ci} j{j} i{i}");
+                        let got = col[(ci * 3 + j) * t + i];
+                        assert_eq!(got.to_bits(), want.to_bits(), "c{ci} j{j} i{i}");
                     }
                 }
             }

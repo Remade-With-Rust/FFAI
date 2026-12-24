@@ -413,7 +413,7 @@ mod tests {
             }
         }
         x.extend([65_519.9, 65_520.0, -1e30, 1e-42, -0.0, f32::INFINITY]);
-        while x.len() % 8 == 0 {
+        while x.len().is_multiple_of(8) {
             x.push(0.1);
         }
         let want: Vec<u16> = x

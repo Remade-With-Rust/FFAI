@@ -77,7 +77,7 @@ mod tests {
         for n in 0..60_000usize {
             let (mut v, mut word) = (n, String::new());
             for _ in 0..n % 21 {
-                word.push(char::from(b'a' + (v % 5) as u8));
+                word.push(char::from(b"abcde"[v % 5]));
                 v = v / 5 + n % 7;
             }
             words.insert(word);

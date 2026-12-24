@@ -96,12 +96,12 @@ mod tests {
         assert_eq!(buf, vec![1.5; 5]);
         let at = buf.as_ptr();
         refill_f32(&mut buf, 5, |d| {
-            assert_eq!(d, [1.5; 5]);
+            assert_eq!(d.to_vec(), vec![1.5; 5]);
             d.fill(-2.0);
         });
         assert_eq!((buf.as_ptr(), &buf), (at, &vec![-2.0; 5]));
         refill_f32(&mut buf, 3, |d| d.copy_from_slice(&[1.0, 2.0, 3.0]));
-        assert_eq!(buf, [1.0, 2.0, 3.0]);
+        assert_eq!(buf, vec![1.0, 2.0, 3.0]);
     }
 
     #[test]

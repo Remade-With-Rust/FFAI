@@ -395,7 +395,8 @@ mod tests {
     #[test]
     fn square_sums_matches_scalar() {
         let samples: Vec<f32> = (0..N_FFT + 40 * HOP_LENGTH)
-            .map(|i| ((i * i) as f32 * 0.013).sin() * 10f32.powi((i % 7) as i32 - 5))
+            .zip((-5..=1).cycle())
+            .map(|(i, level)| ((i * i) as f32 * 0.013).sin() * 10f32.powi(level))
             .collect();
         for frames in [1usize, 2, 7, 8, 9, 16, 23, 41] {
             let samples = &samples[..N_FFT + (frames - 1) * HOP_LENGTH];
