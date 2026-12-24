@@ -64,6 +64,7 @@ pub mod par;
 pub mod suppress;
 pub mod svtr;
 mod columns;
+mod pool;
 mod uninit;
 pub mod words;
 pub mod mobiledet;

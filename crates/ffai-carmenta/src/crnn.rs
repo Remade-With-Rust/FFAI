@@ -217,17 +217,15 @@ impl Crnn {
 
     /// (1, 1, 64, W) normalized crop -> per-timestep logits (T, `num_class`).
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        use crate::pool::max_pool;
         let t0 = crate::profile::Clock::start();
-        let x = crate::conv3x3::apply(x, &self.convs[0])?.relu()?.max_pool2d_with_stride(2, 2)?;
-        let x = crate::conv3x3::apply(&x, &self.convs[1])?.relu()?.max_pool2d_with_stride(2, 2)?;
+        let x = max_pool(&crate::conv3x3::apply(x, &self.convs[0])?.relu()?, (2, 2), (2, 2))?;
+        let x = max_pool(&crate::conv3x3::apply(&x, &self.convs[1])?.relu()?, (2, 2), (2, 2))?;
         let x = crate::conv3x3::apply(&x, &self.convs[2])?.relu()?;
-        let x = crate::conv3x3::apply(&x, &self.convs[3])?.relu()?.max_pool2d_with_stride((2, 1), (2, 1))?;
+        let x = max_pool(&crate::conv3x3::apply(&x, &self.convs[3])?.relu()?, (2, 1), (2, 1))?;
         let x = self.bns[0].forward_t(&crate::conv3x3::apply(&x, &self.convs[4])?, false)?.relu()?;
-        let x = self
-            .bns[1]
-            .forward_t(&crate::conv3x3::apply(&x, &self.convs[5])?, false)?
-            .relu()?
-            .max_pool2d_with_stride((2, 1), (2, 1))?;
+        let x = self.bns[1].forward_t(&crate::conv3x3::apply(&x, &self.convs[5])?, false)?.relu()?;
+        let x = max_pool(&x, (2, 1), (2, 1))?;
         let x = crate::columns::apply(&x, &self.convs[6])?.relu()?; // (1, 256, H', W')
 
         // AdaptiveAvgPool2d((None, 1)) after permute(0,3,1,2) == mean over

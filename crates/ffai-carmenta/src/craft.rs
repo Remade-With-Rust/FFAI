@@ -76,7 +76,7 @@ fn det_conv(x: &Tensor, conv: &Conv2d) -> Result<Tensor> {
 }
 
 fn max_pool2(x: &Tensor) -> Result<Tensor> {
-    x.max_pool2d_with_stride(2, 2)
+    crate::pool::max_pool(x, (2, 2), (2, 2))
 }
 
 /// `double_conv`: 1x1 (in+mid)->mid + BN + `ReLU`, 3x3 mid->out + BN + `ReLU`.
@@ -187,7 +187,7 @@ impl Craft {
         // slice5: maxpool 3x3 s1 p1 (zero-pad legal: input is a BN output fed
         // straight to pooling in the original too — values may be negative,
         // so pad with the tensor's own replicated edge instead of zeros).
-        let x = pad_same_2d(&relu5_3)?.max_pool2d_with_stride(3, 1)?;
+        let x = crate::pool::max_pool(&pad_same_2d(&relu5_3)?, (3, 3), (1, 1))?;
         let x = crate::columns::apply(&x, &self.conv6)?;
         let fc7 = self.conv7.forward(&x)?;
 
