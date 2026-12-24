@@ -911,6 +911,19 @@ edge EH1 JH\n";
         assert!(known.forms.is_none() && known.phones.is_some());
     }
 
+    /// `it’s` as word processors write it: one word, not `it` and the letter s.
+    #[test]
+    fn a_typographic_apostrophe_does_not_split_the_word() {
+        let p = phonemizer();
+        let plain = p.phonemize("it's a small 'canoe'").unwrap();
+        assert!(plain.starts_with("ɪts "), "{plain}");
+        assert_eq!(
+            p.phonemize("it\u{2019}s a small \u{2018}canoe\u{2019}")
+                .unwrap(),
+            plain
+        );
+    }
+
     #[test]
     fn oov_words_produce_something_speakable_not_an_error() {
         let p = phonemizer();

@@ -6,8 +6,9 @@
 //! extends this stage; the Harvard corpus contains no digits at all, so
 //! nothing here is corpus-tuned).
 
-/// Expand digit runs into words, leaving everything else untouched.
-/// `"route 66"` → `"route sixty six"`.
+/// Expand digit runs into words and write typographic apostrophes as the one the
+/// word tables are spelled with, leaving everything else untouched.
+/// `"route 66"` → `"route sixty six"`, `"don’t"` → `"don't"`.
 #[must_use]
 pub fn normalize(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -54,11 +55,21 @@ pub fn normalize(text: &str) -> String {
                 }
                 out.pop();
             }
+        } else if is_apostrophe(c) {
+            out.push('\'');
         } else {
             out.push(c);
         }
     }
     out
+}
+
+/// The characters text arrives with where a keyboard has one: the typographic
+/// apostrophe (also a closing quote), its opening partner and the modifier
+/// letter. As a quote around a word the mark is dropped by the tokenizer, as `'`
+/// always was.
+const fn is_apostrophe(c: char) -> bool {
+    matches!(c, '\u{2018}' | '\u{2019}' | '\u{02bc}')
 }
 
 // Every `n as usize` below is bounded by the `match` arm that guards it -
@@ -132,5 +143,11 @@ mod tests {
         assert_eq!(normalize("2026 items"), "two thousand twenty six items");
         assert_eq!(normalize("103"), "one hundred three");
         assert_eq!(normalize("no digits here."), "no digits here.");
+    }
+
+    #[test]
+    fn typographic_apostrophes_become_the_plain_one() {
+        assert_eq!(normalize("don\u{2019}t"), "don't");
+        assert_eq!(normalize("\u{2018}it\u{02bc}s\u{2019}"), "'it's'");
     }
 }
