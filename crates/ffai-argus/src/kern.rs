@@ -621,12 +621,12 @@ pub mod tests {
         for (rows, ins, outs) in [(163, 200, 96), (1, 700, 1000)] {
             let (x, w) = (noise(rows * ins, 11), noise(outs * ins, 13));
             let p = Panels::new(&w, outs, ins);
-            let shared = p.mul(&x);
-            let mut alone = vec![0f32; rows * outs];
-            let one = rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a pool");
-            one.install(|| alone.copy_from_slice(&p.mul(&x)));
-            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-            assert_eq!(bits(&shared), bits(&alone), "{rows}x{ins} by {outs}");
+            assert!(rows * ins * outs >= SERIAL_BELOW, "{rows}x{ins} by {outs} is never shared out");
+            let alone = in_pool(1, || p.mul(&x));
+            for threads in [2, 5, 7] {
+                let shared = in_pool(threads, || p.mul(&x));
+                assert_eq!(bits(&shared), bits(&alone), "{rows}x{ins} by {outs}, {threads} threads");
+            }
         }
     }
 }
