@@ -210,3 +210,82 @@ pool for depth), bug 5 (weight caches never emptied).
 
 Left for the next round, in the critic's order: v02c, v08c, v08b, v05a, v01a, v02b, v03b, v15a, v15b, v04b, v06a, v03a, v09c, v01c, v13b, v14c, v11a, v10b,
 v06d, v02d, v07b, v05b, v09b, v06e, v01d. Dropped by the critic: v04c, v05d, v06b, v12b, v13c, v14b.
+
+## Round 2: queued, not counted
+
+**Status: queued, not counted.** No count and no test result existed when this was written, for round 1 or round 2. Every commit type-checks (x86_64 with
+tests and examples; new kernels also for aarch64 and wasm32). All figures are estimates from reading the code, made without a new census, so the order of the
+candidates rests on the old one.
+
+### Repairs after the review of round 1
+
+- The per-pixel letterbox test (v12a) runs the serial arm as well as the shared one.
+- `forward_residual_into` (v02a) says that its input needs storage of its own for a 1x1 convolution too.
+- v12c and v12a are one mechanism, weights that are zero, and count as **one** V12 win: the sum of the two deltas.
+- The mechanism names the vein, so two rows of the round 1 table move: **v07a counts under V06** (lengths checked once, three pointers) and **v11b under V04**
+  (a table of columns). The labels in the counting rig stay as they are.
+- To see a test fail, the fix of the dropped residual is taken back on a branch of its own with its test kept: `residual_is_never_dropped` has to fail there.
+
+### Built
+
+| id | vein | what changed | estimate | same bits held by the test |
+|---|---|---|---|---|
+| v08c | V08 vector width | transposed convolution in tiles of 16 columns, eight accumulators in registers (takes v14b in) | depth -200 M | `rows_match_the_per_pixel_form` |
+| v08b | V08 vector width | the live gate compares 32 pixels at a time | live -70 M | `changed_pixels_matches_scalar` |
+| v05a | V05 one walk, not several | the depth upsample interpolates each source row once | depth -11 M | `bilinear_matches_the_per_pixel_form` |
+| v01a | V01 zero fill | softmax and both depth upsamples into uninitialised memory | detect -1.25 M, depth more | the tests of the three kernels |
+| v02b | V02 copies and layout passes | the head's levels are decoded where they lie | detect -1.5 M | `decode_levels_matches_the_joined_form` |
+| v10b | V10 transcendentals | the exponent bias rides on the rounding constant, in SiLU and softmax | detect -1.3 M, depth more | `is_bit_identical_to_the_scalar_kernel_over_a_dense_sweep`, `exp_row_avx2_matches_scalar` |
+| v14c | V14 loads, tiles and layout | both passes of a Winograd tile in registers, no scratch rows | detect -3 M, depth more | `transforms_match_scalar` |
+| v07c | V07 frame economics | the input split takes a plane per call, not a row | detect -1 to -2.8 M | `transforms_match_scalar` |
+| v11a | V11 number conversions | letterbox bytes to floats eight at a time, neighbours and 3:1 | detect -3 M, detect_hd -2.8 M | `read_bytes_avx2_matches_scalar`, `letterbox_matches_the_per_pixel_formula` |
+| v09b | V09 reductions | the row maximum of the softmax in lanes | detect -0.8 M | `row_max_avx2_matches_scalar` |
+| v03b | V03 per-call allocation | tracker lists allocated once at their bound | track -0.8 M | the tracker tests, the track anchors |
+| v15b | V15 control plane | matched tracks filtered out once, not once per match | track -0.3 M | the tracker tests, the track anchors |
+| v13b | V13 phantom work | three list copies a frame that nobody read again | track -0.2 M | the tracker tests, the track anchors |
+| v12d | V12 zero hero | masked cross-class pairs get no overlap computed (v01c of the map) | track -0.4 M | `gate_on_demand_matches_the_full_gate_matrix` |
+| v07b | V07 frame economics | the match update inlined, its never-taken arm cold | track -0.05 M | the tracker tests, the track anchors |
+
+Order matters for the counts: v14c and v07c sit on v06c and v08a, v01a on v08c, v11a on v12a, v13b on v15b.
+
+The tracker has no scalar twin to compare with: v03b, v15b, v13b and v07b rest on the anchors of `track` and `track04` (1,650 frames, every box hashed).
+
+### Vein coverage
+
+"One" means one mechanism on the chain, not one counted win.
+
+| vein | on the chain | note |
+|---|---|---|
+| V01 | v01b, v01a | |
+| V02 | v02a, v02b | |
+| V03 | v03c, v03b | |
+| V04 | v04a, v11b | |
+| V05 | v05c, v05a | |
+| V06 | v06c, v07a | |
+| V07 | v07c, v07b | v07b is close to the 20,000 Ir floor in `track` |
+| V08 | v08a, v08c, v08b | |
+| V09 | v09a, v09b | v09b is close to the 0.1 % floor |
+| V10 | v10a, v10b | |
+| V11 | v11a | **one**, see below |
+| V12 | v12c with v12a, v12d | |
+| V13 | v13a, v13b | |
+| V14 | v14a, v14c | |
+| V15 | v15c, v15b | |
+
+V11 has no second candidate worth a commit. Letterbox rows with real fractions still convert through the table, but no mode has such a frame (scale 1 and exact 3:1), so a
+kernel there could not be counted. The other conversions are a few hundred per image: positions of the surviving anchors, sample rows, source rows of the depth map.
+
+### Fixed after the wins
+
+Bug 1, the forbidden cost: it is now `2^20` and the solver's potentials are `f64`. `forbidden_pairs_do_not_spoil_the_rest_of_the_matching` compares small problems of up
+to three classes with every possible matching. **This moves the anchors of `track` and `track04`** where classes mix, and costs the solver a conversion per cell. A
+second branch takes the fix back and keeps the test.
+
+### Still open
+
+- Bug 2 (class filter after the limit) waits for a decision.
+- Bug 4 (depth without the latency pool): not visible in the output or in an instruction count of the serial path, and a test needs the depth weights. It wants the clock.
+- Bug 5 (weight caches never emptied): they are keyed by tensor, and an engine that goes away does not say which keys were its own. It needs an owner for the caches.
+- New: a cost of infinity. When a row can reach no free column the solver stops and still walks its path back, which takes the match from a row that had one. The
+  tracker never passes infinity; a caller of `assign` can.
+- Not built: v02c, v15a, v04b, v06a, v03a, v09c, v02d, v06d, v06e, v01d, v05b.
