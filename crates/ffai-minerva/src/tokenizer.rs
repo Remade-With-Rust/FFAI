@@ -395,11 +395,20 @@ impl StreamDecoder {
     /// Add `id`'s bytes; return the text that is now complete.
     pub fn push(&mut self, t: &Tokenizer, id: u32) -> String {
         self.pending.extend_from_slice(t.token_bytes(id));
-        let valid = match std::str::from_utf8(&self.pending) {
-            Ok(_) => self.pending.len(),
-            Err(e) if e.error_len().is_none() => e.valid_up_to(),
-            // Bytes that can never become valid: emit them (as U+FFFD) rather than hold forever.
-            Err(_) => self.pending.len(),
+        // Only an incomplete char at the very end is held. Bytes before it that can never become
+        // valid are emitted (as U+FFFD) rather than held for ever.
+        let mut at = 0;
+        let valid = loop {
+            match std::str::from_utf8(&self.pending[at..]) {
+                Ok(rest) => break at + rest.len(),
+                Err(e) => {
+                    at += e.valid_up_to();
+                    match e.error_len() {
+                        Some(bad) => at += bad,
+                        None => break at,
+                    }
+                }
+            }
         };
         let out = String::from_utf8_lossy(&self.pending[..valid]).into_owned();
         self.pending.drain(..valid);
@@ -778,6 +787,24 @@ mod tests {
             assert_eq!(t.encode(&s, false), want, "{s:?}");
             assert_eq!(t.encode(&s, true)[..], [&[7], &want[..]].concat(), "{s:?}");
             assert_eq!(t.decode(&want), s);
+        }
+    }
+
+    /// Streamed text is the decoded text, whatever bytes the tokens cut it into: every four
+    /// bytes from a set of lead, continuation, invalid and plain ones, a byte a token.
+    #[test]
+    fn a_stream_of_any_bytes_joins_to_the_decoded_text() {
+        let t = tiny_tokenizer();
+        let set = [b'a', 0xc3, 0xa9, 0xe2, 0x82, 0xac, 0xf0, 0x9f, 0xff];
+        for n in 0..set.len().pow(4) {
+            // The first 256 ids are the bytes themselves.
+            let ids: Vec<u32> = (0..4u32)
+                .map(|i| u32::from(set[n / set.len().pow(i) % set.len()]))
+                .collect();
+            let mut d = StreamDecoder::new();
+            let mut joined: String = ids.iter().map(|&i| d.push(&t, i)).collect();
+            joined.push_str(&d.finish());
+            assert_eq!(joined, t.decode(&ids), "{ids:x?}");
         }
     }
 
