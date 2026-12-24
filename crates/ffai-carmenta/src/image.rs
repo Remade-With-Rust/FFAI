@@ -66,20 +66,145 @@ pub fn resize_bilinear(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize) 
 }
 
 /// Where each output column of a bilinear resize from `sw` to `dw` columns
-/// reads: the left source column, the right one, and the fraction between.
+/// reads: the left of its two neighbouring source columns, and the fraction
+/// between them.
 ///
 /// It depends on the column alone, so one table serves every row and channel.
-fn bilinear_columns(sw: usize, dw: usize) -> Vec<(usize, usize, f32)> {
+fn bilinear_columns(sw: usize, dw: usize) -> (Vec<u32>, Vec<f32>) {
     let sx = sw as f32 / dw as f32;
     (0..dw)
         .map(|ox| {
             let fx = ((ox as f32 + 0.5) * sx - 0.5).max(0.0);
             let (fx_i, wx) = ffai_core::fastmath::floor_frac_nonneg(fx);
-            let x0 = (fx_i as usize).min(sw - 1);
-            let x1 = (x0 + 1).min(sw - 1);
-            (x0, x1, wx)
+            (fx_i.min(sw as u32 - 1), wx)
         })
-        .collect()
+        .unzip()
+}
+
+/// One channel of an interleaved `u8` row as `f32`, with its last value
+/// repeated once behind it: `out` is one longer than the row has pixels.
+///
+/// The repeat is the edge rule of the resize. The right neighbour of the last
+/// column is that column itself, and with the copy in place it is simply the
+/// next element, as it is for every other column.
+fn widen_channel(src: &[u8], bpp: usize, c: usize, out: &mut [f32]) {
+    let n = out.len() - 1;
+    debug_assert_eq!(src.len(), n * bpp);
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+    let mut done = 0;
+    #[cfg(target_arch = "x86_64")]
+    if (1..=4).contains(&bpp) && c < bpp && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was just detected.
+        #[allow(unsafe_code)]
+        unsafe {
+            done = widen_channel_avx2(src, bpp, c, out);
+        }
+    }
+    for (o, p) in out[done..n].iter_mut().zip(src[done * bpp..].chunks_exact(bpp)) {
+        *o = f32::from(p[c]);
+    }
+    out[n] = out[n - 1];
+}
+
+/// Eight pixels a step while whole 16-byte loads fit; returns how many pixels
+/// were written. A byte shuffle picks the channel out of four pixels and
+/// zero-extends it in the same instruction. `u8 -> f32` is exact.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+fn widen_channel_avx2(src: &[u8], bpp: usize, c: usize, out: &mut [f32]) -> usize {
+    use std::arch::x86_64::*;
+    assert!((1..=4).contains(&bpp) && c < bpp);
+    let pick: [i8; 16] =
+        std::array::from_fn(|i| if i % 4 == 0 { (c + i / 4 * bpp) as i8 } else { -1 });
+    // SAFETY: `pick` is sixteen bytes.
+    let pick = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(pick.as_ptr().cast()) });
+    let mut i = 0;
+    while i + 8 <= out.len() && (i + 4) * bpp + 16 <= src.len() {
+        // SAFETY: the loop condition bounds the second, higher load by the end
+        // of `src` and the store by the end of `out`.
+        unsafe {
+            let p = src.as_ptr().add(i * bpp);
+            let px = _mm256_inserti128_si256::<1>(
+                _mm256_castsi128_si256(_mm_loadu_si128(p.cast())),
+                _mm_loadu_si128(p.add(4 * bpp).cast()),
+            );
+            let v = _mm256_cvtepi32_ps(_mm256_shuffle_epi8(px, pick));
+            _mm256_storeu_ps(out.as_mut_ptr().add(i), v);
+        }
+        i += 8;
+    }
+    i
+}
+
+/// One output row of a bilinear resize from its two source rows, each padded
+/// by [`widen_channel`]'s repeat. The scalar form, and the oracle of the lanes.
+fn bilinear_row(row0: &[f32], row1: &[f32], left: &[u32], wx: &[f32], wy: f32, out: &mut [f32]) {
+    for ((d, &x), &wx) in out.iter_mut().zip(left).zip(wx) {
+        let x = x as usize;
+        let top = row0[x] * (1.0 - wx) + row0[x + 1] * wx;
+        let bot = row1[x] * (1.0 - wx) + row1[x + 1] * wx;
+        *d = top * (1.0 - wy) + bot * wy;
+    }
+}
+
+/// [`bilinear_row`] eight columns a step; returns how many it wrote.
+///
+/// The two neighbours of a column are adjacent, so one 8-byte load fetches
+/// both and a shuffle sorts the lefts from the rights: eight loads a row, and
+/// no gather, which would take four and is slow on several cores. Products
+/// and sums are the scalar ones, unfused, in the same order: the same bits.
+/// aarch64 and wasm32 keep the scalar row.
+///
+/// # Safety
+/// The CPU must support AVX2, and every entry of `left` must be below the last
+/// index of both rows. (`left`, `wx` and `out` may have any lengths.)
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+unsafe fn bilinear_row_avx2(
+    row0: &[f32],
+    row1: &[f32],
+    left: &[u32],
+    wx: &[f32],
+    wy: f32,
+    out: &mut [f32],
+) -> usize {
+    use std::arch::x86_64::*;
+    let one = _mm256_set1_ps(1.0);
+    let (vwy, vwy1) = (_mm256_set1_ps(wy), _mm256_set1_ps(1.0 - wy));
+    // `(left values, right values)` of the eight columns `x`.
+    let neighbours = |row: &[f32], x: &[u32; 8]| {
+        let two = |i: usize| {
+            // SAFETY: the caller's contract puts every entry of `left` below
+            // the row's last index, so element `x` and the one after it are
+            // both inside.
+            let at = |i: usize| unsafe {
+                row.as_ptr().add(x[i] as usize).cast::<f64>().read_unaligned()
+            };
+            _mm_castpd_ps(_mm_set_pd(at(i + 1), at(i)))
+        };
+        let (a, b) = (_mm256_set_m128(two(4), two(0)), _mm256_set_m128(two(6), two(2)));
+        (_mm256_shuffle_ps::<0b10_00_10_00>(a, b), _mm256_shuffle_ps::<0b11_01_11_01>(a, b))
+    };
+    let mut done = 0;
+    let blocks = left.as_chunks::<8>().0.iter().zip(wx.as_chunks::<8>().0);
+    for ((x, wx), out) in blocks.zip(out.as_chunks_mut::<8>().0) {
+        debug_assert!(x.iter().all(|&x| (x as usize) + 1 < row0.len().min(row1.len())));
+        // SAFETY: `wx` is eight floats.
+        let w = unsafe { _mm256_loadu_ps(wx.as_ptr()) };
+        let w1 = _mm256_sub_ps(one, w);
+        let mix = |row: &[f32]| {
+            let (l, r) = neighbours(row, x);
+            _mm256_add_ps(_mm256_mul_ps(l, w1), _mm256_mul_ps(r, w))
+        };
+        let (top, bot) = (mix(row0), mix(row1));
+        let v = _mm256_add_ps(_mm256_mul_ps(top, vwy1), _mm256_mul_ps(bot, vwy));
+        // SAFETY: `out` is eight floats.
+        unsafe { _mm256_storeu_ps(out.as_mut_ptr(), v) };
+        done += 8;
+    }
+    done
 }
 
 /// Bilinear resize that samples ONE CHANNEL of an interleaved `u8` image
@@ -88,7 +213,7 @@ fn bilinear_columns(sw: usize, dw: usize) -> Vec<(usize, usize, f32)> {
 /// Arithmetically identical to `resize_bilinear(&plane, ..)` where
 /// `plane[i] = f32::from(src[i * bpp + c])`: `u8 -> f32` is exact, and the same
 /// four taps are combined by the same operations in the same order — the
-/// `mobiledet_matches_plane_path` test asserts that bit for bit rather than
+/// `resize_u8_matches_plane_path` test asserts that bit for bit rather than
 /// trusting the argument.
 ///
 /// What it saves is the plane. `mobiledet_input` built one per channel, three
@@ -107,40 +232,53 @@ pub fn resize_bilinear_u8(
 ) -> Vec<f32> {
     let sy = sh as f32 / dh as f32;
     assert!(c < bpp, "channel {c} is outside a {bpp}-byte pixel");
-    // Each output column's two samples as byte offsets into a source row.
-    let columns: Vec<(usize, usize, f32)> = bilinear_columns(sw, dw)
-        .into_iter()
-        .map(|(x0, x1, wx)| (x0 * bpp + c, x1 * bpp + c, wx))
-        .collect();
-    assert!(columns.iter().all(|&(i0, i1, _)| i0 < sw * bpp && i1 < sw * bpp));
+    let (left, wx) = bilinear_columns(sw, dw);
+    // What the unchecked loads of the vector row rely on: with the repeated
+    // last value, `x` and `x + 1` are both inside a widened row.
+    assert!(left.iter().all(|&x| (x as usize) < sw));
+    #[cfg(target_arch = "x86_64")]
+    let lanes = std::arch::is_x86_feature_detected!("avx2");
+    // The two source rows in use, widened to `f32` once each: neighbouring
+    // output rows read the same ones, and an output pixel reads four samples
+    // where a source pixel is converted once.
+    let mut rows = [vec![0f32; sw + 1], vec![0f32; sw + 1]];
+    let mut have = [usize::MAX; 2];
+    let load = |y: usize, row: &mut [f32]| {
+        widen_channel(&src[y * sw * bpp..][..sw * bpp], bpp, c, row);
+    };
     let mut out = vec![0f32; dw * dh];
     for oy in 0..dh {
         let fy = ((oy as f32 + 0.5) * sy - 0.5).max(0.0);
         let (fy_i, wy) = ffai_core::fastmath::floor_frac_nonneg(fy);
         let y0 = (fy_i as usize).min(sh - 1);
         let y1 = (y0 + 1).min(sh - 1);
-        // Interleaved rows of EXACTLY `sw * bpp` bytes, the bound every offset
-        // in the table was held to above.
-        let row0 = &src[y0 * sw * bpp..][..sw * bpp];
-        let row1 = &src[y1 * sw * bpp..][..sw * bpp];
-        let drow = &mut out[oy * dw..][..dw];
-        for (d, &(i0, i1, wx)) in drow.iter_mut().zip(&columns) {
-            // SAFETY: the assertion under the table says every offset in it is
-            // below `sw * bpp`, which is the length of both rows.
-            #[allow(unsafe_code)]
-            let [a, b, c, d1] = unsafe {
-                [
-                    *row0.get_unchecked(i0),
-                    *row0.get_unchecked(i1),
-                    *row1.get_unchecked(i0),
-                    *row1.get_unchecked(i1),
-                ]
+        if have[0] != y0 {
+            if have[1] == y0 {
+                rows.swap(0, 1);
+                have.swap(0, 1);
+            } else {
+                load(y0, &mut rows[0]);
+                have[0] = y0;
             }
-            .map(f32::from);
-            let top = a * (1.0 - wx) + b * wx;
-            let bot = c * (1.0 - wx) + d1 * wx;
-            *d = top * (1.0 - wy) + bot * wy;
         }
+        if y1 != y0 && have[1] != y1 {
+            load(y1, &mut rows[1]);
+            have[1] = y1;
+        }
+        let (row0, row1) = (&rows[0], if y1 == y0 { &rows[0] } else { &rows[1] });
+        let drow = &mut out[oy * dw..][..dw];
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+        let mut done = 0;
+        #[cfg(target_arch = "x86_64")]
+        if lanes {
+            // SAFETY: AVX2 was detected above, and every entry of `left` is
+            // below `sw`, the last index of both rows.
+            #[allow(unsafe_code)]
+            unsafe {
+                done = bilinear_row_avx2(row0, row1, &left, &wx, wy, drow);
+            }
+        }
+        bilinear_row(row0, row1, &left[done..], &wx[done..], wy, &mut drow[done..]);
     }
     out
 }
@@ -814,11 +952,62 @@ mod tests {
             for c in 0..bpp {
                 let plane: Vec<f32> =
                     (0..sw * sh).map(|i| f32::from(src[i * bpp + c])).collect();
-                for (dw, dh) in [(64usize, 96usize), (16, 8), (sw, sh)] {
+                for (dw, dh) in [(64usize, 96usize), (16, 8), (sw, sh), (53, 31), (7, 5), (300, 23)] {
                     let want = resize_bilinear(&plane, sw, sh, dw, dh);
                     let got = resize_bilinear_u8(&src, bpp, c, sw, sh, dw, dh);
                     assert_eq!(want, got, "bpp {bpp} channel {c} -> {dw}x{dh}");
                 }
+            }
+        }
+    }
+
+    /// The same comparison on images only a few pixels wide or high, where the
+    /// clamped edges are most of what is read.
+    #[test]
+    fn resize_u8_matches_plane_path_on_slivers() {
+        for (sw, sh) in [(1usize, 1usize), (1, 9), (2, 3), (9, 1), (8, 2)] {
+            for bpp in [1usize, 3, 4] {
+                let src: Vec<u8> = (0..sw * sh * bpp).map(|i| (i * 91 % 256) as u8).collect();
+                let c = bpp - 1;
+                let plane: Vec<f32> = (0..sw * sh).map(|i| f32::from(src[i * bpp + c])).collect();
+                for (dw, dh) in [(33usize, 17usize), (8, 1), (1, 1)] {
+                    let want = resize_bilinear(&plane, sw, sh, dw, dh);
+                    let got = resize_bilinear_u8(&src, bpp, c, sw, sh, dw, dh);
+                    assert_eq!(want, got, "{sw}x{sh}x{bpp} -> {dw}x{dh}");
+                }
+            }
+        }
+    }
+
+    /// The row helpers' lanes against their scalar forms, to the bit.
+    #[test]
+    fn bilinear_row_and_widen_match_scalar() {
+        let n = 61usize;
+        for bpp in 1..=4usize {
+            let src: Vec<u8> = (0..n * bpp).map(|i| (i * 173 % 256) as u8).collect();
+            for c in 0..bpp {
+                let mut got = vec![-1f32; n + 1];
+                widen_channel(&src, bpp, c, &mut got);
+                let mut want: Vec<f32> = src.chunks_exact(bpp).map(|p| f32::from(p[c])).collect();
+                want.push(want[n - 1]);
+                assert_eq!(got, want, "bpp {bpp} channel {c}");
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            let row = |k: usize| -> Vec<f32> { (0..=n).map(|i| (i * k % 256) as f32).collect() };
+            let (row0, row1) = (row(37), row(91));
+            let (left, wx) = bilinear_columns(n, 100);
+            assert!(left.iter().all(|&x| (x as usize) < n));
+            let mut want = vec![0f32; 100];
+            bilinear_row(&row0, &row1, &left, &wx, 0.300_1, &mut want);
+            let mut got = vec![0f32; 100];
+            // SAFETY: AVX2 was detected and the table was checked above.
+            #[allow(unsafe_code)]
+            let done = unsafe { bilinear_row_avx2(&row0, &row1, &left, &wx, 0.300_1, &mut got) };
+            assert_eq!(done, 96);
+            for (g, w) in got[..done].iter().zip(&want) {
+                assert_eq!(g.to_bits(), w.to_bits());
             }
         }
     }
