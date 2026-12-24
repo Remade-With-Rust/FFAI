@@ -394,7 +394,14 @@ impl StreamDecoder {
 
     /// Add `id`'s bytes; return the text that is now complete.
     pub fn push(&mut self, t: &Tokenizer, id: u32) -> String {
-        self.pending.extend_from_slice(t.token_bytes(id));
+        let bytes = t.token_bytes(id);
+        // Nearly every token: whole chars, with nothing held before them.
+        if self.pending.is_empty()
+            && let Ok(whole) = std::str::from_utf8(bytes)
+        {
+            return whole.to_owned();
+        }
+        self.pending.extend_from_slice(bytes);
         // Only an incomplete char at the very end is held. Bytes before it that can never become
         // valid are emitted (as U+FFFD) rather than held for ever.
         let mut at = 0;
