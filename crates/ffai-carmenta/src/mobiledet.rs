@@ -685,8 +685,22 @@ impl Mask {
     }
 
     /// The next set cell at or after `from`, in raster order.
+    ///
+    /// A page is mostly paper, and a blob is cleared as soon as its first cell
+    /// is found, so nearly everything this reads is zero: it is skipped 32
+    /// cells at a time, and only a block that holds something is looked at
+    /// cell by cell.
     fn next_set(&self, from: usize) -> Option<usize> {
-        (from..self.cells.len()).find(|&i| self.cells[i] != 0)
+        let mut rest = self.cells.get(from..)?;
+        while let Some((block, after)) = rest.split_first_chunk::<32>() {
+            let (words, _) = block.as_chunks::<8>();
+            if words.iter().fold(0, |any, w| any | u64::from_ne_bytes(*w)) != 0 {
+                break;
+            }
+            rest = after;
+        }
+        let at = self.cells.len() - rest.len();
+        rest.iter().position(|&c| c != 0).map(|i| at + i)
     }
 
     /// Clears the 8-connected blob that contains `start` and records the first
@@ -1299,6 +1313,23 @@ mod tests {
             }
         }
         assert!(blobs > 100, "only {blobs} blobs");
+    }
+
+    /// The block scan finds what a cell-by-cell scan finds, from every start,
+    /// with set cells on either side of a block's edge and none at all.
+    #[test]
+    fn next_set_matches_a_plain_scan() {
+        for set in [&[][..], &[0], &[31, 32, 33], &[5, 64, 127, 128, 199], &[200]] {
+            let mut cells = vec![0u8; 201];
+            for &i in set {
+                cells[i] = 1;
+            }
+            let mask = Mask { cells, stride: 3 };
+            for from in 0..=202 {
+                let want = (from..201).find(|&i| mask.cells[i] != 0);
+                assert_eq!(mask.next_set(from), want, "{set:?} from {from}");
+            }
+        }
     }
 
     /// The one-pass top-down step against candle's upsample and add, on both
