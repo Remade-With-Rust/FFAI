@@ -74,10 +74,13 @@ struct Block {
     /// is a power of two, so scaling q then summing is bit-for-bit the sum
     /// then scaled. (`svtr` refuses the same fold because its scale is not.)
     ///
-    /// # Kept as three weights, not fused — REFUTED, measured
+    /// # One weight, split by offset
     ///
-    /// Concatenating q/k/v into one `(960, 576)` weight is what `siglip.rs`
-    /// does for the vision tower, and it loses here:
+    /// q (pre-scaled), k and v stacked into one `((heads + 2*kv_heads) * hd,
+    /// hidden)` weight. Their consumers ([`RopeHeads`], [`HeadsIntoCache`])
+    /// read each part at its offset within the fused row, so nothing is copied
+    /// to separate them. Splitting the fused result into tensors instead, as
+    /// `siglip.rs` does for the vision tower, was measured first and lost:
     ///
     /// | seq | three matmuls | fused | |
     /// |---:|---:|---:|---|
@@ -91,11 +94,6 @@ struct Block {
     /// last axis, which yields STRIDED views, and the reshape that follows
     /// then copies them — reintroducing exactly the copies the fusion was
     /// supposed to remove, plus a strided read.
-    /// q (pre-scaled), k and v stacked into one `((heads + 2*kv_heads) * hd,
-    /// hidden)` weight. Their consumers ([`RopeHeads`], [`HeadsIntoCache`])
-    /// read each part at its offset within the fused row, so — unlike the
-    /// refuted fusion above, which split with `narrow` + `reshape` — nothing is
-    /// copied to separate them.
     qkv: Tensor,
     o: Tensor,
     /// `gate_proj` and `up_proj` stacked into one `(2*inter, hidden)` weight:
@@ -1505,8 +1503,6 @@ impl TextTower {
         let t = prof::now();
         let normed = rms_norm(xs, &blk.ln1, c.eps)?;
         prof::add("rms_norm", t);
-        // Three matmuls, deliberately — see [`Block::q`] for the measured
-        // refutation of fusing them.
         let t = prof::now();
         // Prefill: ONE GEMM for q, k and v, each consumer below reading its
         // own columns of the fused output. Decode (one row): three m = 1
@@ -1714,11 +1710,12 @@ fn gateup_arm() -> GateUp {
 /// Which decode-step attention runs (`FFAI_ARGUS_DECODE_ATTN`, read once).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DecodeArm {
-    /// [`DecodeDirect`] — the default.
+    /// [`DecodeDirect`]: counted against the default, and lost.
     Direct,
     /// Per-head m = 1 products as candle tensors ([`decode_gemv`]).
     Gemv,
-    /// The batched GQA products, `(3, 64) @ (64, k_len)` per kv head.
+    /// The batched GQA products, `(3, 64) @ (64, k_len)` per kv head — the
+    /// default.
     Gemm,
     /// [`DecodeAttn`]'s hand-written streaming kernel.
     Stream,

@@ -2526,6 +2526,9 @@ impl candle_core::CustomOp1 for SoftmaxLastDimOp {
         // Dispatched exactly like GELU: without `target_feature`, `exp_poly`'s
         // `round()` becomes a libm CALL and the kernel loses to candle by 20x.
         let avx2 = cfg!(target_arch = "x86_64") && have_avx2_cached();
+        // Read only by the x86_64 arm below.
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = avx2;
         let kernel = move |(dst, row): (&mut [f32], &[f32])| {
             #[cfg(target_arch = "x86_64")]
             if avx2 {

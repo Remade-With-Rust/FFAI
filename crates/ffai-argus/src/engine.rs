@@ -253,14 +253,6 @@ impl SmolVlm {
 }
 
 impl SmolVlm {
-    /// [`VlmEngine::describe_image`], with a stage-by-stage timing trace.
-    ///
-    /// Same code path as the untraced call — it *is* the untraced call, with a
-    /// trace threaded through — so the numbers describe what actually runs
-    /// rather than a parallel implementation that exists to be measured.
-    ///
-    /// # Errors
-    /// Whatever `describe_image` would return.
     /// Caption a still with tile splitting **off** — one tile, not seventeen.
     ///
     /// [`VlmEngine::describe_image`] splits, because seventeen tiles is what
@@ -284,6 +276,9 @@ impl SmolVlm {
     ///
     /// Prefer [`VlmEngine::describe_image`] wherever the seventeen tiles are
     /// affordable.
+    ///
+    /// # Errors
+    /// Whatever `describe_image` would return.
     pub fn describe_image_unsplit(
         &self,
         image: &ImageBuffer,
@@ -296,6 +291,14 @@ impl SmolVlm {
         self.caption(&pieces, false, opts)
     }
 
+    /// [`VlmEngine::describe_image`], with a stage-by-stage timing trace.
+    ///
+    /// Same code path as the untraced call — it *is* the untraced call, with a
+    /// trace threaded through — so the numbers describe what actually runs
+    /// rather than a parallel implementation that exists to be measured.
+    ///
+    /// # Errors
+    /// Whatever `describe_image` would return.
     pub fn describe_image_traced(
         &self,
         image: &ImageBuffer,
