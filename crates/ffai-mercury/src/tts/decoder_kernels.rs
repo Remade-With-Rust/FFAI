@@ -224,10 +224,10 @@ fn conv1d_flat_prepacked_into(
         &packed_local
     };
 
-    // Tasks write DIRECTLY into `out`: each (channel-chunk × time-block)
-    // task owns a disjoint region by construction, so the tile buffers and
-    // the whole assembly += pass (one full extra read+write of the output
-    // per conv) are deleted. SAFETY rests on that disjointness: chunk
+    // Each (channel-chunk × time-block) task accumulates in a tile of its own
+    // and merges it into its region of `out` itself, while the tile is still
+    // in cache: no serial assembly after the parallel part. The regions are
+    // disjoint by construction, and SAFETY rests on that: chunk
     // co-ranges partition [0, c_out) and block t-ranges partition
     // [0, l_out); no two tasks touch the same (co, t).
     struct SendPtr(*mut f32);
@@ -942,8 +942,9 @@ unsafe fn conv_quad_avx2(
 }
 
 /// Vectorizable exp: exponent-field construction + degree-5 minimax for the
-/// fraction — the `flash_attn.rs` recipe. Relative error ~2e-7: THREE orders
-/// tighter than the Padé tanh that failed the `dec_in` oracle (1.8e-4
+/// fraction — the `flash_attn.rs` recipe. Relative error 4.2e-6 (measured, see
+/// `ffai_core::fastmath::exp`), which leaves the tanh below 3.6e-5 off: five
+/// times tighter than the Padé tanh that failed the `dec_in` oracle (1.8e-4
 /// compounding to 7e-2 over 16 coupled gates). Pure float/int ops, no libm,
 /// autovectorizes.
 #[inline(always)]
@@ -967,7 +968,8 @@ fn fast_exp(x: f32) -> f32 {
 
 #[inline(always)]
 fn fast_tanh_exp(x: f32) -> f32 {
-    // tanh(x) = 1 − 2/(e^{2x}+1); error tracks fast_exp's ~2e-7.
+    // tanh(x) = 1 − 2/(e^{2x}+1); 3.6e-5 absolute at worst
+    // over [-20, 20] (measured by `fast_exp_family_tracks_libm_to_gate_grade`).
     1.0 - 2.0 / (fast_exp(2.0 * x) + 1.0)
 }
 
@@ -1219,11 +1221,11 @@ impl FlatFlow {
                 let a = mm(&coupling.in_t[i], c * k, &cols)?;
                 t_conv_in += t0.elapsed().as_secs_f64();
                 // Fused gate: tanh(a[..c]) · sigmoid(a[c..2c]), rayon over
-                // channel rows, via the vectorized-exp forms (~2e-7 rel
-                // err). History at this exact line: libm was the stage's
+                // channel rows, via the vectorized-exp forms (3.6e-5
+                // off at worst). History at this exact line: libm was the stage's
                 // scalar bottleneck; the Padé tanh (1.8e-4) was tried and
                 // REVERTED when it compounded to 7e-2 at dec_in over 16
-                // coupled gates. fast_exp is three orders tighter and the
+                // coupled gates. The exp form is five times tighter and the
                 // dec_in oracle re-gates it.
                 //
                 // The in-layer bias is added as each value is read (vein 7):
@@ -1454,8 +1456,8 @@ mod tests {
     #[test]
     fn fast_exp_family_tracks_libm_to_gate_grade() {
         // The Padé tanh failed at 1.8e-4 (compounds to 7e-2 over 16 coupled
-        // gates); the exp-based forms must be ~three orders tighter across
-        // the gates' working range.
+        // gates); the exp-based forms must stay well inside that across the
+        // gates' working range.
         let mut max_tanh = 0f32;
         let mut max_sig = 0f32;
         for i in -2000..=2000 {

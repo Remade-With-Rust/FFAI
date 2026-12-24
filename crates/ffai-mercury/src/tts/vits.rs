@@ -966,14 +966,11 @@ impl Vits {
 
     /// Residual coupling flow, reversed: `z_p` → z.
     ///
-    /// The flat fused-gate version exists (`FFAI_FLAT_FLOW=1`) and is
-    /// oracle-exact, but the interleaved paired A/B scored it a WASH —
-    /// 0.99×, 4/15 rounds — because this stage's cost is its convolutions,
-    /// not op dispatch. candle stays the default until a quiet-machine
-    /// retest or a faster short-length conv kernel changes the verdict.
+    /// The flat fused-gate version is the default. Its first paired A/B was a
+    /// wash (0.99×, 4/15 rounds), because this stage's cost is its
+    /// convolutions, not op dispatch; with a faster short-length convolution
+    /// the retest was 42/45. `FFAI_CANDLE_FLOW=1` selects candle's.
     pub fn flow_reverse(&self, z_p: &Tensor) -> Result<Tensor> {
-        // Flat is the default (42/45 paired wins, §6.14);
-        // FFAI_CANDLE_FLOW=1 restores the candle path for A/B.
         if let Some(flat_flow) = &self.flat_flow
             && !crate::asr::knobs::TTS_CANDLE_FLOW.get()
         {

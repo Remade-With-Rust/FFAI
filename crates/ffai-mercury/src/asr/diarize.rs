@@ -765,7 +765,7 @@ mod absolute_grid_tests {
         // Compare in ABSOLUTE time; buffer-relative bounds differ by design.
         let abs = |v: &[(f64, f64)], off: f64| -> Vec<(f64, f64)> {
             v.iter()
-                .map(|&(s, e)| ((s + off) * 1e6).round() / 1e6)
+                .map(|&(s, _)| ((s + off) * 1e6).round() / 1e6)
                 .zip(v.iter().map(|&(_, e)| ((e + off) * 1e6).round() / 1e6))
                 .collect()
         };

@@ -1067,8 +1067,9 @@ impl Attention {
     /// Cross-attention: keys/values come from the encoder and are constant for
     /// the whole window, so they are projected once and reused.
     ///
-    /// The cache holds them **already split into heads, transposed and
-    /// scaled** — the finished operands, not the raw projections. Caching the
+    /// The cache holds them **already split into heads and transposed** — the
+    /// finished operands, not the raw projections; the scale is on the query
+    /// alone. Caching the
     /// raw projections still leaves a reshape + transpose + scale + copy over
     /// 1500 encoder frames on every token, which measured as 63 % of decoder
     /// time once the vocabulary projection was fixed.

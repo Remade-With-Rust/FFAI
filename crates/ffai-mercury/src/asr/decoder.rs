@@ -716,8 +716,6 @@ fn decode_once(
             && std::env::var_os("FFAI_ALLOW_NONSPEECH").is_none())
     {
         whisper.tokenizer.non_speech_tokens()
-    } else if std::env::var_os("FFAI_ALLOW_NONSPEECH").is_some() {
-        Vec::new()
     } else {
         Vec::new()
     };
@@ -1039,7 +1037,9 @@ fn apply_logit_filters(
     None
 }
 
-/// Numerically stable `log(sum(exp(xs)))`, skipping suppressed (-inf) entries.
+/// Numerically stable `log(sum(exp(xs)))`. A suppressed (-inf) entry is not
+/// skipped: it adds the smallest value `fastmath::exp` returns, about 2e-38,
+/// to a sum that is at least 1.
 fn logsumexp(xs: &[f32]) -> f32 {
     // Work census (vein 2): a max pass before the exp-sum pass.
     super::profile::counters().vocab_passes.add(1);

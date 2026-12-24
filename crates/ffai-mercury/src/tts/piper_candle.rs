@@ -12,10 +12,10 @@
 //! - Synthesis knobs default to the VOICE CONFIG's own values, so matched
 //!   comparisons against piper compare implementations, not settings.
 //!
-//! Weights: converted from the voice's own `.onnx` by
-//! `corpora/refs/dump_piper_weights.py` into the model cache — see
-//! `models/piper-vits-lessac-medium.toml`. Weights are data, never vendored.
-
+//! Weights: read from the voice's own `.onnx` by [`super::onnx`], with no
+//! conversion step — see `models/piper-vits-lessac-medium.toml`. Weights are
+//! data, never vendored.
+//!
 //! Cast policy (gate H-15): `cast_possible_truncation`, `cast_sign_loss` and
 //! `cast_possible_wrap` are allowed in this module. Every value converted here
 //! is a MODEL-INTERNAL dimension, index or accumulator - bounded by weights the

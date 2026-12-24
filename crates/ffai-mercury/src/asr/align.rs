@@ -129,17 +129,9 @@ impl CtcAlphabet {
     /// The standard wav2vec2 English CTC alphabet, in its canonical order.
     #[must_use]
     pub fn wav2vec2_english() -> Self {
-        let chars: Vec<char> = "<pad><s></s><unk>|ETAONIHSRDLUMWCFGYPBVK'XJQZ"
-            .chars()
-            .collect::<Vec<_>>()
-            // The four control tokens above occupy ids 0..4 as single slots,
-            // not as their spelled-out characters — rebuild the list properly.
-            .into_iter()
-            .collect();
-        // Explicit table rather than parsing the string above, which is only
-        // kept as documentation of the upstream ordering.
-        let _ = chars;
-        let table: Vec<char> = vec![
+        // The four control tokens take one id each, so each has a placeholder
+        // that no transcript contains.
+        let table = [
             '\u{0}', // <pad>, the CTC blank
             '\u{1}', // <s>
             '\u{2}', // </s>
