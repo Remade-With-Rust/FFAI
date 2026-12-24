@@ -183,20 +183,20 @@ yet. One commit each, in this order; the estimates above still stand as estimate
 
 | id | vein | what changed | same bits held by the test |
 |---|---|---|---|
-| v14a | V14 order of the loops | transposed convolution adds whole rows, channels outermost | `rows_match_the_per_pixel_form` |
-| v13a | V13 work nobody reads | the gate is computed for matched pairs only, not as a full matrix | `gate_on_demand_matches_the_full_gate_matrix` |
+| v14a | V14 loads and layout | transposed convolution adds whole rows, channels outermost | `rows_match_the_per_pixel_form` |
+| v13a | V13 phantom work | the gate is computed for matched pairs only, not as a full matrix | `gate_on_demand_matches_the_full_gate_matrix` |
 | v12c | V12 zero hero | the letterbox row with weight 0 is neither built nor blended | `letterbox_matches_the_per_pixel_formula` |
 | v12a | V12 zero hero | rows without interpolation are read from the source into the canvas | the same test (scale 1, 3:1 and 5:1 sizes) |
-| v06c | V06 bounds proofs | Winograd transforms over pointers, one proof per plane, SSE2 | `transforms_match_scalar` |
-| v08a | V08 AVX2 twins | the same bodies at eight lanes, and an AVX2 input split, from width 16 up | the same test, both arms |
+| v06c | V06 facts for the compiler | Winograd transforms over pointers, one proof per plane, SSE2 | `transforms_match_scalar` |
+| v08a | V08 vector width | the same bodies at eight lanes, and an AVX2 input split, from width 16 up | the same test, both arms |
 | v15c | V15 control plane | first step of each solver row is one scan; no scratch unless the column is taken | `first_step_taken_out_matches_the_one_loop_form` |
-| v03c | V03 calls | the depth logit uses the crate's 1x1 product, not candle's general convolution | `logit_matches_conv2d` |
-| v02a | V02 copies | the last convolution of an inner block writes its concatenation slot | `slots_match_the_copying_form`, `residual_into_a_slot_matches_the_separate_form` |
-| v07a | V07 slice cuts | im2col rows from three pointers, lengths checked once a channel | `taps_match_the_checked_form` |
-| v05c | V05 one walk | even and odd columns split in one loop | `one_walk_matches_two` |
+| v03c | V03 per-call dispatch | the depth logit uses the crate's 1x1 product, not candle's general convolution | `logit_matches_conv2d` |
+| v02a | V02 copies and layout passes | the last convolution of an inner block writes its concatenation slot | `slots_match_the_copying_form`, `residual_into_a_slot_matches_the_separate_form` |
+| v07a | V07 frame economics | im2col rows from three pointers, lengths checked once a channel | `taps_match_the_checked_form` |
+| v05c | V05 one walk, not several | even and odd columns split in one loop | `one_walk_matches_two` |
 | v10a | V10 transcendentals | softmax exponentials at eight lanes, the subtraction folded in | `exp_row_avx2_matches_scalar` |
-| v11b | V11 conversions | source columns of the full-size depth map converted once an image | `column_table_matches_per_pixel_mapping` |
-| v04a | V04 tables | column table for the corner-pinned upsample | `bilinear_matches_the_per_pixel_form` |
+| v11b | V11 number conversions | source columns of the full-size depth map converted once an image | `column_table_matches_per_pixel_mapping` |
+| v04a | V04 invariants and tables | column table for the corner-pinned upsample | `bilinear_matches_the_per_pixel_form` |
 | v01b | V01 zero fill | attention products into uninitialised memory | `matmul_heads_matches_candle_bit_for_bit` |
 | v09a | V09 reductions | per-anchor maximum as a select, and at eight lanes | `class_maxima_match_the_scalar_rule` |
 
