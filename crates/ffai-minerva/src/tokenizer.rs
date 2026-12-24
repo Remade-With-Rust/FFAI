@@ -84,6 +84,9 @@ fn byte_alphabet() -> [char; 256] {
     out
 }
 
+/// One past the alphabet's last char: 68 bytes have no printable form of their own.
+const ALPHABET_END: usize = 256 + 68;
+
 fn strings<'a>(g: &Gguf<'a>, key: &str) -> Result<Vec<&'a str>, TokenizerError> {
     g.strings(key)
         .map_err(|_| err(format!("no {key} (an array of text)")))
@@ -121,11 +124,11 @@ impl Tokenizer {
             |a| a.iter().map(|v| v.as_u64().unwrap_or(1)).collect(),
         );
         let byte_char = byte_alphabet();
-        let char_byte: HashMap<char, u8> = byte_char
-            .iter()
-            .enumerate()
-            .map(|(b, &c)| (c, u8::try_from(b).unwrap_or(0)))
-            .collect();
+        // The alphabet's inverse, indexed by the char itself.
+        let mut char_byte = [None; ALPHABET_END];
+        for (b, &c) in (0u8..=255).zip(&byte_char) {
+            char_byte[c as usize] = Some(b);
+        }
         let mut vocab = HashMap::with_capacity(tokens.len());
         let mut specials = HashMap::new();
         let mut bytes = Vec::with_capacity(tokens.len());
@@ -139,9 +142,9 @@ impl Tokenizer {
                 // A normal token is GPT-2 alphabet text; a char outside it is kept as UTF-8.
                 let mut b = Vec::with_capacity(t.len());
                 for c in t.chars() {
-                    match char_byte.get(&c) {
-                        Some(&x) => b.push(x),
-                        None => b.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+                    match char_byte.get(c as usize) {
+                        Some(&Some(x)) => b.push(x),
+                        _ => b.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
                     }
                 }
                 bytes.push(b);
@@ -538,6 +541,7 @@ mod tests {
         seen.sort_unstable();
         seen.dedup();
         assert_eq!(seen.len(), 256);
+        assert_eq!(seen[255] as usize, ALPHABET_END - 1);
     }
 
     #[test]
