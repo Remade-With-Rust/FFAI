@@ -164,8 +164,11 @@ pub fn letterbox_with(
     // order, so the bytes are identical; each horizontal result is simply
     // computed once and read twice.
     //
-    // Which source rows: `y0` and `y1` of every content row, de-duplicated.
-    // For a downscale that is a fraction of the source; never more than `h0`.
+    // Which source rows: `y0` of every content row, and `y1` where it carries
+    // any weight, de-duplicated. For a downscale that is a fraction of the
+    // source; never more than `h0`. A sample centre that lands exactly on a
+    // source row has `fy == 0`, and its second row would be interpolated only
+    // to be multiplied by zero: every row of a 1920x1080 frame at 640.
     let vert: Vec<(usize, usize, f32)> = (0..nh)
         .map(|y| {
             let sy = ((y as f32 + 0.5) / scale - 0.5).clamp(0.0, (h0 - 1) as f32);
@@ -175,8 +178,9 @@ pub fn letterbox_with(
         .collect();
     let mut pos = vec![usize::MAX; h0];
     let mut rows_needed: Vec<usize> = Vec::with_capacity(nh + 1);
-    for &(y0, y1, _) in &vert {
-        for yy in [y0, y1] {
+    for &(y0, y1, fy) in &vert {
+        let used = if fy == 0.0 { 1 } else { 2 };
+        for &yy in &[y0, y1][..used] {
             if pos[yy] == usize::MAX {
                 pos[yy] = rows_needed.len();
                 rows_needed.push(yy);
@@ -219,8 +223,14 @@ pub fn letterbox_with(
     let vfill = |y: usize, hb: &[f32], row: &mut [f32]| {
         let (y0, y1, fy) = vert[y];
         let top = &hb[pos[y0] * nw..(pos[y0] + 1) * nw];
-        let bot = &hb[pos[y1] * nw..(pos[y1] + 1) * nw];
         let dst = &mut row[pad_x..pad_x + nw];
+        if fy == 0.0 {
+            // `t * 1.0 + b * 0.0` is `t` to the bit: both samples are finite
+            // and neither is negative. `y1` was not interpolated at all.
+            dst.copy_from_slice(top);
+            return;
+        }
+        let bot = &hb[pos[y1] * nw..(pos[y1] + 1) * nw];
         for ((d, &t), &b) in dst.iter_mut().zip(top).zip(bot) {
             *d = t * (1.0 - fy) + b * fy;
         }
@@ -333,6 +343,72 @@ mod tests {
         for c in 0..3 {
             let s = v[c * 64 + 4 * 8 + 4];
             assert!((s - want).abs() < 1e-3, "channel {c} = {s}");
+        }
+    }
+
+    /// Bilinear resize written out per pixel, in the order the first version of
+    /// `letterbox_with` evaluated it: no tables, no passes, no shortcuts.
+    fn letterbox_per_pixel(image: &ImageBuffer, lb: &Letterbox, (size_w, size_h): (usize, usize)) -> Vec<f32> {
+        let (w0, h0) = (image.width as usize, image.height as usize);
+        let channels = image.data.len() / (w0 * h0);
+        let nw = ((w0 as f32 * lb.scale).round() as usize).max(1);
+        let nh = ((h0 as f32 * lb.scale).round() as usize).max(1);
+        let (px, py) = (lb.pad_x as usize, lb.pad_y as usize);
+        let mut out = vec![PAD_VALUE; 3 * size_w * size_h];
+        for c in 0..3 {
+            for y in 0..nh {
+                let sy = ((y as f32 + 0.5) / lb.scale - 0.5).clamp(0.0, (h0 - 1) as f32);
+                let y0 = sy.floor() as usize;
+                let (y1, fy) = ((y0 + 1).min(h0 - 1), sy - y0 as f32);
+                for x in 0..nw {
+                    let sx = ((x as f32 + 0.5) / lb.scale - 0.5).clamp(0.0, (w0 - 1) as f32);
+                    let x0 = sx.floor() as usize;
+                    let (x1, fx) = ((x0 + 1).min(w0 - 1), sx - x0 as f32);
+                    let at = |xx: usize, yy: usize| {
+                        let src_c = if channels == 1 { 0 } else { c };
+                        f32::from(image.data[(yy * w0 + xx) * channels + src_c]) / 255.0
+                    };
+                    let top = at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx;
+                    let bot = at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx;
+                    out[(c * size_h + py + y) * size_w + px + x] = top * (1.0 - fy) + bot * fy;
+                }
+            }
+        }
+        out
+    }
+
+    /// Every shortcut against the plain formula, to the bit: scale 1 and exact
+    /// 3:1 and 5:1 reductions (every weight zero), a reduction and an
+    /// enlargement with real weights, 2:1 (every weight one half), in both
+    /// geometries and all three pixel formats.
+    #[test]
+    fn letterbox_matches_the_per_pixel_formula() {
+        let mut seed = 9u32;
+        let sizes = [(64, 40, 64), (192, 108, 64), (160, 96, 32), (100, 60, 64), (50, 30, 64), (128, 72, 64), (33, 64, 64), (1, 1, 32), (7, 50, 32)];
+        for (w, h, size) in sizes {
+            for format in [PixelFormat::Gray8, PixelFormat::Rgb8, PixelFormat::Rgba8] {
+                let channels = match format {
+                    PixelFormat::Gray8 => 1,
+                    PixelFormat::Rgb8 => 3,
+                    PixelFormat::Rgba8 => 4,
+                };
+                let data = (0..w * h * channels)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        (seed >> 24) as u8
+                    })
+                    .collect();
+                let img = ImageBuffer { width: w as u32, height: h as u32, format, data };
+                for geometry in [Geometry::Square, Geometry::Rect] {
+                    let (t, lb) = letterbox_with(&img, size, geometry, &Device::Cpu).unwrap();
+                    let (_, _, sh, sw) = t.dims4().unwrap();
+                    let got = t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                    let want = letterbox_per_pixel(&img, &lb, (sw, sh));
+                    for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                        assert_eq!(a.to_bits(), b.to_bits(), "{w}x{h}x{channels} at {size} {geometry:?}, element {i}: {a} vs {b}");
+                    }
+                }
+            }
         }
     }
 }
