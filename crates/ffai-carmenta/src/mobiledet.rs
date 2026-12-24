@@ -573,49 +573,93 @@ fn env_f32(key: &str, default: f32) -> f32 {
     std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
-/// Clears the 8-connected blob that contains `start` out of `mask` and records
-/// the first and last column it reaches in each row it covers, `rows[0]` being
-/// `start`'s own row.
+/// The binarised map inside a frame of clear cells, one byte a cell.
 ///
-/// `start` must be the blob's first pixel in raster order, which is what a
-/// raster scan finds: then no pixel of the blob lies above it, and because a
-/// step moves down one row at most, a new row is always the next one.
-///
-/// 8-connectivity, matching `cv2.findContours`' notion of a foreground blob;
-/// 4-connectivity splits diagonal strokes into separate words.
-fn take_blob(
-    mask: &mut [bool],
-    w: usize,
-    h: usize,
-    start: usize,
-    stack: &mut Vec<usize>,
-    rows: &mut Vec<(u32, u32)>,
-) {
-    rows.clear();
-    let top = start / w;
-    stack.push(start);
-    mask[start] = false;
-    while let Some(i) = stack.pop() {
-        let (x, y) = (i % w, i / w);
-        if let Some((first, last)) = rows.get_mut(y - top) {
-            *first = (*first).min(x as u32);
-            *last = (*last).max(x as u32);
-        } else {
-            rows.push((x as u32, x as u32));
-        }
-        for dy in -1i32..=1 {
-            for dx in -1i32..=1 {
-                let (nx, ny) = (x as i32 + dx, y as i32 + dy);
-                if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
-                    continue;
-                }
-                let j = ny as usize * w + nx as usize;
-                if mask[j] {
-                    mask[j] = false;
-                    stack.push(j);
+/// The frame is what the flood fill's range tests were for: no pixel's
+/// neighbourhood leaves the array and a step over an edge lands on a cell that
+/// is never set, so each neighbour is a fixed distance away and needs no test
+/// of its own.
+struct Mask {
+    cells: Vec<u8>,
+    /// Cells per row, the frame's two included.
+    stride: usize,
+}
+
+impl Mask {
+    /// Marks the cells of a `w`-wide map that are above `threshold`.
+    fn above(prob: &[f32], w: usize, threshold: f32) -> Self {
+        let stride = w + 2;
+        let rows = if w == 0 { 0 } else { prob.len() / w };
+        // One byte of slack, so that the four-byte read of a neighbour row in
+        // `take_blob` stays inside for the last pixel of the map too.
+        let mut cells = vec![0u8; (rows + 2) * stride + 1];
+        if w > 0 {
+            for (row, src) in cells[stride..].chunks_exact_mut(stride).zip(prob.chunks_exact(w)) {
+                for (m, &p) in row[1..=w].iter_mut().zip(src) {
+                    *m = u8::from(p > threshold);
                 }
             }
         }
+        Self { cells, stride }
+    }
+
+    /// The next set cell at or after `from`, in raster order.
+    fn next_set(&self, from: usize) -> Option<usize> {
+        (from..self.cells.len()).find(|&i| self.cells[i] != 0)
+    }
+
+    /// Clears the 8-connected blob that contains `start` and records the first
+    /// and last column it reaches in each row it covers, `rows[0]` being
+    /// `start`'s own row.
+    ///
+    /// `start` must be the blob's first cell in raster order, which is what
+    /// [`Self::next_set`] finds: then no cell of the blob lies above it, and
+    /// because a step moves down one row at most, a new row is always the next
+    /// one.
+    ///
+    /// 8-connectivity, matching `cv2.findContours`' notion of a foreground
+    /// blob; 4-connectivity splits diagonal strokes into separate words.
+    fn take_blob(&mut self, start: usize, stack: &mut Vec<(u32, u32)>, rows: &mut Vec<(u32, u32)>) {
+        let Self { cells, stride } = self;
+        let stride = *stride;
+        rows.clear();
+        // Each entry is a cell and the row it is in, counted from `start`'s.
+        stack.push((start as u32, 0));
+        cells[start] = 0;
+        let origin = start - start % stride;
+        while let Some((cell, row)) = stack.pop() {
+            let at = cell as usize;
+            // The frame is column 0, so the map's column is one less.
+            let x = (at - origin - row as usize * stride) as u32 - 1;
+            if let Some((first, last)) = rows.get_mut(row as usize) {
+                *first = (*first).min(x);
+                *last = (*last).max(x);
+            } else {
+                rows.push((x, x));
+            }
+            // The three cells above, beside and below, each read as one word:
+            // nearly every one of them is already clear.
+            for (i, left) in [at - stride - 1, at - 1, at + stride - 1].into_iter().enumerate() {
+                let near: &mut [u8; 4] =
+                    (&mut cells[left..left + 4]).try_into().expect("four bytes");
+                if u32::from_le_bytes(*near) & 0x00FF_FFFF == 0 {
+                    continue;
+                }
+                for (k, c) in near[..3].iter_mut().enumerate() {
+                    if *c != 0 {
+                        *c = 0;
+                        // `row` cannot be 0 here with `i` 0: nothing above
+                        // `start`'s row is connected to it.
+                        stack.push(((left + k) as u32, (row + i as u32).wrapping_sub(1)));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The map row that cell `at` is in.
+    fn row_of(&self, at: usize) -> usize {
+        at / self.stride - 1
     }
 }
 
@@ -861,17 +905,16 @@ fn box_score_fast(prob: &[f32], w: usize, h: usize, quad: &[(f32, f32); 4]) -> f
 /// in IMAGE pixels.
 pub fn skew_degrees(prob: &[f32], w: usize, h: usize, sx: f32, sy: f32) -> Option<f32> {
     let bin_thr = env_f32("FFAI_DB_BIN", BIN_THRESHOLD);
-    let mut mask: Vec<bool> = prob.iter().map(|&p| p > bin_thr).collect();
+    let mut mask = Mask::above(&prob[..w * h], w, bin_thr);
     let mut stack = Vec::new();
     let mut rows: Vec<(u32, u32)> = Vec::new();
     // (angle in degrees, weight = long side in map pixels)
     let mut votes: Vec<(f32, f32)> = Vec::new();
-    for start in 0..w * h {
-        if !mask[start] {
-            continue;
-        }
-        take_blob(&mut mask, w, h, start, &mut stack, &mut rows);
-        let Some(rect) = min_area_rect(&convex_hull(row_ends(&rows, start / w))) else { continue };
+    let mut from = 0;
+    while let Some(start) = mask.next_set(from) {
+        from = start + 1;
+        mask.take_blob(start, &mut stack, &mut rows);
+        let Some(rect) = min_area_rect(&convex_hull(row_ends(&rows, mask.row_of(start)))) else { continue };
         let (rw, rh) = rect.dims();
         let (long, short) = (rw.max(rh), rw.min(rh));
         if short < MIN_SIDE || long < SKEW_MIN_ASPECT * short {
@@ -944,18 +987,17 @@ pub fn boxes_from_probability(
     let box_thr = env_f32("FFAI_DB_BOX", BOX_THRESHOLD);
     let ratio = env_f32("FFAI_DB_UNCLIP", unclip);
 
-    let mut mask: Vec<bool> = prob.iter().map(|&p| p > bin_thr).collect();
+    let mut mask = Mask::above(&prob[..w * h], w, bin_thr);
     let mut out = Vec::new();
     let mut stack = Vec::new();
     let mut rows: Vec<(u32, u32)> = Vec::new();
 
-    for start in 0..w * h {
-        if !mask[start] {
-            continue;
-        }
-        take_blob(&mut mask, w, h, start, &mut stack, &mut rows);
+    let mut from = 0;
+    while let Some(start) = mask.next_set(from) {
+        from = start + 1;
+        mask.take_blob(start, &mut stack, &mut rows);
 
-        let Some(rect) = min_area_rect(&convex_hull(row_ends(&rows, start / w))) else { continue };
+        let Some(rect) = min_area_rect(&convex_hull(row_ends(&rows, mask.row_of(start)))) else { continue };
         let (rw, rh) = rect.dims();
         if rw.min(rh) < MIN_SIDE {
             continue;
@@ -1140,24 +1182,39 @@ mod tests {
         let mut blobs = 0;
         for density in [6u32, 25, 40, 50, 70, 100] {
             for _ in 0..6 {
-                let mut mask: Vec<bool> = (0..w * h).map(|_| rnd() % 100 < density).collect();
-                for start in 0..w * h {
-                    if !mask[start] {
-                        continue;
-                    }
-                    let before = mask.clone();
+                let prob: Vec<f32> = (0..w * h).map(|_| (rnd() % 100) as f32).collect();
+                let mut mask = Mask::above(&prob, w, (100 - density) as f32 - 0.5);
+                let mut seen: Vec<bool> =
+                    prob.iter().map(|&p| p > (100 - density) as f32 - 0.5).collect();
+                let mut from = 0;
+                while let Some(start) = mask.next_set(from) {
+                    from = start + 1;
                     let (mut stack, mut rows) = (Vec::new(), Vec::new());
-                    take_blob(&mut mask, w, h, start, &mut stack, &mut rows);
-                    // Every pixel the fill took, in raster order.
-                    let all: Vec<(f32, f32)> = (0..w * h)
-                        .filter(|&i| before[i] && !mask[i])
-                        .map(|i| ((i % w) as f32, (i / w) as f32))
-                        .collect();
+                    mask.take_blob(start, &mut stack, &mut rows);
+                    // The same blob by the plain fill, range tests and all.
+                    let first = seen.iter().position(|&m| m).unwrap();
+                    assert_eq!(first, mask.row_of(start) * w + start % mask.stride - 1);
+                    let mut all: Vec<(f32, f32)> = Vec::new();
+                    let mut todo = vec![first];
+                    seen[first] = false;
+                    while let Some(i) = todo.pop() {
+                        let (x, y) = ((i % w) as i32, (i / w) as i32);
+                        all.push((x as f32, y as f32));
+                        for (nx, ny) in (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (x + dx, y + dy))) {
+                            if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                                continue;
+                            }
+                            let j = ny as usize * w + nx as usize;
+                            if std::mem::take(&mut seen[j]) {
+                                todo.push(j);
+                            }
+                        }
+                    }
                     assert!(!all.is_empty() && stack.is_empty());
-                    assert_eq!(convex_hull(row_ends(&rows, start / w)), convex_hull(all));
+                    assert_eq!(convex_hull(row_ends(&rows, mask.row_of(start))), convex_hull(all));
                     blobs += 1;
                 }
-                assert!(mask.iter().all(|&m| !m));
+                assert!(seen.iter().all(|&m| !m) && mask.cells.iter().all(|&m| m == 0));
             }
         }
         assert!(blobs > 100, "only {blobs} blobs");
