@@ -89,6 +89,9 @@ pub fn cost_matrix_fused_flat(tracks: &[[f32; 4]], dets: &[[f32; 4]], scores: &[
     CostMat { n: tracks.len(), m: dets.len(), d }
 }
 
+/// The cost of a pair that may not match: beyond any usable gate, but finite.
+pub const FORBIDDEN: f32 = f32::MAX / 4.0;
+
 /// [`forbid_cross_class`] on the flat form.
 pub fn forbid_cross_class_flat(cost: &mut CostMat, track_cls: &[u32], det_cls: &[u32]) {
     let m = cost.m;
@@ -99,7 +102,7 @@ pub fn forbid_cross_class_flat(cost: &mut CostMat, track_cls: &[u32], det_cls: &
     for (i, row) in cost.d.chunks_exact_mut(m).enumerate() {
         for (j, c) in row.iter_mut().enumerate() {
             if track_cls.get(i) != det_cls.get(j) {
-                *c = f32::MAX / 4.0;
+                *c = FORBIDDEN;
             }
         }
     }
@@ -115,7 +118,21 @@ pub fn assign_flat(cost: &CostMat, max_cost: f32) -> Vec<(usize, usize)> {
 /// entry points convert and call this, so there is one solver.
 #[must_use]
 pub fn assign_gated_flat(rank_cost: &CostMat, gate_cost: &CostMat, max_cost: f32) -> Vec<(usize, usize)> {
-    solve(rank_cost.n, rank_cost.m, |i, j| rank_cost.at(i, j), |i, j| gate_cost.at(i, j), max_cost)
+    assign_gated_by(rank_cost, |i, j| gate_cost.at(i, j), max_cost)
+}
+
+/// [`assign_gated_flat`] with the gate as a function of `(track, detection)`.
+///
+/// The solver reads the gate for the pairs it matched and for nothing else:
+/// at most `min(n, m)` cells of `n * m`. A caller that can compute one cell
+/// has no use for the whole matrix.
+#[must_use]
+pub fn assign_gated_by(
+    rank_cost: &CostMat,
+    gate_at: impl Fn(usize, usize) -> f32,
+    max_cost: f32,
+) -> Vec<(usize, usize)> {
+    solve(rank_cost.n, rank_cost.m, |i, j| rank_cost.at(i, j), gate_at, max_cost)
 }
 
 /// `1 - IoU`, the cost the assignment minimises.
@@ -171,7 +188,7 @@ pub fn forbid_cross_class(cost: &mut [Vec<f32>], track_cls: &[u32], det_cls: &[u
     for (i, row) in cost.iter_mut().enumerate() {
         for (j, c) in row.iter_mut().enumerate() {
             if track_cls.get(i) != det_cls.get(j) {
-                *c = f32::MAX / 4.0;
+                *c = FORBIDDEN;
             }
         }
     }
@@ -340,6 +357,44 @@ mod tests {
         let gate = vec![vec![0.70f32], vec![0.10], vec![0.90]];
         let got = assign_gated(&rank, &gate, 0.8);
         assert_eq!(got, vec![(1, 0)], "track 1 is both best-ranked and inside the gate");
+    }
+
+    /// A small deterministic generator: the tests below need many different
+    /// problems, not random ones.
+    struct Lcg(u32);
+    impl Lcg {
+        fn below(&mut self, n: u32) -> u32 {
+            self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (self.0 >> 8) % n
+        }
+    }
+
+    /// Reading the gate on demand gives the pairs the full gate matrix gave,
+    /// classes included, on either side of the transpose.
+    #[test]
+    fn gate_on_demand_matches_the_full_gate_matrix() {
+        let mut r = Lcg(5);
+        for _ in 0..500 {
+            let (n, m) = (r.below(9) as usize, r.below(9) as usize);
+            let mut boxes = |k: usize| -> Vec<[f32; 4]> {
+                (0..k)
+                    .map(|_| {
+                        let (x, y) = (r.below(60) as f32, r.below(60) as f32);
+                        [x, y, x + 10.0 + r.below(40) as f32, y + 10.0 + r.below(40) as f32]
+                    })
+                    .collect()
+            };
+            let (t, d) = (boxes(n), boxes(m));
+            let tc: Vec<u32> = (0..n).map(|_| r.below(2)).collect();
+            let dc: Vec<u32> = (0..m).map(|_| r.below(2)).collect();
+            let scores: Vec<f32> = (0..m).map(|_| 0.5 + r.below(50) as f32 / 100.0).collect();
+            let mut rank = cost_matrix_fused_flat(&t, &d, &scores);
+            let mut gate = cost_matrix_flat(&t, &d);
+            forbid_cross_class_flat(&mut rank, &tc, &dc);
+            forbid_cross_class_flat(&mut gate, &tc, &dc);
+            let cell = |i: usize, j: usize| if tc[i] == dc[j] { 1.0 - iou(t[i], d[j]) } else { FORBIDDEN };
+            assert_eq!(assign_gated_by(&rank, cell, 0.8), assign_gated_flat(&rank, &gate, 0.8), "{t:?} {d:?}");
+        }
     }
 
     #[test]

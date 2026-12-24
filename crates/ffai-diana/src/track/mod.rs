@@ -384,23 +384,34 @@ impl ByteTrack {
         // Pass 1 only. The second pass is by construction low-confidence, so
         // multiplying by a score that is always small would push every pair
         // past the gate and disable the very recovery it exists for.
-        let mut gate = assign::cost_matrix_flat(&t_boxes, &d_boxes);
-        if self.cfg.class_aware {
-            let tc: Vec<u32> = unmatched_tracks.iter().map(|&i| self.tracks[i].class_id).collect();
-            let dc: Vec<u32> = hi.iter().map(|&i| classes[i]).collect();
-            assign::forbid_cross_class_flat(&mut gate, &tc, &dc);
-        }
+        let classes_of: Option<(Vec<u32>, Vec<u32>)> = self.cfg.class_aware.then(|| {
+            let tc = unmatched_tracks.iter().map(|&i| self.tracks[i].class_id).collect();
+            let dc = hi.iter().map(|&i| classes[i]).collect();
+            (tc, dc)
+        });
+        let forbid = |cost: &mut assign::CostMat| {
+            if let Some((tc, dc)) = &classes_of {
+                assign::forbid_cross_class_flat(cost, tc, dc);
+            }
+        };
         let pairs = match self.cfg.fuse_mode {
             // Rank by confidence-weighted overlap, ADMIT by overlap.
             1 => {
                 let d_scores: Vec<f32> = hi.iter().map(|&i| scores[i]).collect();
                 let mut rank = assign::cost_matrix_fused_flat(&t_boxes, &d_boxes, &d_scores);
-                if self.cfg.class_aware {
-                    let tc: Vec<u32> = unmatched_tracks.iter().map(|&i| self.tracks[i].class_id).collect();
-                    let dc: Vec<u32> = hi.iter().map(|&i| classes[i]).collect();
-                    assign::forbid_cross_class_flat(&mut rank, &tc, &dc);
-                }
-                assign::assign_gated_flat(&rank, &gate, self.cfg.match_thresh)
+                forbid(&mut rank);
+                // Only a MATCHED pair is ever asked whether it is admitted, so
+                // the gate is a function and not a second matrix. The class
+                // test is part of it: when a track's every cell is forbidden
+                // the solver still hands it one, and this is what rejects it.
+                let gate = |t: usize, d: usize| {
+                    if classes_of.as_ref().is_some_and(|(tc, dc)| tc[t] != dc[d]) {
+                        assign::FORBIDDEN
+                    } else {
+                        1.0 - assign::iou(t_boxes[t], d_boxes[d])
+                    }
+                };
+                assign::assign_gated_by(&rank, gate, self.cfg.match_thresh)
             }
             // BOTH fused — the reference's literal behaviour. Gating on the
             // fused cost is what makes a LOW `track_thresh` survivable: a 0.25
@@ -410,14 +421,14 @@ impl ByteTrack {
             2 => {
                 let d_scores: Vec<f32> = hi.iter().map(|&i| scores[i]).collect();
                 let mut rank = assign::cost_matrix_fused_flat(&t_boxes, &d_boxes, &d_scores);
-                if self.cfg.class_aware {
-                    let tc: Vec<u32> = unmatched_tracks.iter().map(|&i| self.tracks[i].class_id).collect();
-                    let dc: Vec<u32> = hi.iter().map(|&i| classes[i]).collect();
-                    assign::forbid_cross_class_flat(&mut rank, &tc, &dc);
-                }
+                forbid(&mut rank);
                 assign::assign_flat(&rank, self.cfg.match_thresh)
             }
-            _ => assign::assign_flat(&gate, self.cfg.match_thresh),
+            _ => {
+                let mut cost = assign::cost_matrix_flat(&t_boxes, &d_boxes);
+                forbid(&mut cost);
+                assign::assign_flat(&cost, self.cfg.match_thresh)
+            }
         };
 
         let mut still_unmatched: Vec<usize> = unmatched_tracks.clone();
