@@ -943,10 +943,10 @@ unsafe fn conv_quad_avx2(
 
 /// Vectorizable exp: exponent-field construction + degree-5 minimax for the
 /// fraction — the `flash_attn.rs` recipe. Relative error 4.2e-6 (measured, see
-/// `ffai_core::fastmath::exp`), which leaves the tanh below 3.6e-5 off: five
-/// times tighter than the Padé tanh that failed the `dec_in` oracle (1.8e-4
-/// compounding to 7e-2 over 16 coupled gates). Pure float/int ops, no libm,
-/// autovectorizes.
+/// `ffai_core::fastmath::exp`), which leaves the tanh below 2e-6 off: about a
+/// hundred times tighter than the Padé tanh that failed the `dec_in` oracle
+/// (1.8e-4 compounding to 7e-2 over 16 coupled gates). Pure float/int ops, no
+/// libm, autovectorizes.
 #[inline(always)]
 fn fast_exp(x: f32) -> f32 {
     // Delegates to `ffai_core::fastmath`, and the delegation is a FIX, not a
@@ -968,8 +968,8 @@ fn fast_exp(x: f32) -> f32 {
 
 #[inline(always)]
 fn fast_tanh_exp(x: f32) -> f32 {
-    // tanh(x) = 1 − 2/(e^{2x}+1); 3.6e-5 absolute at worst
-    // over [-20, 20] (measured by `fast_exp_family_tracks_libm_to_gate_grade`).
+    // tanh(x) = 1 − 2/(e^{2x}+1); below 2e-6 absolute over [-20, 20]
+    // (`fast_exp_family_tracks_libm_to_gate_grade` holds it under 5e-6).
     1.0 - 2.0 / (fast_exp(2.0 * x) + 1.0)
 }
 
@@ -1221,12 +1221,12 @@ impl FlatFlow {
                 let a = mm(&coupling.in_t[i], c * k, &cols)?;
                 t_conv_in += t0.elapsed().as_secs_f64();
                 // Fused gate: tanh(a[..c]) · sigmoid(a[c..2c]), rayon over
-                // channel rows, via the vectorized-exp forms (3.6e-5
-                // off at worst). History at this exact line: libm was the stage's
+                // channel rows, via the vectorized-exp forms (below 2e-6
+                // off). History at this exact line: libm was the stage's
                 // scalar bottleneck; the Padé tanh (1.8e-4) was tried and
                 // REVERTED when it compounded to 7e-2 at dec_in over 16
-                // coupled gates. The exp form is five times tighter and the
-                // dec_in oracle re-gates it.
+                // coupled gates. The exp form is about a hundred times tighter
+                // and the dec_in oracle re-gates it.
                 //
                 // The in-layer bias is added as each value is read (vein 7):
                 // the same `t + bias` the separate pass computed, with no
@@ -1465,13 +1465,13 @@ mod tests {
             max_tanh = max_tanh.max((fast_tanh_exp(x) - x.tanh()).abs());
             max_sig = max_sig.max((fast_sigmoid(x) - 1.0 / (1.0 + (-x).exp())).abs());
         }
-        // Measured 3.6e-5 — five times tighter than the Padé form that
-        // failed, and it compounds to 1.2e-3 at dec_in against the stage
-        // oracle's 2e-3 tolerance (measured, all fixtures). If either
-        // number grows past this bar, the compounding math needs re-checking
-        // BEFORE loosening anything.
-        assert!(max_tanh < 5e-5, "tanh err {max_tanh}");
-        assert!(max_sig < 5e-5, "sigmoid err {max_sig}");
+        // About 1.4e-6 and 0.8e-6 on this grid. The exponential this one
+        // replaced (range reduced with `floor`) was 3.6e-5 off, and that
+        // compounded to 1.2e-3 at dec_in against the stage oracle's 2e-3
+        // tolerance. If either number grows past this bar, the compounding
+        // math needs re-checking BEFORE loosening anything.
+        assert!(max_tanh < 5e-6, "tanh err {max_tanh}");
+        assert!(max_sig < 5e-6, "sigmoid err {max_sig}");
     }
 
     #[test]

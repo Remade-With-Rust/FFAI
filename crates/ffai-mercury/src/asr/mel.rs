@@ -194,10 +194,10 @@ impl MelSpectrogram {
     fn compute_padded(&self, padded: Vec<f32>, n_frames: usize) -> MelChunk {
         let n_bins = self.filters.n_bins;
 
-        // Power spectrum stored BIN-MAJOR, (n_bins, n_frames). The natural
-        // frame-major layout would force a transpose before the filterbank
-        // matmul below; writing it transposed here costs nothing, since the
-        // FFT output is scattered either way.
+        // Power spectrum stored BIN-MAJOR, (n_bins, n_frames): the projection
+        // below runs along the frames of one bin at a time. Writing it
+        // transposed here costs nothing, since the FFT output is scattered
+        // either way.
         //
         // Zero-initialised ON PURPOSE: a frame whose whole N_FFT span is
         // zero has an exactly-zero spectrum (every butterfly is a sum of
