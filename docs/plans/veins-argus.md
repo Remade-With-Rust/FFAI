@@ -1,0 +1,271 @@
+# Argus: the second pass of the fifteen veins
+
+The first campaign is `argus-ir-veins.md`: its wins are credited there and its refutations stand unless this
+page says what is different now. This page is the map for the second pass: where the instructions are, what is
+worth trying in each vein, and what is not.
+
+**Verdict:** callgrind Ir of one toggled region, one thread, AVX2 + FMA. A win is one change in one commit, at
+least 0.1 % of a mode and 20,000 Ir, anchors identical (or `float-close`, with the oracle and its margin
+named), no other mode worse by more than 0.02 %.
+
+## The instrument
+
+`examples/ir_argus.rs`. Every mode is one region, minutes to count.
+
+| mode | what it runs | share it can show |
+|---|---|---|
+| `pre` | one 512x512 still, split (16 tiles and a thumbnail) | resampler, normalise |
+| `frame` | two 640x480 video frames, unsplit | resampler on non-square sizes, repeated geometry |
+| `assemble` | 12 questions, 17-tile prompt (1142 tokens) | tokenise, embed, merge |
+| `text` | 48 questions, unsplit prompt; 48 answers detokenised | tokenise and detokenise |
+| `tile2` | one tile, **2 of 12** vision layers | encoder layer, patch embedding, connector |
+| `prefill160` | 160 positions, all 30 text layers | text layer at prefill |
+| `decode160` | 8 steps after that | decode step, short context |
+| `decode1142` | 8 steps after the whole prompt, **6 of 30** text layers | decode step, long context |
+| `generate` | 96 positions, 4 tokens, all 30 layers | the generation loop |
+| `caption_lite` | `describe_image_unsplit`, **1 of 12** vision and **3 of 30** text layers | the glue |
+
+Final confirmation only: `tile`, `prefill`, `decode`, `caption`.
+
+**The old absolute numbers are about double.** The first campaign's warm-up called the toggled function, so
+callgrind counted it too (`cfn=ir_region_tile` is called twice in the old output). One tile is 33.7 G, not
+67.3 G; one 1142-token prefill 45.7 G; `pre` 546 M; `assemble` 5.48 M. Percentages were not affected.
+
+## Where the instructions are
+
+From the first campaign's last counts, divided by the number of times each region ran. The `base0` count of the new
+modes replaces the estimates marked ~.
+
+**One tile, 33.67 G.** 13.36 G FMAs (eight lanes each).
+
+| | Ir | share |
+|---|---:|---:|
+| gemm's 16x6 microkernel | 32.1 G | 95.5 % |
+| `exp` and row sum of the softmax (151 M elements, 24 Ir per eight) | 457 M | 1.36 % |
+| packing the weights and K, one float at a time | 322 M | 0.96 % |
+| gemm's loop around the microkernel (3.84 M calls, 63 Ir each) | 243 M | 0.72 % |
+| GELU (34 Ir per eight) | 161 M | 0.48 % |
+| packing the activation for qkv and fc1 | 62 M | 0.18 % |
+| add bias, residual and LayerNorm rows | 57 M | 0.17 % |
+| row maximum | 40 M | 0.12 % |
+
+**The microkernel spends 28.9 Ir on a step whose work is 20** (2 loads, 6 broadcasts, 12 FMAs): 32.1 G over
+13.36 G FMAs is 2.40 Ir each.
+
+**Prefill.** 34 M Ir a token at 160 to 1142 positions; ~5.7 G for `prefill160`. **Its packing does not shrink with the
+prompt:** 30 layers x 3.54 M weights x 3.36 Ir = 357 M a prefill, 0.8 % at 1142 positions and **~6.3 % at
+160**, the size of a video frame's or an unsplit still's prompt.
+
+**One decode step.** 87.4 M at 1142 keys, ~57 M at 160.
+
+| per step | Ir | |
+|---|---:|---|
+| weight products (16.8 M FMAs) | 50.4 M | 3.0 Ir per FMA |
+| attention at 1142 keys | 36.0 M | of it 19.2 M packs K and V again |
+| about 4,460 allocations | 0.56 M | |
+| 652 reads of the environment | ~0.16 M | `candle_core::utils::get_num_threads` |
+
+**`pre`, 546 M.** Horizontal pass 397 M (31.5 M pixel-taps, 12.6 Ir each), vertical pass 90 M (7.6 Ir per eight
+samples and tap), normalise ~45 M (13.4 M samples), tap tables 13.8 M (98,016 `sin` calls).
+
+**`assemble`, 5.48 M a prompt.** 2.5 M is `Tensor::stack` copying the 17 image blocks that the merge then copies again.
+
+## The map
+
+Shares are of the mode named. "Exact" means bit-identical output.
+
+### V01 zero fill
+
+| id | site | mechanism | evidence | size | gate |
+|---|---|---|---|---|---|
+| v01a | `preprocess.rs` `vertical_row` | `acc.fill(seed)` and then the first tap adds: let the first tap write `seed + s*w` | 2,560 rows x 192 or 768 vectors x 1 to 2 Ir | ~1 to 2 M, 0.2 to 0.4 % of `pre` | exact |
+| v01b | `text.rs` `attend_chunked` | a zeroed output that `AttnMergeInto` then writes whole: append the chunks' rows to spare capacity | 160 x 576 x 4 B x 30 layers = 11 MB | up to 11 M, 0.2 % of `prefill160` | exact |
+| v01c | `text.rs` KV allocation | 60 zeroed tensors with 256 spare positions nobody reads before writing | 60 x 416 x 192 x 4 B = 19 MB | up to 19 M, 0.3 % of `prefill160` | exact |
+
+v01b and v01c depend on whether the allocator hands out fresh pages (no visible fill) or reuses warm ones: at 1142
+positions the old count shows only 7.7 M of `memset` for ~140 MB of zeroed tensors. **Read `memset` in `base0` before
+building either.** v01c needs a sound way to hold spare capacity (a `Vec` that grows by `extend`, not `set_len`). v01a is
+gone if v14c lands; do v14c first and count v01a only if the fill is still there.
+
+### V02 copies and layout
+
+| id | site | mechanism | evidence | size | gate |
+|---|---|---|---|---|---|
+| v02a | `engine.rs` `assemble`, `prompt.rs` `merge_compact` | merge straight from the image blocks; no `Tensor::stack` | 1088 x 576 x 4 B = 2.5 MB copied twice | 2.5 M a prompt, ~45 % of `assemble` | exact |
+| v02b | `text.rs` `attend_chunked` | `RopeHeads` writes the chunk-major order (chunk, head, row), so `narrow().contiguous()` goes | 160 x 576 x 4 B x 30 = 11 MB | ~11 M, 0.2 % of `prefill160`; 82 M at 1142 | exact |
+| v02c | `mm.rs` | gemm copies the activation when a product has more than 128 x 16 = 2048 outputs (qkv 2304, fc1 3072). Its rows are already unit-stride: raise `gemm::set_rhs_packing_threshold` to its cap (256, so 4096 outputs) once | 48 calls over 1024 x 768 floats, 1.29 M each, in the old two-tile count | 62 M a tile, 0.18 % of `tile2` | exact |
+
+v02c first re-opens one refutation: fused gate\|up at prefill (3072 outputs) lost by +175 M partly through this copy.
+Below the bar: storing vision K in gemm's order (32 M of packing against the cost of the transpose), `to_rgb8`'s copy of an RGB
+image (real, but 0.02 % of a caption; borrow it in passing).
+
+### V03 per-call allocation and dispatch
+
+| id | site | mechanism | evidence | size | gate |
+|---|---|---|---|---|---|
+| v03a | `text.rs` `block`, `linear` | build the narrowed and transposed weight views once at load; a step makes 9 products a layer and each re-derives its views (a shape, a stride and an `Arc` each) | 14,226 allocations in `narrow` and 7,944 in `transpose` over 9 steps | ~60 to 90 K a step, 0.1 to 0.15 % of `decode160` | exact |
+| v03b | `text.rs` `block` at `seq == 1` | one decode block over raw slices and one scratch buffer kept in the tower: no tensors between the products | 148 allocations a layer and step, ~0.56 M a step with frees, plus op dispatch | ~0.5 M a step, 0.8 % of `decode160` | exact |
+| v03c | `preprocess.rs` `build_fixed_taps` | one `Vec<f64>` a target pixel: keep one | 5,124 pairs x 131 Ir | 0.67 M, 0.12 % of `pre` | exact |
+
+v03a is inside v03b: land v03a, count, then v03b on top of what is left. v03b is easiest after v08b and v14b have put raw-slice
+kernels in place.
+
+### V04 invariants and tables
+
+| id | site | mechanism | evidence | size | gate |
+|---|---|---|---|---|---|
+| v04a | `preprocess.rs` `resize_lanczos_u8` | the tap table is a function of `(src, dst)`: keep the last few | 4 builds a still, 3.46 M each, two pairs equal on a square image; every frame of a video repeats all four | 6.9 M, 1.3 % of `pre`; about half the tables of `frame` | exact |
+| v04b | `engine.rs` `assemble` | the ids of `<\|im_start\|>User:` never change: hold them in `Model` when a block follows directly | one of the two encodes of every image prompt | a third to a half of `text`'s tokenising | exact |
+| v04c | `engine.rs` `assemble` | the tail `<end_of_utterance>\nAssistant:` starts with an added token, which splits the text before anything else, so its ids are fixed too | ~8 tokens of BPE and an added-token scan a prompt | smaller than v04b; count it apart | exact, asserted against the one-string encode for every question |
+
+v04c only counts if the user's text is not re-normalised across the split; the block memo already rests on the same rule.
+Weight packing is an invariant recomputed on every call: that is v14a.
+
+### V05 one walk
+
+| id | site | mechanism | evidence | size | gate |
+|---|---|---|---|---|---|
+| v05a | `preprocess.rs` thumbnail | the vertical pass clips to bytes and `write_tile` reads them back: write the normalised planes from the clipped vector | 786 K samples x ~3 Ir, once a frame | ~0.4 % of `pre`, ~1 % of `frame` before v11a | exact |
+| v05b | `engine.rs` `assemble` | the ids are walked four times (to `i64`, filter, count, merge) though the segments already say where every run lies: carry runs | 1142 x ~8 Ir | ~9 K a prompt, 0.3 % of `assemble` after v02a | exact |
+| v05c | `text.rs` `RmsNorm` / `RopeHeads` | none worth it: the norm needs its sum before its scale | | | |
+
+Sharing the two tables of one square resize is v04a, not a second win.
+
+### V06 facts for the compiler
+
+| id | site | mechanism | evidence | size | gate |
+|---|---|---|---|---|---|
+| v06a | `preprocess.rs` `horizontal_row` | the table's bounds (`start + n <= src`, `n <= ksize`) checked once at build, then a row reads fixed windows: four checks and two length reads a pixel go | 2.1 M pixels x ~10 Ir | ~20 M, 3 to 4 % of `pre` | exact |
+| v06b | `text.rs` `HeadsIntoCache` | `match &self.rope` and four index products a row, through `&mut` storage; `RopeHeads` does the same rotation for 279 Ir. Split the two loops, step slices with `chunks_exact` | 512 against 279 Ir a row, 14,400 rows of each kind at 160 | ~4 to 5 M, ~0.1 % of `prefill160` | exact |
+| v06c | `text.rs` `rms_row` | `zip` of three slices of unproven equal length after a fixed-lane loop: 22 Ir per eight where the work is 8. Fix the lengths once | 1,606 Ir a 576-float row, two rows a token and layer | ~6 M, 0.1 % of `prefill160` | exact |
+
+v06a goes if v08c lands first; count it first. v06c and v09a touch the same loop: take one.
+
+### V07 frame economics
+
+Thin, and said so. The crate's hot functions are leaves entered once a row or once a product. The only call boundary with
+weight is inside gemm.
+
+| id | site | mechanism | evidence | size | gate |
+|---|---|---|---|---|---|
+| v07a | the driver around our own microkernel (needs v08a) | gemm's closure recomputes both pointers, tests the pack flags and calls through a table for every 16x6 block; ours walks one panel with the kernel inlined | 63 Ir x 3.84 M calls | up to 150 M, 0.45 % of `tile2` | exact |
+| v07b | `text.rs` `block` | the prefill and the measurement arms share a frame with the decode step: move them out together | a frame entered 30 times a step | far below the bar alone | exact |
+
+### V08 vector width and kernel reach
+
+| id | site | mechanism | evidence | size | gate |
+|---|---|---|---|---|---|
+| v08a | `mm.rs`, all linear layers | our own AVX2 + FMA 16x6 microkernel, unrolled, on the panels of v14a | 28.9 Ir a step against ~20.5: 0.7 Ir x 13.4 G FMAs a tile, x 2.1 G for `prefill160` | -9 G a tile (~27 %), -1.5 G (~26 %) of `prefill160` | exact if the depth blocks (`kc`) and the add order are gemm's; else float-close |
+| v08b | `mm.rs`, one-row products | our own matrix by vector product: four rows at a time share each load of the vector and one transposing sum at the end | 50.4 M for 16.8 M FMAs now; ~1.35 Ir each plus sums | -26 M a step, ~45 % of `decode160`, ~30 % at 1142 | float-close: `decode_oracle`, `engine_oracle` |
+| v08c | `preprocess.rs` `horizontal_row_avx2` | the function has the AVX2 attribute and still runs one sample at a time: widen two pixels, multiply by two broadcast taps, one add | 12.6 Ir a pixel-tap now, ~3 to 4 after | ~-270 M, ~50 % of `pre` and `frame` | exact |
+| v08d | `text.rs` `rope_row` | the one row kernel with no AVX2 twin | 279 Ir a 64-float row, ~70 after; 57,600 rows at 160 | ~-12 M, 0.2 % of `prefill160` and of `decode160` | exact (no `fma`) |
+
+v08a is the largest prize here and the largest risk: production threads over gemm's jobs, so ours must split panels over rayon,
+and machines without FMA, ARM and wasm keep gemm. Wall clock: a step has 12 FMAs, 6 cycles at two a cycle; 29 instructions in 6
+cycles is close to what a six-wide core retires, so fewer should not lose, but it needs a clock.
+
+### V09 reductions
+
+| id | site | mechanism | evidence | size | gate |
+|---|---|---|---|---|---|
+| v09a | `text.rs` `rms_row`, `add_rms_row` | two accumulators of eight, FMA, and the scale loop unrolled | 1,606 and 1,948 Ir a row, 4,800 of each at 160 = 17 M | ~-8 M, 0.14 % of `prefill160` | float-close: `decode_oracle` |
+| v09b | `fastmath.rs` `max_f32_avx2` | four accumulators and no compare a vector (a new function; the shared one stays) | 40 M a tile, 4.3 Ir a vector, ~1.8 after | ~-24 M a tile, 0.07 %: **below the bar** alone | exact |
+| v09c | gemm's gemv sum | eight scalar adds a row, 187 K rows a step | ~40 Ir a row | part of v08b; not counted apart | |
+
+`argmax`'s second pass (27 K a step, 0.05 %) is below the bar.
+
+### V10 transcendentals
+
+| id | site | mechanism | evidence | size | gate |
+|---|---|---|---|---|---|
+| v10a | a new softmax row in `ffai-core::fastmath` | subtract and scale in one FMA; take the exponent straight from the bits of `t + magic` with the bias inside the constant (no convert, no add); two vectors a trip | 24 Ir a vector, ~18 after, 18.9 M vectors a tile | ~-110 M, 0.33 % of `tile2`; 0.3 % at 1142 | float-close: `exp` tolerance test, `vision_oracle` |
+| v10b | `gelu_tanh_bias`, `silu_mul` (new functions) | the same exponent trick, and three constant factors folded into one | 34 Ir a vector, ~28 after | 28 M a tile, 0.085 %: **just below**; with SiLU 0.08 % of prefill | float-close |
+| v10c | `preprocess.rs` `lanczos3_f64` | `sin(3a) = 3 sin a - 4 sin^3 a`: one `sin` for the two | 98,016 calls x 86 Ir | ~-4 M, 0.7 % of `pre` (half that after v04a) | exact only if the quantised tables match for every size up to 4096: test that, or drop it |
+
+### V11 number conversions
+
+| id | site | mechanism | evidence | size | gate |
+|---|---|---|---|---|---|
+| v11a | `preprocess.rs` `write_tile` | bytes to three float planes eight pixels at a time (shuffle, widen, convert, divide) | 13.4 M samples x 3.3 Ir, ~1 after | ~-30 M, 5 to 6 % of `pre` | exact (same divide, same subtract) |
+| v11b | `preprocess.rs` `clip8` in the horizontal pass | shift the three sums as one vector and let the two saturating packs clip | 6.3 M samples x ~4 Ir | ~-18 M, 3 % of `pre` | exact |
+| v11c | `engine.rs` `to_rgb8` | RGBA and grey rows built through `flat_map`: write by exact chunks | not in a mode; needs an RGBA frame in `frame` | unknown until instrumented | exact |
+
+v11b is worth counting only before v08c or as part of it; not both.
+
+### V12 zeros paid for
+
+| id | site | mechanism | evidence | size | gate |
+|---|---|---|---|---|---|
+| v12a | `text.rs` `CAUSAL_CHUNK` | the part of each chunk past the diagonal is scored, zeroed and multiplied: 32 keys a row at chunk 64 | 512 FMAs x 2.4 Ir x 9 heads x 4,800 rows = 53 M | ~-20 M net at chunk 32, 0.35 % of `prefill160` | float-close: `decode_oracle` |
+| v12b | spare KV positions | v01c | | | |
+
+v12a retunes a credited win (3c, 128 to 64) and is only honest because v02b, v14b or v14a removes the cost a chunk had. A
+kernel of our own could stop at the panel instead and need no constant. There is no third: the prompt has no padding rows, the
+resampler's windows hold no zero taps (6.0 taps a pixel going up, 24.0 going down), the tower has no masked tokens.
+
+### V13 phantom work
+
+| id | site | mechanism | evidence | size | gate |
+|---|---|---|---|---|---|
+| v13a | `text.rs` `forward`, last layer at prefill | only the last row leaves the tower, but the last layer computes q, attention, o, both norms and the MLP for every row. K and V are needed for all, the rest for one | 93 % of one layer in 30 | ~-165 M, ~3 % of `prefill160` and of `generate` | float-close: `decode_oracle` (gemm takes other paths for one row) |
+| v13b | `decode.rs` `generate_traced` | after the last allowed token the loop still runs a whole step, whose logits nobody reads | one step a length-limited answer | ~-57 M, 1.6 % of `generate`; a tenth or more of a short answer's decode | exact tokens |
+| v13c | `siglip.rs` last encoder layer | the last residual is also stored un-normalised and dropped | 1,024 rows | ~0.2 M a tile: **below the bar** | exact |
+
+v13b leaves the cache one position short of the tokens returned. Nothing continues a finished generation today; say so in the
+doc comment.
+
+### V14 loads, tiles, layout
+
+| id | site | mechanism | evidence | size | gate |
+|---|---|---|---|---|---|
+| v14a | weights of every linear layer | hold them in 16-output panels, the order gemm packs into on every call, and make one gemm call a panel: with unit row stride, 16 rows and the packing threshold up, gemm packs nothing | vision 7.08 M weights a layer x 3.36 Ir; text 3.54 M x 30 | -285 M a tile (0.85 %); -357 M a prefill (~6 % of `prefill160`) | exact (same microkernel, same depth blocks) |
+| v14b | `text.rs` decode attention | our own kernel: three query rows that share a K head go over it together, sixteen keys to a register tile, and once over V; nothing is packed | ~331 Ir a key now, ~100 after | ~-24 M a step at 1142 (27 %); ~4 to 6 % of `decode160` | float-close: `decode_oracle` |
+| v14c | `preprocess.rs` `vertical_row` | hold a tile of the output row in registers over all its taps, instead of loading and storing the sums once a tap | 11.8 M vector-taps x 7.6 Ir, ~3.5 after | ~-48 M, 9 % of `pre` | exact |
+
+**What is different from the refuted decode attentions** (stream +956 M, per head +93 M, direct one-row gemm +62 M): those had no
+FMA, went over K once a query row, or fell into gemm's one-row path. **Order for v14a:** the vision tower first. For the text
+tower one-row products must not fall into gemm's column path, so v08b lands first and learns the panel order in the same commit
+that changes the text weights. Peak memory must not rise: drop the row-major tensors.
+
+### V15 control plane
+
+| id | site | mechanism | evidence | size | gate |
+|---|---|---|---|---|---|
+| v15a | `mm.rs` | `candle_core::utils::get_num_threads` reads and parses `RAYON_NUM_THREADS` on every product, and asks the system when it is not set: read it once | 652 calls a step, ~250 Ir each | ~-0.16 M a step, 0.28 % of `decode160` | exact |
+| v15b | `engine.rs` `assemble` | the whole prompt but the question is a function of the grid: keep ids and text embeddings of the fixed part together | 142,000 Ir of embedding look-ups a 1142-token prompt | ~-100 K a prompt, ~3 % of `assemble` after v02a | exact |
+| v15c | `text.rs` `block` | arm switches, `prof::now` pairs (13 a layer), `cost::` counters, two `Arc` clones a rope op | ~30 relaxed loads a layer | under 0.1 % of `decode160`; count the set once | exact |
+
+## Order
+
+1. Instruments and small exact ones: v15a, v02a, v02c, v13b, v04a, v04b, v03c.
+2. The resampler: v06a, v14c, v08c, then v11a, v05a.
+3. Decode: v08b, v14b, v03a, v03b.
+4. The big two: v14a on the vision tower, v08a on its panels, v07a; then the text weights.
+5. Prefill: v13a, v02b, v08d, v06b, v09a, v10a, v12a.
+
+After 3 and 4 the shares of everything else about double in `decode160` and grow by a third elsewhere: re-price what was
+"just below the bar" (v09b, v10b).
+
+## Already credited, do not land again
+
+Uninitialised product outputs; causal chunking and the merge into place; the softmax and activation kernels; the AVX2 twins of the
+norm, merge, embedding and q\|k\|v rows; rope into the cache; tiles read in place; one tokenise per image grid; image positions not
+embedded; the fused q\|k\|v and decode gate\|up; the serial threshold.
+
+## Refuted, still standing
+
+`row.fill` on the masked tail (+523 M); the 5a and 5d LayerNorm forms; 8c without its twin; the row-kernel table on the decode path;
+fused q\|k\|v at decode (+2 M); per-head and blocked vision attention (wall clock).
+
+## Defects found while reading
+
+| site | defect |
+|---|---|
+| `examples/ir_argus.rs` | the warm-up was counted (fixed with this map) |
+| `src/text.rs`, KV growth in `block` | the cache grows through `pk.narrow(2, 0, kv_len)`, which is not contiguous for three heads, into `KvAppend`, which refuses anything else: a generation past 256 new tokens should fail. By reading; wants a failing test first |
+| `src/decode.rs` `generate_traced` | the extra step (v13b) |
+| `src/engine.rs` `run_tower` | swaps a process-global switch and puts it back: two captions at once can leave the kernels serial for good; an early return on error is safe |
+| `src/decode.rs` `load_vb` | our tower's load error is dropped by `.ok()` and candle's tower runs instead, silently |
+| `src/text.rs` `TextTower::load` | the vocabulary size 49280 is written out twice |
+| `tests/video_oracle.rs` | prints SKIP and passes when the model is missing |
+| comments | `Block::qkv` and "Three matmuls, deliberately" describe the unfused form; `DecodeArm::Direct` is called the default (`Gemm` is); `describe_image_traced`'s doc sits on `describe_image_unsplit` |
