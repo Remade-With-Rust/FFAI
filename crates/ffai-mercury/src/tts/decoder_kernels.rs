@@ -511,7 +511,9 @@ struct FlatConv {
     /// packing was fine for the decoder (weights tiny vs work) and HALF the
     /// runtime at flow shapes (1.5 MB of weights vs 70 M MACs) — the flow
     /// v4 loss was the packing, not the kernel.
-    wp: Vec<f32>,
+    ///
+    /// `None` for the transposed convs: [`Self::transpose`] reads `w` alone.
+    wp: Option<Vec<f32>>,
     b: Option<Vec<f32>>,
     c_in: usize,
     c_out: usize,
@@ -531,8 +533,9 @@ impl FlatConv {
         pad: usize,
         stride: usize,
         dilation: usize,
+        transposed: bool,
     ) -> Self {
-        let wp = pack_quads(&w, c_out, c_in, k);
+        let wp = (!transposed).then(|| pack_quads(&w, c_out, c_in, k));
         Self {
             w,
             wp,
@@ -560,7 +563,7 @@ impl FlatConv {
             self.c_in,
             len,
             &self.w,
-            Some(&self.wp),
+            self.wp.as_deref(),
             self.b.as_deref(),
             self.c_out,
             self.k,
@@ -616,7 +619,9 @@ impl FlatDecoder {
             } else {
                 (dims[1], dims[0], dims[2])
             };
-            Ok(FlatConv::new(w, b, c_in, c_out, k, pad, stride, dilation))
+            Ok(FlatConv::new(
+                w, b, c_in, c_out, k, pad, stride, dilation, transpose,
+            ))
         };
         let mut ups = Vec::new();
         for i in 0..3 {
@@ -635,15 +640,16 @@ impl FlatDecoder {
         // next(leaky(x/3)) == next_scaled(leaky(x)) exactly, and three full
         // passes over multi-MB buffers disappear. Biases stay unscaled (they
         // apply after the matmul).
-        // Both weight copies scale together — a stale packed copy after the
-        // fold would be a silent wrong-audio bug the oracle would catch, but
-        // better never to create it.
-        for i in [1usize, 2] {
-            ups[i].w.iter_mut().for_each(|w| *w /= 3.0);
-            ups[i].wp.iter_mut().for_each(|w| *w /= 3.0);
+        // Every weight copy a conv holds scales together — a stale packed copy
+        // after the fold would be a silent wrong-audio bug the oracle would
+        // catch, but better never to create it.
+        let [_, up1, up2] = &mut ups[..] else {
+            unreachable!("three upsample stages were pushed above")
+        };
+        for conv in [up1, up2, &mut conv_post] {
+            conv.w.iter_mut().for_each(|w| *w /= 3.0);
+            conv.wp.iter_mut().flatten().for_each(|w| *w /= 3.0);
         }
-        conv_post.w.iter_mut().for_each(|w| *w /= 3.0);
-        conv_post.wp.iter_mut().for_each(|w| *w /= 3.0);
         Ok(Self {
             conv_pre: load("dec.conv_pre", false)?,
             ups,
@@ -1354,10 +1360,39 @@ mod tests {
             .fold(0f32, f32::max)
     }
 
+    /// A transposed conv holds no packed copy and never needed one; a plain
+    /// conv without it packs per call and gives the same bits.
+    #[test]
+    fn the_packed_copy_belongs_to_plain_convs_only() {
+        let wave =
+            |n: usize, f: f32| -> Vec<f32> { (0..n).map(|i| ((i as f32) * f).sin()).collect() };
+        let (c_in, c_out, k, len) = (32usize, 16usize, 8usize, 300usize);
+        let (w, b) = (wave(c_in * c_out * k, 0.71), wave(c_out, 1.3));
+        let x = wave(c_in * len, 0.37);
+        let up = FlatConv::new(w.clone(), Some(b.clone()), c_in, c_out, k, 2, 4, 1, true);
+        assert!(up.wp.is_none());
+        let want = conv_transpose1d_flat(&x, c_in, len, &w, Some(&b), c_out, k, 2, 4);
+        assert_eq!(up.transpose(&x, len), want);
+
+        let (k, len) = (7usize, 2048usize);
+        let (w, x) = (wave(c_in * c_in * k, 0.71), wave(c_in * len, 0.37));
+        let conv = |t: bool| FlatConv::new(w.clone(), None, c_in, c_in, k, 3, 1, 1, t);
+        assert!(conv(false).wp.is_some());
+        assert_eq!(conv(false).conv(&x, len), conv(true).conv(&x, len));
+    }
+
     #[test]
     fn leaky_twins_match_scalar() {
         let mut x: Vec<f32> = (0..4099).map(|i| ((i as f32) * 0.37).sin() * 9.0).collect();
-        x.extend([0.0, -0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e-42, -1e-42]);
+        x.extend([
+            0.0,
+            -0.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1e-42,
+            -1e-42,
+        ]);
         for slope in [0.1f32, 0.01] {
             let want: Vec<f32> = x
                 .iter()
@@ -1372,7 +1407,12 @@ mod tests {
                 // of two zeros gives is not specified.
                 let same = |a: f32| a == *w || a.to_bits() == w.to_bits();
                 assert!(same(into[i]), "into, x = {}: {} against {w}", x[i], into[i]);
-                assert!(same(inplace[i]), "in place, x = {}: {} against {w}", x[i], inplace[i]);
+                assert!(
+                    same(inplace[i]),
+                    "in place, x = {}: {} against {w}",
+                    x[i],
+                    inplace[i]
+                );
             }
         }
     }
