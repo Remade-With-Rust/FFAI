@@ -505,7 +505,7 @@ pub mod tests {
     use super::*;
 
     /// Floats in [-1, 1) that repeat nowhere near a panel.
-    pub(crate) fn noise(n: usize, mut s: u32) -> Vec<f32> {
+    pub fn noise(n: usize, mut s: u32) -> Vec<f32> {
         (0..n)
             .map(|_| {
                 s ^= s << 13;
@@ -516,13 +516,13 @@ pub mod tests {
             .collect()
     }
 
-    pub(crate) fn bits(v: &[f32]) -> Vec<u32> {
+    pub fn bits(v: &[f32]) -> Vec<u32> {
         v.iter().map(|x| x.to_bits()).collect()
     }
 
     /// `f` on a pool of so many threads. The global one may well have one, and
     /// then a test of sharing out would compare the serial path with itself.
-    pub(crate) fn in_pool<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
+    pub fn in_pool<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
         rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("a pool").install(f)
     }
 

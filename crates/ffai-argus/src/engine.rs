@@ -1181,7 +1181,7 @@ pub(crate) mod tests {
     /// A tokenizer of the checkpoint's shape, small enough to read: digits
     /// split off, bytes, a few merges, and added tokens that neither strip nor
     /// normalise what is beside them.
-    pub(crate) fn mini_tokenizer() -> tokenizers::Tokenizer {
+    pub fn mini_tokenizer() -> tokenizers::Tokenizer {
         use serde_json::json;
         use tokenizers::pre_tokenizers::byte_level::ByteLevel;
         let mut alphabet: Vec<char> = ByteLevel::alphabet().into_iter().collect();

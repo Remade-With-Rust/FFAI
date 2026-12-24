@@ -2362,7 +2362,7 @@ fn rope_tables(cfg: &Cfg, device: &Device) -> CandleResult<(Tensor, Tensor)> {
 pub(crate) mod tiny {
     use super::*;
 
-    pub(crate) const CFG: Cfg = Cfg {
+    pub const CFG: Cfg = Cfg {
         layers: 2,
         hidden: 32,
         heads: 4,
@@ -2375,7 +2375,7 @@ pub(crate) mod tiny {
     };
 
     /// Heads as wide as the real tower's, so its own attention runs.
-    pub(crate) const WIDE: Cfg = Cfg {
+    pub const WIDE: Cfg = Cfg {
         hidden: 256,
         head_dim: 64,
         inter: 100,
@@ -2383,11 +2383,11 @@ pub(crate) mod tiny {
     };
 
     /// The tensors, and the `config.json` that goes with them.
-    pub(crate) fn checkpoint(vocab: usize) -> (VarBuilder<'static>, String) {
+    pub fn checkpoint(vocab: usize) -> (VarBuilder<'static>, String) {
         checkpoint_of(&CFG, vocab)
     }
 
-    pub(crate) fn checkpoint_of(cfg: &Cfg, vocab: usize) -> (VarBuilder<'static>, String) {
+    pub fn checkpoint_of(cfg: &Cfg, vocab: usize) -> (VarBuilder<'static>, String) {
         let d = Device::Cpu;
         let mut weights = std::collections::HashMap::new();
         let mut seed = 0x9E37_79B9_u32;
@@ -2467,8 +2467,8 @@ mod tests {
 
     /// The tower on this machine's kernels, and the same one on gemm.
     fn both_ways(cfg: Cfg) -> [TextTower; 2] {
-        let (vb, _) = tiny::checkpoint_of(&cfg, 50);
         type Pack = fn(&Tensor) -> CandleResult<Weight>;
+        let (vb, _) = tiny::checkpoint_of(&cfg, 50);
         let (ours, gemm): (Pack, Pack) = (Weight::new, |w| Ok(Weight::Dense(w.contiguous()?)));
         [ours, gemm].map(|pack| TextTower::load_with(&vb, cfg, &Device::Cpu, pack).expect("tower"))
     }
