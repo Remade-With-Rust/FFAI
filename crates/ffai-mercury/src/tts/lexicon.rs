@@ -158,9 +158,15 @@ impl Lexicon {
     /// Parse a cmudict.dict file: `word PH0 PH1 ...` per line, variants as
     /// `word(2)`, comments after `#`.
     pub fn load(path: &Path) -> Result<Self> {
-        // Latin-1: a handful of entries (déjà, café...) are not UTF-8.
+        // Latin-1: some editions have entries (déjà, café...) that are not
+        // UTF-8, and there every byte is one character. The pinned edition is
+        // plain ASCII, where the bytes are the text already.
         let bytes = std::fs::read(path)?;
-        let text: String = bytes.iter().map(|&b| b as char).collect();
+        let text = if bytes.is_ascii() {
+            String::from_utf8_lossy(&bytes)
+        } else {
+            bytes.iter().map(|&b| b as char).collect()
+        };
         // The real file has 28.7 bytes per word and 4.5 per phone. Reserving a
         // little more than that spares growing (and rehashing) on the way; both
         // are bounded by the size of the file.
