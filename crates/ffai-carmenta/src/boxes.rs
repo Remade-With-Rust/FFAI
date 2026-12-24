@@ -164,7 +164,23 @@ fn line_span(line: &[DetBox]) -> (usize, usize) {
 }
 
 /// Union bbox of a line's boxes.
+///
+/// The `DBNet` path never puts more than one box in a line, and the ordering
+/// asks for this several times a line at every node and twice for each
+/// comparison of its sorts. So the one-box answer, the box itself, is given in
+/// line, where a caller that wants one edge reads one field; the general fold
+/// stays a call.
+#[inline]
 pub fn line_bbox(line: &[DetBox]) -> DetBox {
+    match line {
+        [b] => DetBox { score: 0.0f32.max(b.score), ..*b },
+        _ => union_bbox(line),
+    }
+}
+
+/// [`line_bbox`] of any number of boxes.
+#[inline(never)]
+fn union_bbox(line: &[DetBox]) -> DetBox {
     DetBox {
         x0: line.iter().map(|b| b.x0).min().unwrap_or(0),
         y0: line.iter().map(|b| b.y0).min().unwrap_or(0),
@@ -180,6 +196,24 @@ mod tests {
 
     fn db(x0: usize, y0: usize, x1: usize, y1: usize) -> Vec<DetBox> {
         vec![DetBox { x0, y0, x1, y1, score: 1.0 }]
+    }
+
+    /// The one-box shortcut against the fold, scores and all.
+    #[test]
+    fn line_bbox_of_one_box_is_the_folds() {
+        for score in [0.93f32, 0.0, -0.5, f32::NAN, 1.0] {
+            let line = [DetBox { x0: 7, y0: 11, x1: 190, y1: 42, score }];
+            let (got, want) = (line_bbox(&line), union_bbox(&line));
+            assert_eq!((got.x0, got.y0, got.x1, got.y1), (want.x0, want.y0, want.x1, want.y1));
+            assert_eq!(got.score.to_bits(), want.score.to_bits(), "score {score}");
+        }
+        assert_eq!(line_bbox(&[]).x1, 0);
+        let two = [
+            DetBox { x0: 7, y0: 11, x1: 19, y1: 42, score: 0.5 },
+            DetBox { x0: 3, y0: 12, x1: 30, y1: 40, score: 0.75 },
+        ];
+        let b = line_bbox(&two);
+        assert_eq!((b.x0, b.y0, b.x1, b.y1, b.score), (3, 11, 30, 42, 0.75));
     }
 
     /// Row-order minima against the column-by-column fold they replaced.
