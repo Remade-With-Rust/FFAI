@@ -1455,6 +1455,11 @@ impl TextTower {
         Ok(logits)
     }
 
+    /// The `(vocab, hidden)` token embedding table.
+    pub(crate) const fn embedding_table(&self) -> &Tensor {
+        &self.embed
+    }
+
     /// Embed token ids through the tower's own table.
     ///
     /// # Errors

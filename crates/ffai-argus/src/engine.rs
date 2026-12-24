@@ -36,7 +36,7 @@ use ffai_core::types::{ImageBuffer, PixelFormat, TimedSegment, VideoFrame};
 
 use crate::decode::TextDecoder;
 use crate::preprocess::preprocess_rgb8_opts;
-use crate::prompt::PromptLayout;
+use crate::prompt::{PromptLayout, TextRows};
 use crate::vision::SmolVlmVision;
 
 /// Memoised token ids of each `(rows, cols)` image block.
@@ -821,8 +821,14 @@ fn assemble(
             m.max_positions
         )));
     }
-    // Embed only the TEXT positions: every image position's embedding was
-    // looked up and then overwritten by the merge.
+    // Each text row straight from the table into the prompt.
+    if let Some(table) = dec.embedding_table() {
+        let rows = TextRows::Table(table);
+        let merged = crate::prompt::merge_blocks(rows, blocks, &ids, m.image_token_id)?;
+        return Ok((ids, merged));
+    }
+    // candle's tower keeps its table private, so it embeds the text positions
+    // into a tensor of their own first.
     let text_ids: Vec<u32> = raw
         .iter()
         .zip(&ids)
@@ -832,7 +838,7 @@ fn assemble(
     let n_text = text_ids.len();
     let id_tensor = Tensor::from_vec(text_ids, (1, n_text), &m.device)?;
     let text_embeds = dec.embed(&id_tensor)?;
-    let merged = crate::prompt::merge_blocks(&text_embeds, blocks, &ids, m.image_token_id)?;
+    let merged = crate::prompt::merge_blocks(TextRows::Embedded(&text_embeds), blocks, &ids, m.image_token_id)?;
     Ok((ids, merged))
 }
 

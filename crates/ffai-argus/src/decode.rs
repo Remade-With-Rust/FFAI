@@ -321,6 +321,12 @@ impl TextDecoder {
         m.forward_input_embed(embeds, index_pos, &mut self.cache)
     }
 
+    /// The `(vocab, dim)` embedding table [`Self::embed`] reads, when our tower
+    /// is the one loaded; candle's keeps its table private.
+    pub(crate) fn embedding_table(&self) -> Option<&Tensor> {
+        self.ours.as_ref().map(crate::text::TextTower::embedding_table)
+    }
+
     /// Embed token ids through the tower's own table.
     pub fn embed(&self, ids: &Tensor) -> CandleResult<Tensor> {
         if let Some(t) = self.ours.as_ref() {
