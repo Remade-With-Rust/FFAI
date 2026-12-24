@@ -202,18 +202,34 @@ unsafe fn block_avx2<const CO: usize>(
                 }
             }
         }
-        let mut tmp = [0f32; 24];
+        // Where the tile starts, once for all its channels. `y < h` holds for
+        // every position below `n`.
+        let (y0, x0) = (tile / sw, tile % sw);
         for (i, ai) in a.iter().enumerate() {
+            let plane = out.as_mut_ptr().cast::<f32>().add((co0 + i) * h * wd);
+            if x0 + 24 <= wd {
+                // The tile lies inside one image row: three stores.
+                let row = plane.add(y0 * wd + x0);
+                _mm256_storeu_ps(row, ai[0]);
+                _mm256_storeu_ps(row.add(8), ai[1]);
+                _mm256_storeu_ps(row.add(16), ai[2]);
+                continue;
+            }
+            // It runs over the end of one or more rows. The two padded columns
+            // accumulate garbage by design; they are simply not written back.
+            let mut tmp = [0f32; 24];
             _mm256_storeu_ps(tmp.as_mut_ptr(), ai[0]);
             _mm256_storeu_ps(tmp.as_mut_ptr().add(8), ai[1]);
             _mm256_storeu_ps(tmp.as_mut_ptr().add(16), ai[2]);
-            for (k, t) in tmp.iter().enumerate() {
-                let pos = tile + k;
-                let (y, x) = (pos / sw, pos % sw);
-                // The two padded columns accumulate garbage by design; they
-                // are simply not written back.
-                if x < wd && y < h {
-                    *out.get_unchecked_mut((co0 + i) * h * wd + y * wd + x) = MaybeUninit::new(*t);
+            let (mut row, mut x) = (y0 * wd, x0);
+            for t in tmp {
+                if x < wd {
+                    *plane.add(row + x) = t;
+                }
+                x += 1;
+                if x == sw {
+                    x = 0;
+                    row += wd;
                 }
             }
         }
