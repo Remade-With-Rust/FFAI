@@ -89,7 +89,7 @@ unsafe fn gelu_plus_avx2(o: &mut [f32], x: &[f32], bias: &[f32]) {
     use std::arch::x86_64::{
         _mm256_add_ps, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_storeu_ps,
     };
-    const A: f32 = -2.0 * std::f32::consts::LOG2_E * 0.797_884_56;
+    const A: f32 = -2.0 * std::f32::consts::LOG2_E * 0.797_884_6;
     let exp = Exp::new();
     let hi = _mm256_set1_ps(125.0);
     let (a, b) = (_mm256_set1_ps(A), _mm256_set1_ps(A * 0.044_715));
