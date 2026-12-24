@@ -473,6 +473,59 @@ pub(super) unsafe fn gemv_vnni(codes: &[u8], a: &[i8], a_sum: i32, y: &mut [i32]
     }
 }
 
+/// Lane `t` is the sum of `acc[t]`'s eight, for `T <= 8` tokens (the other lanes 0): three
+/// levels of pairwise adds shared by the tile, where a token at a time needs three shuffles and
+/// three adds each. Wrapping `i32`, so any order gives the same.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn hsum_tile<const T: usize>(acc: [__m256i; T]) -> __m256i {
+    let zero = _mm256_setzero_si256();
+    let at = |t: usize| if t < T { acc[t] } else { zero };
+    let pair = |t: usize| {
+        if t < T {
+            _mm256_hadd_epi32(at(t), at(t + 1))
+        } else {
+            zero
+        }
+    };
+    // Four tokens' sums in each 128-bit half, a half a half of the accumulators.
+    let low = _mm256_hadd_epi32(pair(0), pair(2));
+    if T <= 4 {
+        let s = _mm_add_epi32(
+            _mm256_castsi256_si128(low),
+            _mm256_extracti128_si256::<1>(low),
+        );
+        return _mm256_zextsi128_si256(s);
+    }
+    let high = _mm256_hadd_epi32(pair(4), pair(6));
+    _mm256_add_epi32(
+        _mm256_permute2x128_si256::<0x20>(low, high),
+        _mm256_permute2x128_si256::<0x31>(low, high),
+    )
+}
+
+/// The first `T <= 8` lanes of `v` to `y`, and nothing past them (the next tile's or the next
+/// row's results lie there).
+///
+/// # Safety
+/// AVX2; `y` writable for `T` values.
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn store_tile<const T: usize>(y: *mut i32, v: __m256i) {
+    // SAFETY: 8, 4 or `T` values are written; the last from an array of 8.
+    unsafe {
+        if T == 8 {
+            _mm256_storeu_si256(y.cast(), v);
+        } else if T == 4 {
+            _mm_storeu_si128(y.cast(), _mm256_castsi256_si128(v));
+        } else {
+            let mut all = [0i32; 8];
+            _mm256_storeu_si256(all.as_mut_ptr().cast(), v);
+            std::ptr::copy_nonoverlapping(all.as_ptr(), y, T);
+        }
+    }
+}
+
 /// # Safety
 /// AVX2 + AVX-VNNI; as [`gemm_tile_ssse3`].
 #[target_feature(enable = "avx2,avxvnni")]
@@ -502,12 +555,9 @@ unsafe fn gemm_tile_vnni<const T: usize>(
             }
         }
     }
-    for (o, v) in out.iter_mut().zip(acc) {
-        *o = hsum_epi32(_mm_add_epi32(
-            _mm256_castsi256_si128(v),
-            _mm256_extracti128_si256::<1>(v),
-        ));
-    }
+    assert!(out.len() >= T);
+    // SAFETY: `T` values fit in `out`.
+    unsafe { store_tile::<T>(out.as_mut_ptr(), hsum_tile(acc)) };
 }
 
 /// Two rows by `T` tokens: each activation load feeds two `vpdpbusd` (one a row) and each
@@ -531,12 +581,6 @@ unsafe fn gemm_tile_vnni_2r<const T: usize>(
     y: *mut i32,
 ) {
     let mask = _mm256_set1_epi8(3);
-    let h = |v: __m256i| {
-        hsum_epi32(_mm_add_epi32(
-            _mm256_castsi256_si128(v),
-            _mm256_extracti128_si256::<1>(v),
-        ))
-    };
     for p in 0..pairs {
         // SAFETY: both rows and both outputs are inside what the caller vouches for.
         let (r0, r1, o0, o1) = unsafe {
@@ -567,12 +611,10 @@ unsafe fn gemm_tile_vnni_2r<const T: usize>(
                 group!(0, 3);
             }
         }
-        for t in 0..T {
-            // SAFETY: the caller's outputs hold `T` tokens a row.
-            unsafe {
-                *o0.add(t) = h(acc0[t]);
-                *o1.add(t) = h(acc1[t]);
-            }
+        // SAFETY: the caller's outputs hold `T` tokens a row.
+        unsafe {
+            store_tile::<T>(o0, hsum_tile(acc0));
+            store_tile::<T>(o1, hsum_tile(acc1));
         }
     }
 }
@@ -661,12 +703,7 @@ unsafe fn gemm_tile_avx2<const T: usize>(
     let blocks = cols / 128;
     for r in 0..rows {
         // SAFETY: row `r` and its `T` outputs are inside what the caller vouches for.
-        let (row, out) = unsafe {
-            (
-                codes.add(r * (cols / 4)),
-                std::slice::from_raw_parts_mut(y.add(r * m), T),
-            )
-        };
+        let (row, out) = unsafe { (codes.add(r * (cols / 4)), y.add(r * m)) };
         // Block `$b`'s four products a token, onto that token's i16 lanes; with `first`, begun
         // from the block's own first product instead of added to a zero.
         macro_rules! block {
@@ -713,12 +750,8 @@ unsafe fn gemm_tile_avx2<const T: usize>(
             }
             b0 += I16_BLOCKS;
         }
-        for (o, v) in out.iter_mut().zip(acc) {
-            *o = hsum_epi32(_mm_add_epi32(
-                _mm256_castsi256_si128(v),
-                _mm256_extracti128_si256::<1>(v),
-            ));
-        }
+        // SAFETY: the caller's outputs hold `T` tokens a row.
+        unsafe { store_tile::<T>(out, hsum_tile(acc)) };
     }
 }
 
