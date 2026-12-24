@@ -19,11 +19,7 @@
 use ffai_core::engine::{VlmEngine, VlmOptions};
 use ffai_core::types::{ImageBuffer, PixelFormat, VideoFrame};
 
-use std::path::{Path, PathBuf};
-
-fn manifests() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models")
-}
+mod common;
 
 /// Small, distinct, non-blank frames. Small because every frame is a tower
 /// pass; distinct because identical frames would let a windowing bug that
@@ -54,10 +50,6 @@ fn frames(n: usize, step: f64) -> Vec<VideoFrame> {
         .collect()
 }
 
-fn engine() -> ffai_argus::SmolVlm {
-    ffai_argus::SmolVlm::with_manifest_dir(manifests())
-}
-
 fn opts(window: usize) -> VlmOptions {
     VlmOptions {
         prompt: Some("What is happening?".into()),
@@ -71,15 +63,11 @@ fn opts(window: usize) -> VlmOptions {
 
 #[test]
 fn windows_tile_the_timeline_without_gaps_or_overlap() {
-    let e = engine();
-    let f = frames(7, 0.5);
-    let track = match e.describe_video(&f, &opts(3)) {
-        Ok(t) => t,
-        Err(err) => {
-            eprintln!("SKIP: engine unavailable: {err}");
-            return;
-        }
+    let Some(e) = common::engine() else {
+        return;
     };
+    let f = frames(7, 0.5);
+    let track = e.describe_video(&f, &opts(3)).expect("the engine is loaded, so this clip has a track");
 
     // 7 frames in windows of 3 = 3 captions (3 + 3 + 1). The remainder window
     // must produce a segment too; dropping it silently loses the tail of every
@@ -112,15 +100,11 @@ fn windows_tile_the_timeline_without_gaps_or_overlap() {
 
 #[test]
 fn a_window_of_one_degenerates_to_per_frame_captioning() {
-    let e = engine();
-    let f = frames(3, 1.0);
-    let track = match e.describe_video(&f, &opts(1)) {
-        Ok(t) => t,
-        Err(err) => {
-            eprintln!("SKIP: engine unavailable: {err}");
-            return;
-        }
+    let Some(e) = common::engine() else {
+        return;
     };
+    let f = frames(3, 1.0);
+    let track = e.describe_video(&f, &opts(1)).expect("the engine is loaded, so this clip has a track");
     assert_eq!(track.len(), 3, "window 1 is one caption per frame");
     for (i, s) in track.iter().enumerate() {
         assert!(
@@ -136,7 +120,7 @@ fn an_empty_clip_is_an_empty_track_not_an_error() {
     // A video that decoded no frames is the CALLER's problem to report — the
     // CLI says so by name. An engine that errored here would make "no frames"
     // and "the model failed" the same event.
-    let track = engine()
+    let track = ffai_argus::SmolVlm::with_manifest_dir(common::manifests())
         .describe_video(&[], &opts(4))
         .expect("empty input must not error");
     assert!(track.is_empty());
@@ -150,7 +134,9 @@ fn an_empty_clip_is_an_empty_track_not_an_error() {
 /// running 200 vision passes to discover the prompt was never going to fit.
 #[test]
 fn an_oversized_window_is_refused_before_any_work() {
-    let e = engine();
+    let Some(e) = common::engine() else {
+        return;
+    };
     let f = frames(200, 0.1);
     let t = std::time::Instant::now();
     let err = match e.describe_video(&f, &opts(200)) {
@@ -159,10 +145,6 @@ fn an_oversized_window_is_refused_before_any_work() {
     };
     let elapsed = t.elapsed();
     let msg = format!("{err}");
-    if msg.contains("manifest") || msg.contains("tokenizer") {
-        eprintln!("SKIP: engine unavailable: {msg}");
-        return;
-    }
     eprintln!("  refused in {elapsed:?}: {msg}");
     assert!(
         msg.contains("--window") || msg.contains("frames_per_window"),
