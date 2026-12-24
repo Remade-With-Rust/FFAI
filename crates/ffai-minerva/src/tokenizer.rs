@@ -14,6 +14,7 @@
 //! Gated on reference data from two independent oracles (Hugging Face and bitnet.cpp's server).
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use rusty_ternary::gguf::{Gguf, Value};
 use unicode_general_category::{GeneralCategory, get_general_category};
@@ -38,17 +39,86 @@ fn err(s: impl Into<String>) -> TokenizerError {
 const TYPE_CONTROL: u64 = 3;
 const TYPE_USER_DEFINED: u64 = 4;
 
+/// The tokenizer's tables: hashed by [`Fold`].
+type Table<K, V> = HashMap<K, V, BuildHasherDefault<Fold>>;
+
+/// A hash of a few multiplies for the tokenizer's short keys, where the standard one keeps a
+/// secret and pays for it at every lookup. No secret is needed: only the model file puts keys into
+/// these tables, and a text's words are looked up, never stored. A file made to collide can slow
+/// its own loading, as a longer one would.
+#[derive(Clone)]
+struct Fold(u64);
+
+/// An odd constant with no pattern in its bits (`2^64` over the golden ratio).
+const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
+
+impl Default for Fold {
+    fn default() -> Self {
+        // Pi's digits: any value that is not zero.
+        Self(0x243f_6a88_85a3_08d3)
+    }
+}
+
+impl Fold {
+    /// Fold the 128-bit product, so every bit of `x` reaches the low bits a table starts at and
+    /// the high ones it tags with.
+    #[inline]
+    fn mix(&mut self, x: u64) {
+        let p = u128::from(self.0 ^ x) * u128::from(GOLDEN);
+        #[expect(clippy::cast_possible_truncation, reason = "the two halves")]
+        let (low, high) = (p as u64, (p >> 64) as u64);
+        self.0 = low ^ high;
+    }
+}
+
+impl Hasher for Fold {
+    #[inline]
+    fn write(&mut self, b: &[u8]) {
+        let n = b.len();
+        self.0 = self
+            .0
+            .wrapping_add((n as u64).wrapping_mul(0xd6e8_feb8_6659_fd93));
+        // Eight bytes a step; the last step reads back over bytes already in, not a short tail.
+        if let Some(last) = b.last_chunk::<8>() {
+            for word in b[..n - 1].as_chunks::<8>().0 {
+                self.mix(u64::from_le_bytes(*word));
+            }
+            self.mix(u64::from_le_bytes(*last));
+        } else if let (Some(a), Some(z)) = (b.first_chunk::<4>(), b.last_chunk::<4>()) {
+            self.mix(u64::from(u32::from_le_bytes(*a)) | u64::from(u32::from_le_bytes(*z)) << 32);
+        } else if n > 0 {
+            self.mix(u64::from(b[0]) | u64::from(b[n / 2]) << 8 | u64::from(b[n - 1]) << 16);
+        }
+    }
+
+    /// What ends a `str`: the length is in already.
+    #[inline]
+    fn write_u8(&mut self, x: u8) {
+        self.0 = self.0.wrapping_add(u64::from(x));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, x: u32) {
+        self.mix(u64::from(x));
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 /// A model's tokenizer.
 #[derive(Debug, Clone)]
 pub struct Tokenizer {
     /// Each id's bytes when decoded (a special's own text).
     bytes: Vec<Vec<u8>>,
     /// Token text (GPT-2 byte alphabet) to id.
-    vocab: HashMap<String, u32>,
+    vocab: Table<String, u32>,
     /// A mergeable pair of ids to (rank, merged id).
-    merges: HashMap<(u32, u32), (u32, u32)>,
+    merges: Table<(u32, u32), (u32, u32)>,
     /// Special-token text to id.
-    specials: HashMap<String, u32>,
+    specials: Table<String, u32>,
     /// Longest special-token text, in chars.
     special_max: usize,
     /// The bytes a special-token text starts with (never a continuation byte).
@@ -143,8 +213,9 @@ impl Tokenizer {
         for (b, &c) in (0u8..=255).zip(&byte_char) {
             char_byte[c as usize] = Some(b);
         }
-        let mut vocab = HashMap::with_capacity(tokens.len());
-        let mut specials = HashMap::new();
+        let mut vocab =
+            Table::with_capacity_and_hasher(tokens.len(), BuildHasherDefault::default());
+        let mut specials = Table::default();
         let mut bytes = Vec::with_capacity(tokens.len());
         for (i, t) in tokens.iter().enumerate() {
             let id = u32::try_from(i).map_err(|_| err("vocabulary too large"))?;
@@ -165,7 +236,8 @@ impl Tokenizer {
             }
             vocab.insert((*t).to_owned(), id);
         }
-        let mut merges = HashMap::with_capacity(merges_text.len());
+        let mut merges =
+            Table::with_capacity_and_hasher(merges_text.len(), BuildHasherDefault::default());
         let mut pair = String::new();
         for (rank, m) in merges_text.iter().enumerate() {
             let Some((l, r)) = m.split_once(' ') else {
@@ -956,13 +1028,74 @@ mod tests {
         }
     }
 
+    /// Keys as a vocabulary's and a merge table's spread as chance would: no two alike in all 64
+    /// bits, no crowd in the low bits a table starts at, nor in the high seven it tags with.
+    #[test]
+    fn the_tables_hash_spreads_their_keys() {
+        use std::hash::Hash;
+        fn hash(k: impl Hash) -> u64 {
+            let mut h = Fold::default();
+            k.hash(&mut h);
+            h.finish()
+        }
+        let letters: Vec<char> = ('a'..='z')
+            .chain('0'..='9')
+            .chain(['\u{120}', '.'])
+            .collect();
+        let mut short: Vec<String> = letters.iter().map(char::to_string).collect();
+        for start in [0, letters.len()] {
+            for i in start..short.len() {
+                let longer: Vec<String> = letters
+                    .iter()
+                    .map(|&c| format!("{}{c}", short[i]))
+                    .collect();
+                short.extend(longer);
+            }
+        }
+        short.sort_unstable();
+        short.dedup();
+        let sets: [Vec<u64>; 4] = [
+            short.iter().map(hash).collect(),
+            (0..60_000)
+                .map(|i| hash(format!("\u{120}token{i}")))
+                .collect(),
+            (0..4_000).map(|n| hash("x".repeat(n))).collect(),
+            (0..65_536u32).map(|i| hash((i >> 8, i & 255))).collect(),
+        ];
+        for (at, mut set) in sets.into_iter().enumerate() {
+            let n = set.len();
+            // Sixteen slots' worth of keys on average in each low part, and 1/128 in each high.
+            let parts = (n / 16).next_power_of_two();
+            let (mut low, mut high) = (vec![0usize; parts], vec![0usize; 128]);
+            for &h in &set {
+                low[(h % parts as u64) as usize] += 1;
+                high[(h >> 57) as usize] += 1;
+            }
+            let (low, high) = (low.iter().max(), high.iter().max());
+            assert!(low < Some(&48), "set {at}: {low:?} keys start alike");
+            assert!(
+                high < Some(&(n / 128 * 2)),
+                "set {at}: {high:?} of {n} tagged alike"
+            );
+            set.sort_unstable();
+            set.dedup();
+            assert_eq!(set.len(), n, "set {at}: two keys with one hash");
+        }
+    }
+
     #[test]
     fn the_tables_and_the_encoder_match_the_plain_ones() {
         let (t, p) = (tiny_tokenizer(), Plain::new());
         assert_eq!(t.bos, Some(7));
         assert_eq!(t.bytes, p.bytes);
-        assert_eq!(t.vocab, p.vocab);
-        assert_eq!(t.merges, p.merges);
+        assert_eq!(
+            t.vocab.clone().into_iter().collect::<HashMap<_, _>>(),
+            p.vocab
+        );
+        assert_eq!(
+            t.merges.clone().into_iter().collect::<HashMap<_, _>>(),
+            p.merges
+        );
         assert_eq!(t.merges.len(), 16);
         let pieces = [
             "hello",
