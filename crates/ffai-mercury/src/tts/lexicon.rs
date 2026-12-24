@@ -21,12 +21,30 @@ pub struct Phone {
     pub stress: u8,
 }
 
-/// The 39 ARPABET symbols, alphabetical. Index = `Phone::sym`.
-pub const SYMBOLS: &[&str] = &[
-    "AA", "AE", "AH", "AO", "AW", "AY", "B", "CH", "D", "DH", "EH", "ER", "EY", "F", "G", "HH",
-    "IH", "IY", "JH", "K", "L", "M", "N", "NG", "OW", "OY", "P", "R", "S", "SH", "T", "TH", "UH",
-    "UW", "V", "W", "Y", "Z", "ZH",
-];
+/// One list for the names and their indices, so that the two cannot drift.
+macro_rules! arpabet {
+    ($($sym:ident)*) => {
+        /// The 39 ARPABET symbols, alphabetical. Index = `Phone::sym`.
+        pub const SYMBOLS: &[&str] = &[$(stringify!($sym)),*];
+
+        /// Each symbol's index, by name: `arpa::AH` is what `Phone::sym` holds
+        /// for `AH`. The mapping rules match on these, not on strings.
+        // The rules name most of the symbols, not all: a consonant that maps to
+        // its own letter needs no arm.
+        #[allow(dead_code)]
+        pub(crate) mod arpa {
+            #[repr(u8)]
+            enum Index { $($sym),* }
+            $(pub const $sym: u8 = Index::$sym as u8;)*
+        }
+    };
+}
+
+arpabet! {
+    AA AE AH AO AW AY B CH D DH EH ER EY F G HH
+    IH IY JH K L M N NG OW OY P R S SH T TH UH
+    UW V W Y Z ZH
+}
 
 impl Phone {
     #[must_use]
@@ -38,21 +56,22 @@ impl Phone {
     #[must_use]
     pub fn is_vowel(&self) -> bool {
         matches!(
-            self.symbol(),
-            "AA" | "AE"
-                | "AH"
-                | "AO"
-                | "AW"
-                | "AY"
-                | "EH"
-                | "ER"
-                | "EY"
-                | "IH"
-                | "IY"
-                | "OW"
-                | "OY"
-                | "UH"
-                | "UW"
+            self.sym,
+            arpa::AA
+                | arpa::AE
+                | arpa::AH
+                | arpa::AO
+                | arpa::AW
+                | arpa::AY
+                | arpa::EH
+                | arpa::ER
+                | arpa::EY
+                | arpa::IH
+                | arpa::IY
+                | arpa::OW
+                | arpa::OY
+                | arpa::UH
+                | arpa::UW
         )
     }
 
@@ -183,5 +202,26 @@ mod tests {
         // First variant wins; `the(2)` must not override.
         assert_eq!(lex.lookup("the").unwrap()[1].symbol(), "AH");
         assert_eq!(lex.lookup("missing"), None);
+    }
+
+    #[test]
+    fn symbol_indices_match_their_names() {
+        // `parse` finds a symbol by binary search.
+        assert!(SYMBOLS.is_sorted());
+        assert_eq!(SYMBOLS.len(), 39);
+        for (name, index) in [("AA", arpa::AA), ("NG", arpa::NG), ("ZH", arpa::ZH)] {
+            assert_eq!(SYMBOLS[usize::from(index)], name);
+        }
+        // The string form of `is_vowel`: the vowels are the symbols that begin
+        // with a vowel letter.
+        for (sym, name) in (0u8..).zip(SYMBOLS) {
+            let phone = Phone { sym, stress: 0 };
+            assert_eq!(phone.symbol(), *name);
+            assert_eq!(
+                phone.is_vowel(),
+                name.starts_with(['A', 'E', 'I', 'O', 'U']),
+                "{name}"
+            );
+        }
     }
 }

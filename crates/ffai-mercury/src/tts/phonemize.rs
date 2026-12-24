@@ -23,7 +23,7 @@ use std::path::Path;
 
 use ffai_core::error::{Error, Result};
 
-use super::lexicon::{Lexicon, Phone};
+use super::lexicon::{Lexicon, Phone, arpa};
 use super::normalize::normalize;
 
 pub struct Phonemizer {
@@ -332,31 +332,31 @@ fn arpa_to_espeak(word: &str, phones: &[Phone]) -> String {
         }
         let prev = i.checked_sub(1).map(|j| phones[j]);
         let next = phones.get(i + 1);
-        let next_sym = next.map(super::lexicon::Phone::symbol);
+        let next_sym = next.map(|n| n.sym);
 
         if p.is_vowel() && p.stress == 1 {
             out.push('ˈ');
         }
 
-        match p.symbol() {
+        match p.sym {
             // ---- vowels ----
             // The CLOTH set: espeak en-us uses short ɔ before voiceless
             // fricatives for BOTH CMU AA and AO (`soft` sˈɔft, `costs`
             // kˈɔsts, `boss` bˈɔs) — see the AO arm below.
-            "AA" => {
+            arpa::AA => {
                 if (next.is_none() && (word.ends_with("aw") || word.ends_with("aws")))
                     || word.contains("au")
                 {
                     // Spelled -aw / -au-: espeak says ɔː (`raw`, `caught`).
                     out.push_str("ɔː");
-                } else if next_sym == Some("L") && word.contains("al") {
+                } else if next_sym == Some(arpa::L) && word.contains("al") {
                     // Spelled -al-: `fallen` → fˈɔːlən; but `polish`,
                     // `revolved` keep ɑː — the spelling decides.
                     out.push_str("ɔː");
-                } else if prev.is_some_and(|q| q.symbol() == "W") && next_sym == Some("N") {
+                } else if prev.is_some_and(|q| q.sym == arpa::W) && next_sym == Some(arpa::N) {
                     // w_n: `want` → wˈɔnt, `wander` → wˈɔndɚ.
                     out.push('ɔ');
-                } else if matches!(next_sym, Some("S" | "F" | "TH")) {
+                } else if matches!(next_sym, Some(arpa::S | arpa::F | arpa::TH)) {
                     out.push('ɔ');
                 } else {
                     out.push_str("ɑː");
@@ -364,17 +364,17 @@ fn arpa_to_espeak(word: &str, phones: &[Phone]) -> String {
             }
             // Word-initial unstressed a- reduces to ɐ whatever CMU calls it
             // (`abrupt` AH0 → ɐ, `admire` AE0 → ɐ).
-            "AE" => {
+            arpa::AE => {
                 if p.stress == 0 && i == 0 {
                     out.push('ɐ');
                 } else {
                     out.push('æ');
                 }
             }
-            "AH" => {
+            arpa::AH => {
                 if p.stress > 0 {
                     out.push('ʌ');
-                } else if i == 0 && next_sym == Some("R") {
+                } else if i == 0 && next_sym == Some(arpa::R) {
                     // `around` → ɚɹˈaʊnd: initial a- before r is ɚ, not ɐ.
                     out.push('ɚ');
                 } else if i == 0 && word.starts_with("un") {
@@ -384,12 +384,10 @@ fn arpa_to_espeak(word: &str, phones: &[Phone]) -> String {
                     out.push('ɐ');
                 } else if is_suffix_vowel(word, phones, i, "es")
                     || (is_suffix_vowel(word, phones, i, "ed")
-                        && next_sym == Some("D")
+                        && next_sym == Some(arpa::D)
                         && matches!(
-                            phones
-                                .get(i.wrapping_sub(1))
-                                .map(super::lexicon::Phone::symbol),
-                            Some("T" | "D")
+                            phones.get(i.wrapping_sub(1)).map(|q| q.sym),
+                            Some(arpa::T | arpa::D)
                         ))
                 {
                     // `-es` after sibilants and `-ed` after t/d: espeak ᵻ
@@ -401,7 +399,7 @@ fn arpa_to_espeak(word: &str, phones: &[Phone]) -> String {
                     // where espeak says kɹˈʊkɪd. Measured against the pinned
                     // espeak fixture, not reasoned.
                     out.push('ᵻ');
-                } else if is_suffix_vowel(word, phones, i, "est") && next_sym == Some("S") {
+                } else if is_suffix_vowel(word, phones, i, "est") && next_sym == Some(arpa::S) {
                     // superlative -est: espeak says ɪst (`simplest`).
                     out.push('ɪ');
                 } else if phones[i + 1..].iter().all(|q| !q.is_vowel())
@@ -431,14 +429,14 @@ fn arpa_to_espeak(word: &str, phones: &[Phone]) -> String {
                     out.push('ə');
                 }
             }
-            "AO" => match next_sym {
-                Some("S" | "F" | "TH" | "G" | "NG") => out.push('ɔ'),
+            arpa::AO => match next_sym {
+                Some(arpa::S | arpa::F | arpa::TH | arpa::G | arpa::NG) => out.push('ɔ'),
                 _ => out.push_str("ɔː"),
             },
-            "AW" => out.push_str("aʊ"),
-            "AY" => out.push_str("aɪ"),
-            "EH" => out.push('ɛ'),
-            "ER" => {
+            arpa::AW => out.push_str("aʊ"),
+            arpa::AY => out.push_str("aɪ"),
+            arpa::EH => out.push('ɛ'),
+            arpa::ER => {
                 if p.stress == 0 && next.is_some_and(super::lexicon::Phone::is_vowel) {
                     // ER0 before a vowel: word-initially it keeps its vowel
                     // (`around` ER0 AW1.. → ɚɹˈaʊnd); mid-word it elides to
@@ -461,8 +459,8 @@ fn arpa_to_espeak(word: &str, phones: &[Phone]) -> String {
                     out.push('ɚ');
                 }
             }
-            "EY" => out.push_str("eɪ"),
-            "IH" => {
+            arpa::EY => out.push_str("eɪ"),
+            arpa::IH => {
                 // Pre-stress reduction to ᵻ happens word-internally only:
                 // `cement` → sᵻmˈɛnt but `enough` → ɪnˈʌf — and not in
                 // dis-/des- prefixes (`discuss` → dɪskˈʌs, `designed` →
@@ -478,8 +476,8 @@ fn arpa_to_espeak(word: &str, phones: &[Phone]) -> String {
                     out.push('ɪ');
                 }
             }
-            "IY" => {
-                if next_sym == Some("R") {
+            arpa::IY => {
+                if next_sym == Some(arpa::R) {
                     // Before R: ɪ when the R closes the syllable (`here` →
                     // hˈɪɹ), iə when a vowel follows (`hero` → hˈiəɹoʊ).
                     if phones
@@ -504,11 +502,11 @@ fn arpa_to_espeak(word: &str, phones: &[Phone]) -> String {
                     out.push('i');
                 }
             }
-            "OW" => out.push_str("oʊ"),
-            "OY" => out.push_str("ɔɪ"),
-            "UH" => out.push('ʊ'),
-            "UW" => {
-                if next_sym == Some("R") {
+            arpa::OW => out.push_str("oʊ"),
+            arpa::OY => out.push_str("ɔɪ"),
+            arpa::UH => out.push('ʊ'),
+            arpa::UW => {
+                if next_sym == Some(arpa::R) {
                     // `poor` → pˈʊɹ: uː laxes before r.
                     out.push('ʊ');
                 } else {
@@ -516,17 +514,17 @@ fn arpa_to_espeak(word: &str, phones: &[Phone]) -> String {
                 }
             }
             // ---- consonants ----
-            "T" => {
+            arpa::T => {
                 // Glottal syllabic n: vowel + T + ə + word-final N (+s/z)
                 // → ʔn̩ (`button` → bˈʌʔn̩, `kittens` → kˈɪʔn̩z).
                 // ...but not after r-colored vowels: `curtain` → kˈɜːtən.
-                let glottal = prev.is_some_and(|q| q.is_vowel() && q.symbol() != "ER")
-                    && matches!(next_sym, Some("AH"))
+                let glottal = prev.is_some_and(|q| q.is_vowel() && q.sym != arpa::ER)
+                    && matches!(next_sym, Some(arpa::AH))
                     && next.is_some_and(|n| n.stress == 0)
-                    && phones.get(i + 2).is_some_and(|n| n.symbol() == "N")
+                    && phones.get(i + 2).is_some_and(|n| n.sym == arpa::N)
                     && phones
                         .get(i + 3)
-                        .is_none_or(|n| matches!(n.symbol(), "S" | "Z"));
+                        .is_none_or(|n| matches!(n.sym, arpa::S | arpa::Z));
                 if glottal {
                     out.push_str("ʔn̩");
                     skip = 2;
@@ -535,33 +533,34 @@ fn arpa_to_espeak(word: &str, phones: &[Phone]) -> String {
                 // In-word flap between a vowel (or r) and an unstressed
                 // vowel (`water` → wˈɔːɾɚ, `dirty` → dˈɜːɾi) — EXCEPT into
                 // the -ən syllable, which stays t (`curtain` → kˈɜːtən).
-                let into_schwa_n = matches!(next_sym, Some("AH"))
-                    && phones.get(i + 2).is_some_and(|n| n.symbol() == "N");
-                let flanked = prev.is_some_and(|q| q.is_vowel() || q.symbol() == "R")
+                let into_schwa_n = matches!(next_sym, Some(arpa::AH))
+                    && phones.get(i + 2).is_some_and(|n| n.sym == arpa::N);
+                let flanked = prev.is_some_and(|q| q.is_vowel() || q.sym == arpa::R)
                     && next.is_some_and(|n| n.is_vowel() && n.stress == 0)
                     && !into_schwa_n;
                 out.push(if flanked { 'ɾ' } else { 't' });
             }
-            "CH" => out.push_str("tʃ"),
-            "JH" => out.push_str("dʒ"),
-            "SH" => out.push('ʃ'),
-            "ZH" => out.push('ʒ'),
-            "TH" => out.push('θ'),
-            "DH" => out.push('ð'),
-            "NG" => out.push('ŋ'),
-            "HH" => out.push('h'),
-            "R" => {
+            arpa::CH => out.push_str("tʃ"),
+            arpa::JH => out.push_str("dʒ"),
+            arpa::SH => out.push('ʃ'),
+            arpa::ZH => out.push('ʒ'),
+            arpa::TH => out.push('θ'),
+            arpa::DH => out.push('ð'),
+            arpa::NG => out.push('ŋ'),
+            arpa::HH => out.push('h'),
+            arpa::R => {
                 // aɪ + ɹ collapses to aɪɚ when no vowel follows (`admire`
                 // → ɐdmˈaɪɚ) — the r-colored schwa absorbs the ɹ.
-                if prev.is_some_and(|q| q.symbol() == "AY") && next.is_none_or(|n| !n.is_vowel()) {
+                if prev.is_some_and(|q| q.sym == arpa::AY) && next.is_none_or(|n| !n.is_vowel()) {
                     out.push('ɚ');
                 } else {
                     out.push('ɹ');
                 }
             }
-            "Y" => out.push('j'),
-            "G" => out.push('ɡ'), // U+0261
-            other => out.push_str(&other.to_ascii_lowercase()),
+            arpa::Y => out.push('j'),
+            arpa::G => out.push('ɡ'), // U+0261
+            // B D F K L M N P S V W Z: espeak's letter is the symbol's own.
+            _ => out.push(char::from(p.symbol().as_bytes()[0].to_ascii_lowercase())),
         }
     }
     out
@@ -874,5 +873,21 @@ edge EH1 JH\n";
         let p = phonemizer();
         let out = p.phonemize("zorblat").unwrap();
         assert!(out.starts_with('ˈ') && out.len() > 3, "{out}");
+    }
+
+    #[test]
+    fn a_consonant_without_a_rule_is_its_own_letter() {
+        // The arm without a name in `arpa_to_espeak` writes one byte. Every
+        // symbol it takes has to be one letter, or the rest would be lost.
+        const RULED: [&str; 12] = [
+            "T", "CH", "JH", "SH", "ZH", "TH", "DH", "NG", "HH", "R", "Y", "G",
+        ];
+        for (sym, name) in (0u8..).zip(crate::tts::lexicon::SYMBOLS) {
+            let phone = Phone { sym, stress: 0 };
+            if phone.is_vowel() || RULED.contains(name) {
+                continue;
+            }
+            assert_eq!(arpa_to_espeak("x", &[phone]), name.to_ascii_lowercase());
+        }
     }
 }
