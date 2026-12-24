@@ -262,45 +262,7 @@ pub fn cluster<E: AsRef<[f32]>>(
         }
     }
 
-    // Each item starts in its own cluster; `members` tracks live clusters.
-    let mut members: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
-    let target = max_speakers.unwrap_or(1).max(1);
-
-    loop {
-        if members.len() <= 1 || (max_speakers.is_some() && members.len() <= target) {
-            break;
-        }
-        // Closest pair by average linkage.
-        let mut best: Option<(usize, usize, f32)> = None;
-        for i in 0..members.len() {
-            for j in (i + 1)..members.len() {
-                let mut sum = 0.0f32;
-                // |i|·|j| terms, each a table read; the count is the product.
-                let count = members[i].len() * members[j].len();
-                for &a in &members[i] {
-                    for &b in &members[j] {
-                        sum += dist[a * n + b];
-                    }
-                }
-                let d = if count > 0 {
-                    sum / count as f32
-                } else {
-                    f32::MAX
-                };
-                if best.as_ref().is_none_or(|(_, _, bd)| d < *bd) {
-                    best = Some((i, j, d));
-                }
-            }
-        }
-        let Some((i, j, d)) = best else { break };
-        // With a speaker count given, merge regardless of distance until the
-        // count is reached; otherwise stop at the threshold.
-        if max_speakers.is_none() && d > threshold {
-            break;
-        }
-        let moved = members.remove(j);
-        members[i].extend(moved);
-    }
+    let members = merge_closest(&dist, n, threshold, max_speakers);
 
     // Label by first appearance, so SPEAKER_00 is whoever spoke first — a
     // stable, explainable ordering rather than whatever the merge order left.
@@ -318,6 +280,110 @@ pub fn cluster<E: AsRef<[f32]>>(
         }
     }
     labels
+}
+
+/// The merge loop of [`cluster`], over the `n x n` distance matrix: the member
+/// lists of the clusters that remain.
+///
+/// A merge changes the averages of the merged cluster and no others, so the
+/// average of every live pair is kept (half a matrix) and only those are taken
+/// again, each summed over the same members in the same order. Beside them,
+/// every cluster keeps its nearest later cluster, so finding the closest pair
+/// is one pass over the clusters, not over the pairs. Ties go to the first
+/// pair, in cluster order, as they did when every pair was compared.
+fn merge_closest(
+    dist: &[f32],
+    n: usize,
+    threshold: f32,
+    max_speakers: Option<usize>,
+) -> Vec<Vec<usize>> {
+    /// No later cluster at a comparable distance.
+    const NONE: (f32, usize) = (f32::INFINITY, usize::MAX);
+
+    // Each item starts in its own cluster. A cluster keeps the number of its
+    // first item, so ascending numbers are the clusters' order throughout.
+    let mut members: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
+    let mut live: Vec<usize> = (0..n).collect();
+    let target = max_speakers.unwrap_or(1).max(1);
+
+    // Row `a` of the averages holds the pairs `(a, a + 1..n)`.
+    let at = |a: usize, b: usize| a * (2 * n - a - 1) / 2 + (b - a - 1);
+    let mut avg: Vec<f32> = (0..n)
+        .flat_map(|a| dist[a * n + a + 1..(a + 1) * n].iter().copied())
+        .collect();
+    let linkage = |x: &[usize], y: &[usize]| -> f32 {
+        let mut sum = 0.0f32;
+        for &a in x {
+            let row = &dist[a * n..(a + 1) * n];
+            for &b in y {
+                sum += row[b];
+            }
+        }
+        sum / (x.len() * y.len()) as f32
+    };
+    let nearest_in = |avg: &[f32], a: usize, later: &[usize]| -> (f32, usize) {
+        let mut best = NONE;
+        for &b in later {
+            let d = avg[at(a, b)];
+            if d < best.0 {
+                best = (d, b);
+            }
+        }
+        best
+    };
+    let mut nearest: Vec<(f32, usize)> = (0..n)
+        .map(|a| nearest_in(&avg, a, &live[a + 1..]))
+        .collect();
+
+    while live.len() > 1 && !(max_speakers.is_some() && live.len() <= target) {
+        // Closest pair by average linkage. A NaN average is never closer than
+        // anything; as the very first pair, nothing is closer than it.
+        let first = avg[at(live[0], live[1])];
+        let mut best = (live[0], live[1], first);
+        if !first.is_nan() {
+            for &a in &live {
+                let (d, b) = nearest[a];
+                if d < best.2 {
+                    best = (a, b, d);
+                }
+            }
+        }
+        let (i, j, d) = best;
+        // With a speaker count given, merge regardless of distance until the
+        // count is reached; otherwise stop at the threshold.
+        if max_speakers.is_none() && d > threshold {
+            break;
+        }
+        let moved = std::mem::take(&mut members[j]);
+        members[i].extend(moved);
+        live.retain(|&c| c != j);
+
+        for (pos, &x) in live.iter().enumerate() {
+            if x > j {
+                break;
+            }
+            let later = &live[pos + 1..];
+            if x < i {
+                let d = linkage(&members[x], &members[i]);
+                avg[at(x, i)] = d;
+                let (nd, nb) = nearest[x];
+                if nb == i || nb == j {
+                    nearest[x] = nearest_in(&avg, x, later);
+                } else if d < nd || (d == nd && i < nb) {
+                    nearest[x] = (d, i);
+                }
+            } else if x == i {
+                for &y in later {
+                    avg[at(i, y)] = linkage(&members[i], &members[y]);
+                }
+                nearest[i] = nearest_in(&avg, i, later);
+            } else if nearest[x].1 == j {
+                nearest[x] = nearest_in(&avg, x, later);
+            }
+        }
+    }
+    members.retain(|m| !m.is_empty());
+    members
 }
 
 /// Collapse per-window labels into contiguous speaker turns.
@@ -467,6 +533,100 @@ mod tests {
         assert_eq!(labels[0], labels[1], "same voice split: {labels:?}");
         assert_eq!(labels[2], labels[3], "same voice split: {labels:?}");
         assert_ne!(labels[0], labels[2], "different voices merged: {labels:?}");
+    }
+
+    /// The loop `merge_closest` replaced: every average of every pair taken
+    /// again on every round. Its oracle.
+    fn merge_closest_reference(
+        dist: &[f32],
+        n: usize,
+        threshold: f32,
+        max_speakers: Option<usize>,
+    ) -> Vec<Vec<usize>> {
+        let mut members: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
+        let target = max_speakers.unwrap_or(1).max(1);
+
+        loop {
+            if members.len() <= 1 || (max_speakers.is_some() && members.len() <= target) {
+                break;
+            }
+            // Closest pair by average linkage.
+            let mut best: Option<(usize, usize, f32)> = None;
+            for i in 0..members.len() {
+                for j in (i + 1)..members.len() {
+                    let mut sum = 0.0f32;
+                    // |i|·|j| terms, each a table read; the count is the product.
+                    let count = members[i].len() * members[j].len();
+                    for &a in &members[i] {
+                        for &b in &members[j] {
+                            sum += dist[a * n + b];
+                        }
+                    }
+                    let d = if count > 0 {
+                        sum / count as f32
+                    } else {
+                        f32::MAX
+                    };
+                    if best.as_ref().is_none_or(|(_, _, bd)| d < *bd) {
+                        best = Some((i, j, d));
+                    }
+                }
+            }
+            let Some((i, j, d)) = best else { break };
+            // With a speaker count given, merge regardless of distance until the
+            // count is reached; otherwise stop at the threshold.
+            if max_speakers.is_none() && d > threshold {
+                break;
+            }
+            let moved = members.remove(j);
+            members[i].extend(moved);
+        }
+        members
+    }
+
+    #[test]
+    fn merge_closest_matches_the_reference_loop() {
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s >> 33
+        };
+        for round in 0..60usize {
+            let n = 2 + round % 29;
+            // Coarse values make ties common; every sixth round holds NaNs,
+            // and every twelfth has one as its first pair.
+            let steps = [4u64, 16, 1 << 20][round % 3];
+            let mut dist = vec![0f32; n * n];
+            for a in 0..n {
+                for b in a + 1..n {
+                    let mut d = (next() % steps) as f32 / steps as f32 * 2.0;
+                    if round % 6 == 0 && next() % 9 == 0 {
+                        d = f32::NAN;
+                    }
+                    if round % 12 == 0 && (a, b) == (0, 1) {
+                        d = f32::NAN;
+                    }
+                    dist[a * n + b] = d;
+                    dist[b * n + a] = d;
+                }
+            }
+            for (threshold, count) in [
+                (0.3f32, None),
+                (0.9, None),
+                (5.0, None),
+                (0.5, Some(3)),
+                (0.5, Some(1)),
+                (0.5, Some(0)),
+            ] {
+                assert_eq!(
+                    merge_closest(&dist, n, threshold, count),
+                    merge_closest_reference(&dist, n, threshold, count),
+                    "round {round}, n {n}, threshold {threshold}, count {count:?}"
+                );
+            }
+        }
     }
 
     #[test]
