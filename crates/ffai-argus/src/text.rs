@@ -1784,12 +1784,7 @@ impl candle_core::CustomOp3 for DecodeDirect {
         }
         let reps = heads / kvh;
         let (ko, vo) = (l2.start_offset(), l3.start_offset());
-        let num_threads = candle_core::utils::get_num_threads();
-        let par = if num_threads > 1 {
-            gemm::Parallelism::Rayon(num_threads)
-        } else {
-            gemm::Parallelism::None
-        };
+        let par = crate::mm::parallelism();
         let rk = ffai_core::fastmath::row_kernels();
         let mut out = vec![0f32; b * heads * hd];
         let mut scores = vec![0f32; k_len];

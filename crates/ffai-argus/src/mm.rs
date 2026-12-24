@@ -60,6 +60,21 @@ fn batch_view(l: &Layout) -> Option<(usize, usize, usize, isize, isize)> {
     Some((batch, skip.unwrap_or(0), l.start_offset(), rs as isize, cs as isize))
 }
 
+/// candle's parallelism rule (`get_num_threads() > 1` hands gemm the pool),
+/// asked once.
+///
+/// `candle_core::utils::get_num_threads` reads and parses `RAYON_NUM_THREADS`
+/// on every call and asks the system for its cores when it is unset. rayon
+/// sizes its global pool once, so the answer cannot usefully change; a decode
+/// step makes over two hundred products and asked every time.
+pub(crate) fn parallelism() -> gemm::Parallelism {
+    static P: std::sync::OnceLock<gemm::Parallelism> = std::sync::OnceLock::new();
+    *P.get_or_init(|| match candle_core::utils::get_num_threads() {
+        0 | 1 => gemm::Parallelism::None,
+        n => gemm::Parallelism::Rayon(n),
+    })
+}
+
 struct MatMulUninit;
 
 // `a_*` / `b_*` name the two operands' mirrored layout fields on purpose.
@@ -93,12 +108,7 @@ impl CustomOp2 for MatMulUninit {
         let b_skip = if bb == 1 { 0 } else { b_skip };
         let total = ba * m * n;
         let mut out: Vec<f32> = Vec::with_capacity(total);
-        let num_threads = candle_core::utils::get_num_threads();
-        let parallelism = if num_threads > 1 {
-            gemm::Parallelism::Rayon(num_threads)
-        } else {
-            gemm::Parallelism::None
-        };
+        let parallelism = parallelism();
         for step in 0..ba {
             // SAFETY: `batch_view` read the offsets and strides from the
             // layouts candle validated against these storages, so every
@@ -200,12 +210,7 @@ impl candle_core::InplaceOp3 for MatMulAccInto {
         if k != k2 || d1 - d0 != m * n {
             candle_core::bail!("ffai-argus-matmul-acc-into: {m}x{k} @ {k2}x{n} into {}", d1 - d0);
         }
-        let num_threads = candle_core::utils::get_num_threads();
-        let parallelism = if num_threads > 1 {
-            gemm::Parallelism::Rayon(num_threads)
-        } else {
-            gemm::Parallelism::None
-        };
+        let parallelism = parallelism();
         // SAFETY: as in `MatMulUninit`: the offsets and strides come from the
         // layouts candle validated against these storages; the destination is
         // `m * n` contiguous initialised floats (checked above), read and
@@ -277,5 +282,21 @@ fn off() -> bool {
             v
         }
         v => v == 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_remembered_parallelism_is_candles_rule() {
+        let n = candle_core::utils::get_num_threads();
+        for _ in 0..2 {
+            match parallelism() {
+                gemm::Parallelism::None => assert!(n <= 1, "{n} threads, but gemm runs on one"),
+                gemm::Parallelism::Rayon(m) => assert_eq!(m, n),
+            }
+        }
     }
 }
