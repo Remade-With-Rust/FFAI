@@ -1448,11 +1448,10 @@ fn best_gap(lines: &[Vec<DetBox>], line_h: f32, page_w: usize, axis: Axis) -> Op
     // Extent of the whole set on this axis, so margins are never "gaps".
     let (mut lo, mut hi) = (usize::MAX, 0usize);
     let mut spans: Vec<(usize, usize)> = Vec::with_capacity(lines.len());
-    // Spanning is judged against the MEDIAN width of this set, not the widest
-    // member: with `widest` every box in a uniform two-column block counts as
-    // spanning, every box is skipped, and the gutter disappears. A unit test
-    // caught exactly that.
-    let _ = median_width(lines);
+    // Spanning is judged against the PAGE (see `is_spanning`), not against
+    // anything measured on this set: with its widest member as the yardstick
+    // every box in a uniform two-column block counts as spanning, every box is
+    // skipped, and the gutter disappears. A unit test caught exactly that.
     for l in lines {
         let b = line_bbox(l);
         if axis == Axis::Vertical {
@@ -1496,16 +1495,6 @@ fn best_gap(lines: &[Vec<DetBox>], line_h: f32, page_w: usize, axis: Axis) -> Op
         env_f32("FFAI_V_GAP_MIN", V_GAP_MIN)
     };
     best.filter(|&(_, w)| w >= floor)
-}
-
-fn median_width(lines: &[Vec<DetBox>]) -> usize {
-    let mut w: Vec<usize> =
-        lines.iter().map(|l| { let b = line_bbox(l); b.x1.saturating_sub(b.x0) }).collect();
-    if w.is_empty() {
-        return 0;
-    }
-    w.sort_unstable();
-    w[w.len() / 2]
 }
 
 /// Spanning is judged against the PAGE, not against the set.
