@@ -481,7 +481,7 @@ impl<'m> Session<'m> {
     /// When the context is full or the token is outside the vocabulary.
     pub fn step(&mut self, token: u32, logits: bool) -> Result<Option<&[f32]>, StepError> {
         let _total = logits.then(|| crate::prof::scope(crate::prof::Stage::DecTotal));
-        self.forward(token)?;
+        self.forward(token, logits)?;
         if !logits {
             return Ok(None);
         }
@@ -498,7 +498,7 @@ impl<'m> Session<'m> {
     /// When the context is full or the token is outside the vocabulary.
     pub fn step_argmax(&mut self, token: u32) -> Result<u32, StepError> {
         let _total = crate::prof::scope(crate::prof::Stage::DecTotal);
-        self.forward(token)?;
+        self.forward(token, true)?;
         let _head = crate::prof::scope(crate::prof::Stage::DecHead);
         self.final_hidden();
         Ok(self.screen_argmax())
@@ -516,7 +516,7 @@ impl<'m> Session<'m> {
         k: usize,
     ) -> Result<(Vec<(u32, f32)>, usize), StepError> {
         let _total = crate::prof::scope(crate::prof::Stage::DecTotal);
-        self.forward(token)?;
+        self.forward(token, true)?;
         let _head = crate::prof::scope(crate::prof::Stage::DecHead);
         self.final_hidden();
         let m = self.m;
@@ -611,14 +611,16 @@ impl<'m> Session<'m> {
     /// Feed a run of prompt tokens. Bit-identical to feeding them one at a time with
     /// [`Self::step`] (every per-token operation is the same; the projections are exact integer
     /// GEMMs), but the weights are read once per batch of up to 128 tokens instead of once a
-    /// token. `MINERVA_PREFILL=step` takes the one-at-a-time path (the A/B arm and the oracle).
+    /// token. The last block computes only its keys and values: nothing reads a prefill's hidden
+    /// state. `MINERVA_PREFILL=step` takes the one-at-a-time path through every whole block (the
+    /// A/B arm and the oracle).
     ///
     /// # Errors
     /// When the context would overflow or a token is outside the vocabulary.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), StepError> {
         if std::env::var("MINERVA_PREFILL").as_deref() == Ok("step") {
             for &t in tokens {
-                self.forward(t)?;
+                self.forward(t, true)?;
             }
             return Ok(());
         }
@@ -703,21 +705,36 @@ impl<'m> Session<'m> {
                 &mut qa,
                 &mut acts[..bm],
             );
-            bitlinear_batch(isa, m, &l.q, &qa, &acts, &mut ysum, &mut q, q_dim);
             bitlinear_batch(isa, m, &l.k, &qa, &acts, &mut ysum, &mut kc, kv_dim);
             bitlinear_batch(isa, m, &l.v, &qa, &acts, &mut ysum, &mut vc, kv_dim);
-            for (p, o, w) in [
-                (Proj::Q, &mut q, q_dim),
-                (Proj::K, &mut kc, kv_dim),
-                (Proj::V, &mut vc, kv_dim),
-            ] {
+            for (p, o) in [(Proj::K, &mut kc), (Proj::V, &mut vc)] {
                 if let Some(p) = self.lora(li, p) {
-                    lora::apply_batch(p, &h, embd, o, w, bm);
+                    lora::apply_batch(p, &h, embd, o, kv_dim, bm);
                 }
             }
             let half = hd / 2;
             let layer_base = li * ctx * kv_dim;
             let at = layer_base + pos0 * kv_dim;
+            if li + 1 == m.layers.len() {
+                // A prefill leaves the KV cache and nothing else (`forward` starts its residual
+                // stream from the next token's embedding), so the last block stops at its keys
+                // and values: its attention and feed-forward would feed no one.
+                kc[..bm * kv_dim]
+                    .par_chunks_mut(kv_dim)
+                    .zip(vc[..bm * kv_dim].par_chunks(kv_dim))
+                    .zip(self.k[at..at + bm * kv_dim].par_chunks_mut(kv_dim))
+                    .zip(self.v[at..at + bm * kv_dim].par_chunks_mut(kv_dim))
+                    .zip(cos[..bm * half].par_chunks(half))
+                    .zip(sin[..bm * half].par_chunks(half))
+                    .for_each(|(((((kc, vc), kd), vd), cs), sn)| {
+                        store_kv(isa, hd, (kc, vc), (cs, sn), kd, vd);
+                    });
+                break;
+            }
+            bitlinear_batch(isa, m, &l.q, &qa, &acts, &mut ysum, &mut q, q_dim);
+            if let Some(p) = self.lora(li, Proj::Q) {
+                lora::apply_batch(p, &h, embd, &mut q, q_dim, bm);
+            }
             q[..bm * q_dim]
                 .par_chunks_mut(q_dim)
                 .zip(kc[..bm * kv_dim].par_chunks_mut(kv_dim))
@@ -730,11 +747,7 @@ impl<'m> Session<'m> {
                     for head in q.chunks_exact_mut(hd) {
                         simd::rope_neox(isa, head, cs, sn);
                     }
-                    for head in kc.chunks_exact_mut(hd) {
-                        simd::rope_neox(isa, head, cs, sn);
-                    }
-                    simd::f32_to_f16(isa, kc, kd);
-                    simd::f32_to_f16(isa, vc, vd);
+                    store_kv(isa, hd, (kc, vc), (cs, sn), kd, vd);
                     simd::round_f16_slice(isa, q);
                 });
             let kcache = &self.k[layer_base..layer_base + (pos0 + bm) * kv_dim];
@@ -821,13 +834,14 @@ impl<'m> Session<'m> {
                 .zip(out[..bm * embd].par_chunks(embd))
                 .for_each(|(x, o)| simd::add_assign(isa, x, o));
         }
-        self.x.copy_from_slice(&x[(bm - 1) * embd..bm * embd]);
         self.pos += bm;
         Ok(())
     }
 
-    /// The blocks: one token into the KV cache and the residual stream `x`.
-    fn forward(&mut self, token: u32) -> Result<(), StepError> {
+    /// The blocks: one token into the KV cache and, with `hidden`, the residual stream `x` (what
+    /// [`Self::final_hidden`] reads). Without it the last block computes only its keys and values,
+    /// and `x` is left unfinished: every call starts it again from its token's embedding.
+    fn forward(&mut self, token: u32, hidden: bool) -> Result<(), StepError> {
         let m = self.m;
         let isa = self.isa;
         let c = &m.cfg;
@@ -852,6 +866,10 @@ impl<'m> Session<'m> {
             // --- attention ---
             simd::rms_norm(isa, &self.x, &l.attn_norm, c.rms_eps, &mut self.h[..embd]);
             let act = quantise(isa, &self.h[..embd], &mut self.qa);
+            if !hidden && li + 1 == m.layers.len() {
+                self.last_keys_values(li, act);
+                break;
+            }
             // q, k and v share one activation: one join tree, one sync point, and the small k / v
             // fill the threads q leaves idle (each has its own sum scratch).
             {
@@ -887,13 +905,16 @@ impl<'m> Session<'m> {
             for head in self.q.chunks_exact_mut(hd) {
                 simd::rope_neox(isa, head, &self.cos, &self.sin);
             }
-            for head in self.kc.chunks_exact_mut(hd) {
-                simd::rope_neox(isa, head, &self.cos, &self.sin);
-            }
             let layer_base = li * self.ctx * kv_dim;
             let at = layer_base + pos * kv_dim;
-            simd::f32_to_f16(isa, &self.kc, &mut self.k[at..at + kv_dim]);
-            simd::f32_to_f16(isa, &self.vc, &mut self.v[at..at + kv_dim]);
+            store_kv(
+                isa,
+                hd,
+                (&mut self.kc, &self.vc),
+                (&self.cos, &self.sin),
+                &mut self.k[at..at + kv_dim],
+                &mut self.v[at..at + kv_dim],
+            );
             simd::round_f16_slice(isa, &mut self.q);
             let n = pos + 1;
             let kcache = &self.k[layer_base..layer_base + n * kv_dim];
@@ -995,6 +1016,54 @@ impl<'m> Session<'m> {
         self.pos += 1;
         Ok(())
     }
+
+    /// Block `li`'s keys and values of the token at `self.pos` into the cache, from its input
+    /// already normed (`h`) and quantised (`qa`, `act`).
+    fn last_keys_values(&mut self, li: usize, act: (f32, i32)) {
+        let (isa, m) = (self.isa, self.m);
+        let (l, embd, kv_dim) = (&m.layers[li], m.cfg.embd, m.cfg.kv_dim());
+        {
+            let _t = crate::prof::scope(crate::prof::Stage::DecTernary);
+            let (qa, isum, isum2) = (&self.qa, &mut self.isum, &mut self.isum2);
+            let (ko, vo) = (&mut self.kc, &mut self.vc);
+            rayon::join(
+                || bitlinear(isa, m, &l.k, qa, act, isum, ko),
+                || bitlinear(isa, m, &l.v, qa, act, isum2, vo),
+            );
+            if self.lora.is_some() {
+                let (k, v) = (self.lora(li, Proj::K), self.lora(li, Proj::V));
+                lora::apply_group(
+                    &mut [(k, &mut self.kc[..]), (v, &mut self.vc[..])],
+                    &self.h[..embd],
+                );
+            }
+        }
+        let at = (li * self.ctx + self.pos) * kv_dim;
+        store_kv(
+            isa,
+            m.cfg.head_dim,
+            (&mut self.kc, &self.vc),
+            (&self.cos, &self.sin),
+            &mut self.k[at..at + kv_dim],
+            &mut self.v[at..at + kv_dim],
+        );
+    }
+}
+
+/// One token's keys (rotated here, `hd` a head) and values into its cache rows, as `f16`.
+fn store_kv(
+    isa: Isa,
+    hd: usize,
+    (keys, values): (&mut [f32], &[f32]),
+    (cos, sin): (&[f32], &[f32]),
+    k: &mut [u16],
+    v: &mut [u16],
+) {
+    for head in keys.chunks_exact_mut(hd) {
+        simd::rope_neox(isa, head, cos, sin);
+    }
+    simd::f32_to_f16(isa, keys, k);
+    simd::f32_to_f16(isa, values, v);
 }
 
 /// The greedy choice: the largest logit, the lowest id on an exact tie.
@@ -1379,5 +1448,79 @@ mod logprob_tests {
         assert_eq!(top.iter().map(|t| t.0).collect::<Vec<_>>(), vec![0, 3, 2]);
         assert_eq!(logprob(&logits, norm, 9), f64::NEG_INFINITY);
         assert!(top_k_logprobs(&logits, 0).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod prefill_tests {
+    use super::*;
+    use crate::tiny;
+
+    /// The cache's rows of positions `0..n`, every block.
+    fn cached(s: &Session<'_>, n: usize) -> (Vec<u16>, Vec<u16>) {
+        let (kv_dim, ctx) = (s.m.cfg.kv_dim(), s.ctx);
+        let rows = |c: &[u16]| {
+            (0..s.m.cfg.layers)
+                .flat_map(|l| c[l * ctx * kv_dim..(l * ctx + n) * kv_dim].to_vec())
+                .collect()
+        };
+        (rows(&s.k), rows(&s.v))
+    }
+
+    /// A prefill (batched, or a token at a time without logits) leaves the cache and the next
+    /// token's logits that whole blocks, one token at a time, leave; at every tier, with and
+    /// without an adapter, for one token, one tile, and a batch and one more.
+    #[test]
+    fn a_prefill_leaves_what_whole_blocks_leave() {
+        let m = tiny::model(5);
+        let a = Adapter::from_bytes(&m, &tiny::adapter_file(6).bytes(), 1.0).expect("adapter");
+        let mut r = tiny::Rng(7);
+        let tokens: Vec<u32> = (0..PREFILL_BATCH + 2)
+            .map(|_| u32::try_from(r.next() % tiny::VOCAB as u64).expect("id"))
+            .collect();
+        let new = |isa: Isa, lora: bool| {
+            let s = Session::with_isa(&m, tokens.len(), isa);
+            if lora {
+                s.with_adapter(&a).expect("fits")
+            } else {
+                s
+            }
+        };
+        let bits = |l: Option<&[f32]>| -> Vec<u32> {
+            l.expect("logits").iter().map(|x| x.to_bits()).collect()
+        };
+        for lora in [false, true] {
+            for n in [1, 8, PREFILL_BATCH + 1] {
+                let mut whole = new(Isa::SCALAR, lora);
+                for &t in &tokens[..n] {
+                    whole.forward(t, true).expect("forward");
+                }
+                let kv = cached(&whole, n);
+                assert!(kv.0.iter().any(|&x| x != 0));
+                let next = bits(whole.step(tokens[n], true).expect("step"));
+                if lora {
+                    // The adapter reaches the logits: this case is not the plain one again.
+                    let mut plain = new(Isa::SCALAR, false);
+                    plain.prefill(&tokens[..n]).expect("prefill");
+                    assert!(bits(plain.step(tokens[n], true).expect("step")) != next);
+                }
+                for isa in Isa::all() {
+                    let what = format!("{} n {n} lora {lora}", isa.name());
+                    let mut s = new(isa, lora);
+                    s.prefill(&tokens[..n]).expect("prefill");
+                    assert_eq!(s.pos(), n);
+                    assert!(cached(&s, n) == kv, "batched cache: {what}");
+                    let got = bits(s.step(tokens[n], true).expect("step"));
+                    assert!(got == next, "batched logits: {what}");
+                    let mut s = new(isa, lora);
+                    for &t in &tokens[..n] {
+                        assert!(s.step(t, false).expect("step").is_none());
+                    }
+                    assert!(cached(&s, n) == kv, "stepped cache: {what}");
+                    let got = bits(s.step(tokens[n], true).expect("step"));
+                    assert!(got == next, "stepped logits: {what}");
+                }
+            }
+        }
     }
 }

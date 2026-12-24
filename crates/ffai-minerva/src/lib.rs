@@ -40,4 +40,6 @@ pub mod sampling;
 #[allow(unsafe_code)]
 pub mod simd;
 pub mod threads;
+#[cfg(test)]
+mod tiny;
 pub mod tokenizer;
