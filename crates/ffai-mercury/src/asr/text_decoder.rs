@@ -426,10 +426,11 @@ impl ffai_core::candle::CustomOp1 for FastGelu {
         // Chunked so each core owns a contiguous span; the inner loop is pure
         // arithmetic and vectorizes.
         const CHUNK: usize = 8192;
-        let (start, end) = layout.contiguous_offsets().unwrap_or_else(|| {
-            let s = layout.start_offset();
-            (s, s + layout.shape().elem_count())
-        });
+        // A strided view read as if it were dense gives wrong numbers and no
+        // error, so refuse it, as `FastSoftmax` does.
+        let (start, end) = layout.contiguous_offsets().ok_or_else(|| {
+            ffai_core::candle::Error::Msg("fast_gelu needs a contiguous input".into())
+        })?;
 
         let out = match storage {
             CpuStorage::F32(src) => {
@@ -2064,6 +2065,32 @@ mod flat_kv_tests {
                 5
             )
             .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ffai_core::candle::Device;
+
+    use super::*;
+
+    #[test]
+    fn fast_gelu_refuses_a_strided_view_and_reads_a_dense_one() {
+        let x = Tensor::arange(-3f32, 3f32, &Device::Cpu)
+            .unwrap()
+            .reshape((2, 3))
+            .unwrap();
+        let turned = x.t().unwrap();
+        // Read as dense, this returned the rows of `x` under the shape of its
+        // transpose.
+        assert!(fast_gelu(&turned).is_err());
+
+        let dense = fast_gelu(&turned.contiguous().unwrap()).unwrap();
+        let want = fast_gelu(&x).unwrap().t().unwrap();
+        assert_eq!(
+            dense.to_vec2::<f32>().unwrap(),
+            want.to_vec2::<f32>().unwrap()
         );
     }
 }
