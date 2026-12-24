@@ -358,13 +358,28 @@ fn main() -> Res<()> {
             format!("sentences={} ids={n}", out.len())
         }
         "lex" => {
-            let lex = ir_region_lex(&dictionary()?);
+            let path = dictionary()?;
+            let lex = ir_region_lex(&path);
             for w in [
                 "the", "birch", "canoe", "slid", "smooth", "planks", "zygote", "o'clock",
             ] {
                 h.bytes(format!("{:?}", lex.lookup(w)).as_bytes());
             }
-            format!("words={}", lex.len())
+            // Every line's word in the order of the file, variants such as `the(2)`
+            // among them, which the loader must not know.
+            let mut all = Fnv::new();
+            let mut found = 0usize;
+            for line in String::from_utf8_lossy(&std::fs::read(&path)?).lines() {
+                let word = line.split(' ').next().unwrap_or("").to_ascii_lowercase();
+                all.bytes(word.as_bytes());
+                for p in lex.lookup(&word).unwrap_or(&[]) {
+                    all.bytes(p.symbol().as_bytes());
+                    all.bytes(&[p.stress]);
+                    found += 1;
+                }
+                all.bytes(b"\n");
+            }
+            format!("words={} phones={found} all={:016x}", lex.len(), all.0)
         }
         "voice" => {
             let manifest = ffai_mercury::manifests::resolve(None, "piper-vits-lessac-medium")?;
