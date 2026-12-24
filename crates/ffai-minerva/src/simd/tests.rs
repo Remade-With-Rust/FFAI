@@ -694,6 +694,45 @@ fn elementwise_twins_match_the_oracles() {
     }
 }
 
+/// Every count of tokens and of rows a tile leaves over, at an offset, into runs further apart than
+/// they are long: each float is the oracle's and nothing between the runs is written.
+#[test]
+fn finish_tokens_matches_the_oracle() {
+    let mut rng = Rng(31);
+    for rows in [1usize, 7, 8, 9, 16, 23, 64] {
+        for n in 1..=19usize {
+            let (first, stride) = (n % 3, rows + n % 2);
+            let m = first + n + n % 4;
+            let sums: Vec<i32> = (0..rows * m)
+                .map(|_| (rng.next() % 1_769_473) as i32 - 884_736)
+                .collect();
+            // A scale of 0 is what an activation holding an infinity gives.
+            let acts: Vec<f32> = (0..n)
+                .map(|t| {
+                    if t == 5 {
+                        0.0
+                    } else {
+                        0.5 + rng.f32(0.4) * 90.0_f32.powi(t as i32 % 3)
+                    }
+                })
+                .collect();
+            let w = 1.218_850_5f32;
+            let mut want = vec![7f32; n * stride + 3];
+            for r in 0..rows {
+                for t in 0..n {
+                    want[t * stride + r] =
+                        rusty_ternary::kernel::finish(sums[r * m + first + t], acts[t], w);
+                }
+            }
+            for isa in simd_tiers() {
+                let mut got = vec![7f32; n * stride + 3];
+                finish_tokens(isa, &sums, m, first, &acts, w, &mut got, stride);
+                assert_eq!(bits(&got), bits(&want), "{} {rows} x {n}", isa.name());
+            }
+        }
+    }
+}
+
 #[test]
 fn codes_valid_finds_a_3_wherever_it_lies() {
     let mut rng = Rng(83);

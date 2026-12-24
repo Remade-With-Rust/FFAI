@@ -13,6 +13,7 @@
 //! | [`rms_norm`] | [`num::rms_norm`] | bits |
 //! | [`softmax`] | [`num::softmax`] | bits |
 //! | [`f16_bytes_to_f32`], [`f32_to_f16`], [`round_f16_slice`] | `half` | bits (exhaustive) |
+//! | [`finish_tokens`] (prefill) | `rusty_ternary::kernel::finish` | bits |
 //! | [`finish_rows`], [`relu2_mul`], [`add_assign`], [`rope_neox`] | [`num`]'s elementwise fns | bits |
 //!
 //! Tiers: `ssse3`, `avx2` (+`f16c`) and `avx2vnni` on x86-64, chosen at run time; `neon` and
@@ -1024,6 +1025,56 @@ pub fn finish_rows(isa: Isa, sum: &[i32], act_scale: f32, weight_scale: f32, out
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         Tier::Simd128 => unsafe { wasm::finish(sum, act_scale, weight_scale, out) },
         _ => num::finish_rows(sum, act_scale, weight_scale, out),
+    }
+}
+
+/// The floats of a prefill batch from [`ternary_gemm`]'s `[rows, m]` sums, turned over to a run a
+/// token: `out[t·stride + r] = finish(sums[r·m + first + t], acts[t], weight_scale)` for every row
+/// `r` and the `acts.len()` tokens from `first` on. Tiers without a twin (SSSE3, NEON, wasm) run the
+/// oracle a value at a time.
+///
+/// # Panics
+/// When a token or a run lies outside its slice.
+#[expect(clippy::too_many_arguments, reason = "two strided matrices")]
+pub fn finish_tokens(
+    isa: Isa,
+    sums: &[i32],
+    m: usize,
+    first: usize,
+    acts: &[f32],
+    weight_scale: f32,
+    out: &mut [f32],
+    stride: usize,
+) {
+    let (rows, n) = (sums.len() / m, acts.len());
+    assert!(sums.len() == rows * m && first + n <= m && rows <= stride);
+    assert!(out.len() >= n * stride);
+    census::add(Kernel::Elementwise, isa, rows * n);
+    if rows == 0 {
+        return;
+    }
+    let sums = &sums[first..];
+    match isa.0 {
+        // SAFETY: tier detected; every row's `n` sums and every token's run asserted in bounds.
+        #[cfg(target_arch = "x86_64")]
+        Tier::Avx2 | Tier::Avx2Vnni => unsafe {
+            x86::finish_tokens_avx2(
+                sums.as_ptr(),
+                m,
+                rows,
+                acts,
+                weight_scale,
+                out.as_mut_ptr(),
+                stride,
+            );
+        },
+        _ => {
+            for r in 0..rows {
+                for (t, (&s, &act)) in sums[r * m..r * m + n].iter().zip(acts).enumerate() {
+                    out[t * stride + r] = rusty_ternary::kernel::finish(s, act, weight_scale);
+                }
+            }
+        }
     }
 }
 

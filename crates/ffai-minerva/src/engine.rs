@@ -175,29 +175,30 @@ fn bitlinear_batch(
     stride: usize,
 ) {
     let bm = acts.len();
-    let sums: Vec<i32> = acts.iter().map(|a| a.1).collect();
+    let (scales, sums): (Vec<f32>, Vec<i32>) = acts.iter().copied().unzip();
     let ysum = &mut ysum[..t.rows * bm];
     let g = crate::prof::scope(crate::prof::Stage::Gemm);
     gemm_par(isa, m.codes(t), t.cols, bm, &qa[..bm * t.cols], &sums, ysum);
     drop(g);
     let _f = crate::prof::scope(crate::prof::Stage::Finish);
     // The `[rows, tokens]` sums to each token's floats: in parallel over blocks of 16 tokens, so
-    // a 64-byte line of `ysum` (one row's 16 tokens) is read once, with `finish` fused in (the
-    // scalar oracle, which the `finish_rows` twins equal bit for bit).
-    let (rows, scale) = (t.rows, t.scale);
+    // a 64-byte line of `ysum` (one row's 16 tokens) is read once, with `finish` fused in.
     let ysum = &*ysum;
     out[..bm * stride]
         .par_chunks_mut(FINISH_BLOCK * stride)
-        .zip(acts.par_chunks(FINISH_BLOCK))
+        .zip(scales.par_chunks(FINISH_BLOCK))
         .enumerate()
-        .for_each(|(blk, (o, acts))| {
-            let k0 = blk * FINISH_BLOCK;
-            for r in 0..rows {
-                let line = &ysum[r * bm + k0..r * bm + k0 + acts.len()];
-                for (j, (&s, act)) in line.iter().zip(acts).enumerate() {
-                    o[j * stride + r] = rusty_ternary::kernel::finish(s, act.0, scale);
-                }
-            }
+        .for_each(|(blk, (o, scales))| {
+            simd::finish_tokens(
+                isa,
+                ysum,
+                bm,
+                blk * FINISH_BLOCK,
+                scales,
+                t.scale,
+                o,
+                stride,
+            );
         });
 }
 

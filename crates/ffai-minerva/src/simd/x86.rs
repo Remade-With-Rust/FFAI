@@ -1789,6 +1789,104 @@ pub(super) unsafe fn finish_avx2(sum: &[i32], act: f32, w: f32, out: &mut [f32])
     num::finish_rows(&sum[n / 8 * 8..], act, w, &mut out[n / 8 * 8..]);
 }
 
+/// Eight rows by up to eight tokens at a time: the sums of a tile are converted, divided and
+/// multiplied a row a vector (the oracle's three operations, each token its own divisor), then
+/// turned over, so each token's eight floats go out in one store. A tile of fewer tokens loads only
+/// its own sums and stores only its own floats.
+///
+/// # Safety
+/// AVX2; `sums` readable for `rows` rows `m` apart of `acts.len()` values, `out` writable for
+/// `acts.len()` runs of `rows` values `stride` apart.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn finish_tokens_avx2(
+    sums: *const i32,
+    m: usize,
+    rows: usize,
+    acts: &[f32],
+    w: f32,
+    out: *mut f32,
+    stride: usize,
+) {
+    let wv = _mm256_set1_ps(w);
+    let (whole, rest) = acts.as_chunks::<8>();
+    // The lanes past the last token: a divisor of 1 over a sum of 0, never stored.
+    let mut last = [1f32; 8];
+    last[..rest.len()].copy_from_slice(rest);
+    let mut on = [0i32; 8];
+    on[..rest.len()].fill(-1);
+    // SAFETY: 32 bytes of each array.
+    let (last, on) = unsafe {
+        (
+            _mm256_loadu_ps(last.as_ptr()),
+            _mm256_loadu_si256(on.as_ptr().cast()),
+        )
+    };
+    for r in (0..rows).step_by(8) {
+        macro_rules! tile {
+            ($t0:expr, $n:expr, $act:expr, $load:expr) => {
+                // SAFETY: rows `r..r + 8` of `$n` tokens from `$t0` on, inside what the caller
+                // vouches for: `$load` reads no other sum, and only `$n` columns are stored.
+                unsafe {
+                    let act = $act;
+                    let row = |i: usize| {
+                        let s = $load(sums.add((r + i) * m + $t0));
+                        _mm256_mul_ps(_mm256_div_ps(_mm256_cvtepi32_ps(s), act), wv)
+                    };
+                    let (a0, a1, a2, a3) = (row(0), row(1), row(2), row(3));
+                    let (a4, a5, a6, a7) = (row(4), row(5), row(6), row(7));
+                    let pairs = |a, b| (_mm256_unpacklo_ps(a, b), _mm256_unpackhi_ps(a, b));
+                    let fours = |a, b| {
+                        (
+                            _mm256_shuffle_ps::<0x44>(a, b),
+                            _mm256_shuffle_ps::<0xee>(a, b),
+                        )
+                    };
+                    let ((l0, h0), (l1, h1)) = (pairs(a0, a1), pairs(a2, a3));
+                    let ((l2, h2), (l3, h3)) = (pairs(a4, a5), pairs(a6, a7));
+                    let ((c0, c1), (c2, c3)) = (fours(l0, l1), fours(h0, h1));
+                    let ((d0, d1), (d2, d3)) = (fours(l2, l3), fours(h2, h3));
+                    let cols = [
+                        _mm256_permute2f128_ps::<0x20>(c0, d0),
+                        _mm256_permute2f128_ps::<0x20>(c1, d1),
+                        _mm256_permute2f128_ps::<0x20>(c2, d2),
+                        _mm256_permute2f128_ps::<0x20>(c3, d3),
+                        _mm256_permute2f128_ps::<0x31>(c0, d0),
+                        _mm256_permute2f128_ps::<0x31>(c1, d1),
+                        _mm256_permute2f128_ps::<0x31>(c2, d2),
+                        _mm256_permute2f128_ps::<0x31>(c3, d3),
+                    ];
+                    for (t, &c) in cols.iter().enumerate().take($n) {
+                        _mm256_storeu_ps(out.add(($t0 + t) * stride + r), c);
+                    }
+                }
+            };
+        }
+        if r + 8 > rows {
+            // The rows after the last eight, one value at a time.
+            for r in r..rows {
+                for (t, &act) in acts.iter().enumerate() {
+                    // SAFETY: row `r < rows`, token `t < acts.len()`.
+                    unsafe {
+                        *out.add(t * stride + r) =
+                            rusty_ternary::kernel::finish(*sums.add(r * m + t), act, w);
+                    }
+                }
+            }
+            break;
+        }
+        for (k, act) in whole.iter().enumerate() {
+            tile!(8 * k, 8, _mm256_loadu_ps(act.as_ptr()), |p: *const i32| {
+                _mm256_loadu_si256(p.cast())
+            });
+        }
+        if !rest.is_empty() {
+            tile!(8 * whole.len(), rest.len(), last, |p: *const i32| {
+                _mm256_maskload_epi32(p, on)
+            });
+        }
+    }
+}
+
 /// # Safety
 /// SSSE3; equal lengths.
 #[target_feature(enable = "ssse3")]
