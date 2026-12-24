@@ -143,32 +143,108 @@ pub(crate) unsafe fn conv3x3_avx2(
     out: &mut [MaybeUninit<f32>],
 ) { unsafe {
     const CO: usize = 4;
+    // One look at the input serves every block of output channels, so it is
+    // taken only where there are enough of them to pay for it.
+    let live = if c_out >= 64 { live_windows(in_p, c_in, h, wd) } else { None };
+    let none = Live::default();
     for co0 in (0..c_out).step_by(CO) {
         // The block's width is a compile-time constant: with a runtime count
         // every tap asks, channel by channel, whether there is another one.
-        match c_out - co0 {
-            1 => block_avx2::<1>(in_p, w, c_in, co0, h, wd, out),
-            2 => block_avx2::<2>(in_p, w, c_in, co0, h, wd, out),
-            3 => block_avx2::<3>(in_p, w, c_in, co0, h, wd, out),
-            _ => block_avx2::<CO>(in_p, w, c_in, co0, h, wd, out),
+        match (c_out - co0, &live) {
+            (1, _) => block_avx2::<1, false>(in_p, w, c_in, co0, h, wd, &none, out),
+            (2, _) => block_avx2::<2, false>(in_p, w, c_in, co0, h, wd, &none, out),
+            (3, _) => block_avx2::<3, false>(in_p, w, c_in, co0, h, wd, &none, out),
+            (_, None) => block_avx2::<CO, false>(in_p, w, c_in, co0, h, wd, &none, out),
+            (_, Some(live)) => block_avx2::<CO, true>(in_p, w, c_in, co0, h, wd, live, out),
         }
     }
 }}
 
-/// `CO` output channels, from `co0` on, over the whole plane.
+/// The parts of a padded input that are not all zero, as the tiles read it.
+///
+/// A tile reads three rows of 26 samples from each input channel, one row for
+/// three taps. Behind a `ReLU` many of those rows are zero from end to end
+/// (about one in five over the CRNN's layers, on its fixture line), and
+/// `acc + w * 0` is `acc`: their nine fused steps per output channel have
+/// nothing to add.
+#[cfg(target_arch = "x86_64")]
+#[derive(Default)]
+struct Live {
+    /// Tile by tile, each in the order of the taps.
+    windows: Vec<Window>,
+    /// Where each tile's share of `windows` ends.
+    ends: Vec<usize>,
+}
+
+/// One row of a tile's input that has something in it.
+#[cfg(target_arch = "x86_64")]
+struct Window {
+    /// Its first sample in the padded input.
+    at: u32,
+    /// Its first tap in one filter, `ci * 9 + ky * 3`.
+    tap: u32,
+}
+
+/// Finds them, or `None` when so few rows are empty that skipping them would
+/// not pay for walking a list.
 ///
 /// # Safety
-/// [`conv3x3_avx2`]'s contract, and `co0 + CO <= c_out`.
+/// `in_p` as for [`conv3x3_avx2`]; the CPU must support AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+unsafe fn live_windows(in_p: &[f32], c_in: usize, h: usize, wd: usize) -> Option<Live> {
+    use std::arch::x86_64::*;
+    let sw = wd + 2;
+    let plane_p = (h + 3) * sw;
+    let tiles = h * sw / 24;
+    let all = tiles * c_in * 3;
+    if u32::try_from(in_p.len().max(c_in * 9)).is_err() {
+        return None;
+    }
+    let mut live = Live { windows: Vec::with_capacity(all), ends: Vec::with_capacity(tiles) };
+    for tile in 0..tiles {
+        for ci in 0..c_in {
+            for ky in 0..3 {
+                let at = ci * plane_p + tile * 24 + ky * sw;
+                // SAFETY: a tile ends at or before `h * sw`, so 26 samples from
+                // `at` end at or before `(h + 2) * sw + 2` of channel `ci`,
+                // inside its `(h + 3) * sw`.
+                let any = unsafe {
+                    let p = in_p.as_ptr().add(at).cast::<__m256i>();
+                    let (a, b) = (_mm256_loadu_si256(p), _mm256_loadu_si256(p.add(1)));
+                    let (c, d) = (_mm256_loadu_si256(p.add(2)), _mm256_loadu_si256(p.byte_add(18 * 4)));
+                    _mm256_or_si256(_mm256_or_si256(a, b), _mm256_or_si256(c, d))
+                };
+                // By their bits: a -0.0 counts as something, which is safe.
+                if _mm256_testz_si256(any, any) == 0 {
+                    live.windows.push(Window { at: at as u32, tap: (ci * 9 + ky * 3) as u32 });
+                }
+            }
+        }
+        live.ends.push(live.windows.len());
+    }
+    (live.windows.len() * 10 < all * 9).then_some(live)
+}
+
+/// `CO` output channels, from `co0` on, over the whole plane. With `LIVE` the
+/// tiles read the rows listed in `live` and no others.
+///
+/// # Safety
+/// [`conv3x3_avx2`]'s contract, `co0 + CO <= c_out`, and with `LIVE`, `live` is
+/// what [`live_windows`] found in this very input.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(unsafe_code)]
-unsafe fn block_avx2<const CO: usize>(
+#[allow(clippy::too_many_arguments)]
+unsafe fn block_avx2<const CO: usize, const LIVE: bool>(
     in_p: &[f32],
     w: &[f32],
     c_in: usize,
     co0: usize,
     h: usize,
     wd: usize,
+    live: &Live,
     out: &mut [MaybeUninit<f32>],
 ) { unsafe {
     use std::arch::x86_64::*;
@@ -187,18 +263,35 @@ unsafe fn block_avx2<const CO: usize>(
 
     for tile in (0..n_vec).step_by(24) {
         let mut a: [[__m256; 3]; CO] = [[_mm256_setzero_ps(); 3]; CO];
-        for ci in 0..c_in {
-            let base = ci * plane_p + tile;
-            for tap in 0..9usize {
-                let ptr = in_p.as_ptr().add(base + (tap / 3) * sw + tap % 3);
+        // One tap: 24 samples from `at` on, times weight `tap` of each filter.
+        macro_rules! step {
+            ($at:expr, $tap:expr) => {
+                let ptr = in_p.as_ptr().add($at);
                 let v0 = _mm256_loadu_ps(ptr);
                 let v1 = _mm256_loadu_ps(ptr.add(8));
                 let v2 = _mm256_loadu_ps(ptr.add(16));
                 for (i, ai) in a.iter_mut().enumerate() {
-                    let wb = _mm256_set1_ps(*w.get_unchecked(((co0 + i) * c_in + ci) * 9 + tap));
+                    let wb = _mm256_set1_ps(*w.get_unchecked((co0 + i) * c_in * 9 + $tap));
                     ai[0] = _mm256_fmadd_ps(wb, v0, ai[0]);
                     ai[1] = _mm256_fmadd_ps(wb, v1, ai[1]);
                     ai[2] = _mm256_fmadd_ps(wb, v2, ai[2]);
+                }
+            };
+        }
+        if LIVE {
+            let t = tile / 24;
+            let start = if t == 0 { 0 } else { live.ends[t - 1] };
+            for window in &live.windows[start..live.ends[t]] {
+                let (at, tap) = (window.at as usize, window.tap as usize);
+                for kx in 0..3usize {
+                    step!(at + kx, tap + kx);
+                }
+            }
+        } else {
+            for ci in 0..c_in {
+                let base = ci * plane_p + tile;
+                for tap in 0..9usize {
+                    step!(base + (tap / 3) * sw + tap % 3, ci * 9 + tap);
                 }
             }
         }
@@ -528,6 +621,57 @@ impl ForwardNoBiasCheck for Conv2d {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Skipping the empty rows of the input against adding their zeros: the
+    /// same bits, on inputs with empty rows, corners, channels, one lone value
+    /// in a row, and a -0.0.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn live_windows_match_the_whole_input() {
+        if !(std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")) {
+            return;
+        }
+        for (ci, co, h, w) in [(8usize, 64usize, 16usize, 61usize), (5, 66, 3, 22), (6, 64, 8, 120)] {
+            let mut inp = vec![0f32; ci * h * w];
+            for (i, v) in inp.iter_mut().enumerate() {
+                let (c, y, x) = (i / (h * w), i / w % h, i % w);
+                if c % 3 == 0 && (y + x / 17) % 4 == 0 {
+                    *v = ((i * 37) % 251) as f32 / 97.0;
+                }
+            }
+            inp[h * w + w / 2] = 1.5;
+            inp[2 * h * w + 3] = -0.0;
+            let wt: Vec<f32> = (0..co * ci * 9).map(|i| ((i * 53) % 197) as f32 / 197.0 - 0.5).collect();
+            let in_p = pad(&inp, ci, h, w);
+            let mut got = vec![MaybeUninit::new(f32::NAN); co * h * w];
+            let mut want = got.clone();
+            // SAFETY: the CPU was checked, `pad` made the input for these
+            // sizes, and both outputs are initialised.
+            #[allow(unsafe_code)]
+            let (got, want) = unsafe {
+                let live = live_windows(&in_p, ci, h, w).expect("most of this input is empty");
+                assert!(!live.windows.is_empty() && live.ends.len() == h * (w + 2) / 24);
+                conv3x3_avx2(&in_p, &wt, ci, co, h, w, &mut got);
+                for co0 in (0..co).step_by(4) {
+                    let none = Live::default();
+                    if co - co0 >= 4 {
+                        block_avx2::<4, false>(&in_p, &wt, ci, co0, h, w, &none, &mut want);
+                    } else {
+                        block_avx2::<2, false>(&in_p, &wt, ci, co0, h, w, &none, &mut want);
+                    }
+                }
+                (got.assume_init_ref(), want.assume_init_ref())
+            };
+            let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(got), bits(want), "{ci}x{h}x{w} -> {co}");
+            // An input with no empty row has no list.
+            let full = pad(&vec![1.0; ci * h * w], ci, h, w);
+            // SAFETY: as above.
+            #[allow(unsafe_code)]
+            let live = unsafe { live_windows(&full, ci, h, w) };
+            assert!(live.is_none() || h < 8, "{ci}x{h}x{w}");
+        }
+    }
 
     /// The AVX2 twin must match the scalar oracle within f32 reassociation, on
     /// every backbone shape plus awkward widths that exercise the `< 24` tail.
