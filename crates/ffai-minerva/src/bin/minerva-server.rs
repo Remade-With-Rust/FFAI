@@ -234,6 +234,15 @@ fn stop_strings(v: Option<&Value>) -> Vec<String> {
         .collect()
 }
 
+/// The stop string that comes first in `text` and where it starts (of several there, the first
+/// asked for): one token can complete more than one.
+fn first_stop<'a>(text: &str, stops: &'a [String]) -> Option<(usize, &'a str)> {
+    stops
+        .iter()
+        .filter_map(|s| Some((text.find(s.as_str())?, s.as_str())))
+        .min_by_key(|&(at, _)| at)
+}
+
 /// The length of the end of `text` that could still grow into one of `stops`.
 fn partial_stop(text: &str, stops: &[String]) -> usize {
     let mut keep = 0;
@@ -389,11 +398,10 @@ impl Server<'_> {
                 out_ids.push(t);
                 next = t;
                 content.push_str(&dec.push(tok, t));
-                if let Some(w) = stops.iter().find(|w| content.contains(w.as_str())) {
-                    let at = content.find(w.as_str()).unwrap_or(content.len());
-                    content.truncate(at);
+                if let Some((at, w)) = first_stop(&content, &stops) {
                     stop_type = "word";
-                    stopping_word.clone_from(w);
+                    w.clone_into(&mut stopping_word);
+                    content.truncate(at);
                 }
                 if streaming {
                     let hold = if stop_type == "word" {
@@ -684,5 +692,19 @@ mod tests {
             assert!(stop_strings(Some(&none)).is_empty(), "{none}");
         }
         assert!(stop_strings(None).is_empty());
+    }
+
+    #[test]
+    fn the_text_is_cut_at_the_first_stop_in_it() {
+        let stops = ["\n\n", ".", "e.", "\u{65e5}"].map(String::from);
+        assert_eq!(first_stop("no more", &stops), None);
+        assert_eq!(first_stop("one.\n\n", &stops), Some((2, "e.")));
+        assert_eq!(first_stop("a.\n\n", &stops), Some((1, ".")));
+        assert_eq!(first_stop("a\u{65e5}.\n\n", &stops), Some((1, "\u{65e5}")));
+        assert_eq!(
+            first_stop("ab", &["abc", "ab", "a"].map(String::from)),
+            Some((0, "ab"))
+        );
+        assert_eq!(first_stop("ab", &[]), None);
     }
 }
