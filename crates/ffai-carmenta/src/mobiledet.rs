@@ -471,11 +471,12 @@ impl candle_core::CustomOp2 for AddDoubled {
         };
         let (lat, low) = (&lat[a0..a1], &low[b0..b1]);
         let (_, _, _, w) = l1.shape().dims4()?;
-        if lat.len() != 4 * low.len() || w % 2 != 0 || w == 0 {
+        if lat.len() != 4 * low.len() || w % 2 != 0 || w == 0 || lat.len() % (2 * w) != 0 {
             candle_core::bail!("ffai-mobiledet-add-doubled: {:?} is not twice {:?}", l1.shape(), l2.shape())
         }
-        // SAFETY: `lat` is a whole number of row pairs, and `add_doubled`
-        // writes both rows of every pair.
+        // SAFETY: `lat` is a whole number of row pairs (tested above) and
+        // `low` has a row for each, so `add_doubled` writes both rows of every
+        // pair.
         #[allow(unsafe_code)]
         let out = unsafe {
             crate::uninit::vec_filled_by(lat.len(), |out| {
@@ -1383,6 +1384,12 @@ mod tests {
                 })
             };
             assert_eq!(plain, flat(&want));
+        }
+        // Four times the values in rows that do not pair up: refused by the op
+        // itself, which would otherwise leave part of its output unwritten.
+        let flat = |shape| Tensor::ones(shape, candle_core::DType::F32, &d).unwrap();
+        for (lat, low) in [((1, 1, 1, 8), (1, 1, 1, 2)), ((1, 1, 3, 4), (1, 1, 3, 1))] {
+            assert!(flat(lat).apply_op2_no_bwd(&flat(low), &AddDoubled).is_err(), "{lat:?} {low:?}");
         }
         // A level that is not twice the other still goes through candle.
         let low = Tensor::ones((1, 2, 2, 3), candle_core::DType::F32, &d).unwrap();
