@@ -251,6 +251,8 @@ fn build_fixed_taps(src: usize, dst: usize) -> FixedTaps {
     let mut lens = Vec::with_capacity(dst);
     let mut k = vec![0i32; dst * ksize];
     let inv = 1.0 / filter_scale;
+    // One output position's weights before they are quantised.
+    let mut scratch = vec![0.0f64; ksize];
 
     for xx in 0..dst {
         let center = (xx as f64 + 0.5) * scale;
@@ -258,22 +260,24 @@ fn build_fixed_taps(src: usize, dst: usize) -> FixedTaps {
         // non-negative here after the clamp, so this matches.
         let xmin = ((center - support + 0.5) as isize).max(0) as usize;
         let xmax = (((center + support + 0.5) as isize).max(0) as usize).min(src);
-        let n = xmax.saturating_sub(xmin);
+        // Never past `ksize`: a window is `2 * support` wide and `ksize` is odd.
+        let n = xmax.saturating_sub(xmin).min(ksize);
 
-        let mut w = vec![0.0f64; ksize];
+        let w = &mut scratch[..n];
         let mut ww = 0.0f64;
-        for (x, slot) in w.iter_mut().enumerate().take(n) {
+        for (x, slot) in w.iter_mut().enumerate() {
             let v = lanczos3_f64(((x + xmin) as f64 - center + 0.5) * inv);
             *slot = v;
             ww += v;
         }
         if ww != 0.0 {
-            for slot in w.iter_mut().take(n) {
+            for slot in w.iter_mut() {
                 *slot /= ww;
             }
         }
-        for (x, &v) in w.iter().enumerate() {
-            k[xx * ksize + x] = quantise(v);
+        // The rest of the row stays 0, as `k` was made.
+        for (k, &v) in k[xx * ksize..].iter_mut().zip(w.iter()) {
+            *k = quantise(v);
         }
         starts.push(xmin);
         lens.push(n);
@@ -785,6 +789,136 @@ mod tests {
             assert_eq!(out.len(), dw * dh * 3);
             let worst = out.iter().map(|&v| i32::from(v) - 97).map(i32::abs).max();
             assert_eq!(worst, Some(0), "{sw}x{sh}->{dw}x{dh} drifted off 97");
+        }
+    }
+
+    /// The oracle of [`build_fixed_taps`]: PIL's `precompute_coeffs`, one full
+    /// row at a time. `(first source sample, weights)` per output position.
+    fn plain_taps(src: usize, dst: usize) -> Vec<(usize, Vec<i32>)> {
+        let scale = src as f64 / dst as f64;
+        let filter_scale = scale.max(1.0);
+        let support = 3.0 * filter_scale;
+        (0..dst)
+            .map(|xx| {
+                let center = (xx as f64 + 0.5) * scale;
+                let xmin = ((center - support + 0.5) as isize).max(0) as usize;
+                let xmax = (((center + support + 0.5) as isize).max(0) as usize).min(src);
+                let w: Vec<f64> = (0..xmax.saturating_sub(xmin))
+                    .map(|x| lanczos3_f64(((x + xmin) as f64 - center + 0.5) * (1.0 / filter_scale)))
+                    .collect();
+                let ww: f64 = w.iter().sum();
+                (xmin, w.iter().map(|v| quantise(if ww == 0.0 { *v } else { v / ww })).collect())
+            })
+            .collect()
+    }
+
+    /// The oracle of [`resize_lanczos_u8`]: one sample at a time, one weight at
+    /// a time, both passes through a `u8` image.
+    fn plain_resize(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize, ch: usize) -> Vec<u8> {
+        let seed = 1i32 << (PRECISION_BITS - 1);
+        let mut mid = src.to_vec();
+        if sw != dw {
+            let taps = plain_taps(sw, dw);
+            mid = (0..sh * dw * ch)
+                .map(|i| {
+                    let (y, x, c) = (i / (dw * ch), i / ch % dw, i % ch);
+                    let (start, w) = &taps[x];
+                    let at = |k: usize| i32::from(src[(y * sw + start + k) * ch + c]);
+                    clip8(w.iter().enumerate().fold(seed, |a, (k, w)| a + at(k) * w))
+                })
+                .collect();
+        }
+        if sh == dh {
+            return mid;
+        }
+        let taps = plain_taps(sh, dh);
+        (0..dh * dw * ch)
+            .map(|i| {
+                let (y, x) = (i / (dw * ch), i % (dw * ch));
+                let (start, w) = &taps[y];
+                let at = |k: usize| i32::from(mid[(start + k) * dw * ch + x]);
+                clip8(w.iter().enumerate().fold(seed, |a, (k, w)| a + at(k) * w))
+            })
+            .collect()
+    }
+
+    /// Noise with whole rows of black and white, so that the weights overshoot
+    /// both ends of a byte.
+    fn noise(n: usize) -> Vec<u8> {
+        let mut s = 0x2545_f491_u32;
+        (0..n)
+            .map(|i| {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                match (i / 97) % 4 {
+                    0 => 255 * (s >> 31) as u8,
+                    1 => if s >> 24 < 200 { 255 } else { 0 },
+                    _ => (s >> 24) as u8,
+                }
+            })
+            .collect()
+    }
+
+    /// Scales of every kind: powers of two, repeating patterns of weights and
+    /// ones that never repeat, windows wider than the source.
+    const SCALES: [(usize, usize); 17] = [
+        (512, 2048),
+        (640, 2048),
+        (1920, 2048),
+        (2048, 512),
+        (1536, 512),
+        (1152, 1536),
+        (1080, 1152),
+        (300, 512),
+        (512, 300),
+        (513, 511),
+        (3, 2048),
+        (1, 7),
+        (7, 1),
+        (100, 512),
+        (2731, 2048),
+        (5000, 2048),
+        (24, 32),
+    ];
+
+    #[test]
+    fn the_weight_tables_match_the_plain_ones() {
+        for (src, dst) in SCALES {
+            let (t, plain) = (build_fixed_taps(src, dst), plain_taps(src, dst));
+            assert_eq!((t.starts.len(), t.lens.len()), (dst, dst));
+            for (x, (start, w)) in plain.iter().enumerate() {
+                let row = &t.k[x * t.ksize..x * t.ksize + t.lens[x]];
+                assert_eq!((t.starts[x], row), (*start, &w[..]), "{src}->{dst} position {x}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_fixed_point_resize_matches_the_plain_one() {
+        // Widths around the vector steps, heights that upscale, downscale and
+        // stay, and channel counts other than three.
+        for (sw, sh, dw, dh) in [
+            (16, 16, 64, 64),
+            (64, 64, 16, 16),
+            (48, 36, 64, 48),
+            (30, 40, 40, 30),
+            (10, 20, 33, 7),
+            (7, 9, 128, 9),
+            (31, 50, 31, 12),
+            (3, 3, 85, 5),
+            (1, 1, 5, 9),
+            (90, 45, 1, 1),
+            (129, 7, 22, 21),
+        ] {
+            for ch in [1, 3, 4] {
+                let src = noise(sw * sh * ch);
+                assert_eq!(
+                    resize_lanczos_u8(&src, sw, sh, dw, dh, ch),
+                    plain_resize(&src, sw, sh, dw, dh, ch),
+                    "{sw}x{sh}->{dw}x{dh}, {ch} channels"
+                );
+            }
         }
     }
 
