@@ -440,8 +440,10 @@ impl ByteTrack {
             let det = hi[*di];
             self.apply(track_idx, boxes[det], scores[det], classes[det]);
             matched_dets[det] = true;
-            still_unmatched.retain(|&x| x != track_idx);
         }
+        // Every track aged by one above and `apply` set the matched ones back
+        // to zero, so the age says who is still open.
+        still_unmatched.retain(|&i| self.tracks[i].time_since_update != 0);
         unmatched_tracks = still_unmatched;
 
         // ---- pass 2: LOW-score detections against what is left ----
@@ -474,8 +476,8 @@ impl ByteTrack {
                 let det = lo[*di];
                 self.apply(track_idx, boxes[det], scores[det], classes[det]);
                 matched_dets[det] = true;
-                left.retain(|&x| x != track_idx);
             }
+            left.retain(|&i| self.tracks[i].time_since_update != 0);
             unmatched_tracks = left;
         }
 
