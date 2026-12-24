@@ -65,7 +65,7 @@ pub fn conv3x3_winograd(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>, act:
     // V: (16, Ci, T)
     let v = crate::profile::timed(|p| &p.im2col, || {
         crate::cpuop::SliceOp::new("ffai-winograd-in", move |xs, _| {
-            Ok((input_transform(xs, c_in, h, w, th, tw), (16, c_in, t).into()))
+            Ok((input_transform(xs, c_in, h, w), (16, c_in, t).into()))
         })
         .run(x)
     })?;
@@ -75,7 +75,11 @@ pub fn conv3x3_winograd(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>, act:
     let m = crate::profile::timed(|p| &p.gemm, || crate::cpuop::matmul2_batched(&u, &v))?;
     // Y: (Co, H*W)
     let y = crate::cpuop::SliceOp::new("ffai-winograd-out", move |ms, _| {
-        Ok((output_transform(ms, c_out, h, w, th, tw), (c_out, h * w).into()))
+        // SAFETY: `output_transform` writes every (co, oy, ox).
+        #[allow(unsafe_code)]
+        let mut out = unsafe { crate::cpuop::uninit_f32(c_out * h * w) };
+        output_transform(ms, c_out, h, w, &mut out);
+        Ok((out, (c_out, h * w).into()))
     })
     .run(&m)?;
     let bias_v = match bias {
@@ -89,8 +93,115 @@ pub fn conv3x3_winograd(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>, act:
     y.reshape((n, c_out, h, w))
 }
 
+/// Split one source row into padded halves of `w.div_ceil(2) + 1` floats:
+/// `o = [0, row[1], row[3], ..]` and `e = [row[0], row[2], ..]`, zero from the
+/// end of the data on.
+fn split_row(row: &[f32], e: &mut [f32], o: &mut [f32]) {
+    let w = row.len();
+    // Only the PAD cells are zeroed; the data cells are written by the
+    // split. Both rows were zero-filled in full and then overwritten
+    // — two constant fills of the input per convolution.
+    let half = w / 2;
+    {
+        let (ed, od) = (&mut e[..half], &mut o[1..=half]);
+        for ((ed, od), pair) in ed.iter_mut().zip(od.iter_mut()).zip(row.chunks_exact(2)) {
+            *ed = pair[0];
+            *od = pair[1];
+        }
+    }
+    o[0] = 0.0;
+    o[half + 1..].fill(0.0);
+    if w % 2 == 1 {
+        e[half] = row[w - 1];
+        e[half + 1..].fill(0.0);
+    } else {
+        e[half..].fill(0.0);
+    }
+}
+
 /// `V[ξ][ci][tile] = (Bᵀ d B)[ξ]` for every channel and 4x4 input tile (zero
-/// padded by one on every side).
+/// padded by one on every side), laid out `(16, Ci, T)`.
+#[cfg(target_arch = "x86_64")]
+fn input_transform(xs: &[f32], c_in: usize, h: usize, w: usize) -> Vec<f32> {
+    use crate::winograd_x86::{sse2, Forward};
+    let (th, tw) = (h.div_ceil(2), w.div_ceil(2));
+    let t = th * tw;
+    let n = 16 * c_in * t;
+    // SAFETY: `forward` writes all sixteen planes of every channel.
+    #[allow(unsafe_code)]
+    let mut v = unsafe { crate::cpuop::uninit_f32(n) };
+    if n == 0 {
+        return v;
+    }
+    let pw = tw + 1;
+    // The last row stays zero: it stands for the rows above and below.
+    let mut odd = vec![0f32; (h + 1) * pw];
+    let mut even = vec![0f32; (h + 1) * pw];
+    let mut tmp = vec![0f32; 16 * tw];
+    let out = v.as_mut_ptr();
+    for (ci, plane) in xs[..c_in * h * w].chunks_exact(h * w).enumerate() {
+        for ((row, e), o) in plane.chunks_exact(w).zip(even.chunks_exact_mut(pw)).zip(odd.chunks_exact_mut(pw)) {
+            split_row(row, e, o);
+        }
+        // SAFETY: `odd`, `even` and `tmp` are sized just above as `Forward`
+        // asks; output plane `k` of channel `ci` is `k * c_in * t + ci * t ..`
+        // `+ t`, inside `v` for `k < 16`; SSE2 is part of `x86_64`.
+        #[allow(unsafe_code)]
+        unsafe {
+            sse2::forward(&Forward {
+                odd: odd.as_ptr(),
+                even: even.as_ptr(),
+                tmp: tmp.as_mut_ptr(),
+                out: out.add(ci * t),
+                stride: c_in * t,
+                h,
+                th,
+                tw,
+            });
+        }
+    }
+    v
+}
+
+/// `Y = Aᵀ M A` per (co, tile), written over the whole of `out: (Co, H, W)`.
+#[cfg(target_arch = "x86_64")]
+fn output_transform(ms: &[f32], c_out: usize, h: usize, w: usize, out: &mut [f32]) {
+    use crate::winograd_x86::{sse2, Inverse};
+    let (th, tw) = (h.div_ceil(2), w.div_ceil(2));
+    let t = th * tw;
+    let ms = &ms[..16 * c_out * t];
+    let out = &mut out[..c_out * h * w];
+    if out.is_empty() {
+        return;
+    }
+    let mut tmp = vec![0f32; 10 * tw];
+    for (co, plane) in out.chunks_exact_mut(h * w).enumerate() {
+        // SAFETY: input plane `k` of channel `co` is `k * c_out * t + co * t ..`
+        // `+ t`, inside `ms` for `k < 16`; `tmp` is sized just above; `plane`
+        // is exactly `h * w`; SSE2 is part of `x86_64`.
+        #[allow(unsafe_code)]
+        unsafe {
+            sse2::inverse(&Inverse {
+                m: ms.as_ptr().add(co * t),
+                stride: c_out * t,
+                tmp: tmp.as_mut_ptr(),
+                out: plane.as_mut_ptr(),
+                h,
+                w,
+                th,
+                tw,
+            });
+        }
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+use input_transform_portable as input_transform;
+#[cfg(not(target_arch = "x86_64"))]
+use output_transform_portable as output_transform;
+
+/// The forward transform in safe Rust: the only form off `x86_64`, and the
+/// oracle of the vector form there.
 ///
 /// Structure-of-arrays over the tiles of one tile row: with each source row
 /// split into its even and odd samples, the four columns of every tile are
@@ -99,7 +210,9 @@ pub fn conv3x3_winograd(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>, act:
 /// transform is 32 slice-wide adds per tile row and vectorizes. The first
 /// version gathered 4x4 scalars per tile through `Option` rows and measured
 /// slower than the GEMM it displaced.
-fn input_transform(xs: &[f32], c_in: usize, h: usize, w: usize, th: usize, tw: usize) -> Vec<f32> {
+#[cfg(any(test, not(target_arch = "x86_64")))]
+fn input_transform_portable(xs: &[f32], c_in: usize, h: usize, w: usize) -> Vec<f32> {
+    let (th, tw) = (h.div_ceil(2), w.div_ceil(2));
     let t = th * tw;
     let hw = h * w;
     // SAFETY: every (k, l, ci, ty, tx) entry is written by the loops below.
@@ -117,25 +230,7 @@ fn input_transform(xs: &[f32], c_in: usize, h: usize, w: usize, th: usize, tw: u
         let plane = &xs[ci * hw..(ci + 1) * hw];
         for (y, row) in plane.chunks_exact(w).enumerate() {
             let (o, e) = (&mut odd_p[y * pw..(y + 1) * pw], &mut even_p[y * pw..(y + 1) * pw]);
-            // Only the PAD cells are zeroed; the data cells are written by the
-            // split. Both rows were zero-filled in full and then overwritten
-            // — two constant fills of the input per convolution.
-            let half = w / 2;
-            {
-                let (ed, od) = (&mut e[..half], &mut o[1..=half]);
-                for ((ed, od), pair) in ed.iter_mut().zip(od.iter_mut()).zip(row.chunks_exact(2)) {
-                    *ed = pair[0];
-                    *od = pair[1];
-                }
-            }
-            o[0] = 0.0;
-            o[half + 1..].fill(0.0);
-            if w % 2 == 1 {
-                e[half] = row[w - 1];
-                e[half + 1..].fill(0.0);
-            } else {
-                e[half..].fill(0.0);
-            }
+            split_row(row, e, o);
         }
         for ty in 0..th {
             // The four source rows of this tile row, resolved ONCE: the odd
@@ -216,18 +311,17 @@ fn input_transform(xs: &[f32], c_in: usize, h: usize, w: usize, th: usize, tw: u
     v
 }
 
-/// `Y = Aᵀ M A` per (co, tile), written into `(Co, H, W)`.
+/// The inverse transform in safe Rust; same role as
+/// [`input_transform_portable`].
 ///
 /// Same structure-of-arrays: for one (co, ty) the sixteen `M[ξ]` are
 /// contiguous slices over `tx`, the 2x2 results are four slices, and each
 /// output row is the interleave of two of them.
-fn output_transform(ms: &[f32], c_out: usize, h: usize, w: usize, th: usize, tw: usize) -> Vec<f32> {
+#[cfg(any(test, not(target_arch = "x86_64")))]
+fn output_transform_portable(ms: &[f32], c_out: usize, h: usize, w: usize, out: &mut [f32]) {
+    let (th, tw) = (h.div_ceil(2), w.div_ceil(2));
     let t = th * tw;
     let hw = h * w;
-    // SAFETY: every (co, oy, ox) is written by the interleave below (rows
-    // `oy < h`, the paired columns and the odd tail).
-    #[allow(unsafe_code)]
-    let mut out = unsafe { crate::cpuop::uninit_f32(c_out * hw) };
     let s = c_out * t;
     let mut tmp = vec![0f32; 8 * tw];
     let mut y = vec![0f32; 4 * tw];
@@ -276,7 +370,6 @@ fn output_transform(ms: &[f32], c_out: usize, h: usize, w: usize, th: usize, tw:
             }
         }
     }
-    out
 }
 
 /// `U = G g Gᵀ` for every (co, ci), laid out `(16, Co, Ci)`, cached per weight.
@@ -325,6 +418,52 @@ fn filter_cached(weight: &Tensor, c_out: usize, c_in: usize) -> Result<Tensor> {
 mod tests {
     use super::*;
     use candle_core::Device;
+
+    /// Uniform noise in `-2..2` with some signed zeros, from a fixed seed.
+    fn noise(n: usize, seed: u32) -> Vec<f32> {
+        let mut s = seed | 1;
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                match s % 11 {
+                    0 => 0.0,
+                    1 => -0.0,
+                    _ => (s >> 8) as f32 / (1u32 << 22) as f32 - 2.0,
+                }
+            })
+            .collect()
+    }
+
+    /// The planes every transform must agree on: each remainder of a vector
+    /// in both directions, widths below one vector, odd and even sizes, and
+    /// the shapes the models use.
+    fn plane_sizes() -> Vec<(usize, usize)> {
+        let mut v: Vec<(usize, usize)> = (1..=40).map(|w| (1 + w % 5, w)).collect();
+        v.extend((1..=9).map(|h| (h, 10)));
+        v.extend([(15, 20), (30, 40), (15, 27), (20, 80)]);
+        v
+    }
+
+    #[test]
+    fn transforms_match_scalar() {
+        for (i, (h, w)) in plane_sizes().into_iter().enumerate() {
+            let c = 1 + i % 3;
+            let xs = noise(c * h * w, 1 + i as u32);
+            let ms = noise(16 * c * h.div_ceil(2) * w.div_ceil(2), 1000 + i as u32);
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(
+                bits(&input_transform(&xs, c, h, w)),
+                bits(&input_transform_portable(&xs, c, h, w)),
+                "forward {c}x{h}x{w}"
+            );
+            let (mut got, mut want) = (vec![f32::NAN; c * h * w], vec![f32::NAN; c * h * w]);
+            output_transform(&ms, c, h, w, &mut got);
+            output_transform_portable(&ms, c, h, w, &mut want);
+            assert_eq!(bits(&got), bits(&want), "inverse {c}x{h}x{w}");
+        }
+    }
 
     /// The GEMM path is the oracle: Winograd must agree to a tolerance that
     /// is tight for f32 reassociation and loose for nothing else.
