@@ -166,9 +166,10 @@ pub(crate) unsafe fn conv3x3_avx2(
 ///
 /// A tile reads three rows of 26 samples from each input channel, one row for
 /// three taps. Behind a `ReLU` many of those rows are zero from end to end
-/// (about one in five over the CRNN's layers, on its fixture line), and
-/// `acc + w * 0` is `acc`: their nine fused steps per output channel have
-/// nothing to add.
+/// (about one in five over the CRNN's layers, on its fixture line), and for a
+/// finite weight `acc + w * 0` is `acc`, up to the sign of a zero: their nine
+/// fused steps per output channel have nothing to add. An infinite or NaN
+/// weight would turn the sum into a NaN in the plain walk and does not here.
 #[cfg(target_arch = "x86_64")]
 #[derive(Default)]
 struct Live {
