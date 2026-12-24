@@ -650,13 +650,7 @@ impl SmolVlm {
                 Piece::Text(t) => segs.push(Seg::Text(t)),
                 Piece::Image(img) => {
                     let t_pre = crate::clock::Instant::now();
-                    let rgb = to_rgb8(img)?;
-                    let pre = preprocess_rgb8_opts(
-                        &rgb,
-                        img.width as usize,
-                        img.height as usize,
-                        split,
-                    );
+                    let pre = preprocess_image(img, split)?;
                     if let Some(tr) = trace.as_deref_mut() {
                         tr.preprocess_ms += t_pre.elapsed().as_secs_f64() * 1e3;
                         tr.tiles += pre.tiles;
@@ -722,6 +716,24 @@ impl SmolVlm {
         }
         Ok(answer)
     }
+}
+
+/// Any supported image to `pixel_values`: channels, resizes, tiles, normalise.
+///
+/// Factored out of `caption_traced` so `examples/ir_argus pre` and `frame` count
+/// the channel conversion as well as the resampler.
+fn preprocess_image(img: &ImageBuffer, split: bool) -> Result<crate::preprocess::Preprocessed> {
+    let rgb = to_rgb8(img)?;
+    Ok(preprocess_rgb8_opts(&rgb, img.width as usize, img.height as usize, split))
+}
+
+/// What a caption does to an image before the vision tower: for
+/// `examples/ir_argus pre` and `frame` only.
+///
+/// # Errors
+/// An empty image, or a buffer shorter than its dimensions.
+pub fn preprocess_for_probe(img: &ImageBuffer, split: bool) -> Result<crate::preprocess::Preprocessed> {
+    preprocess_image(img, split)
 }
 
 /// Generated ids to the answer: decode, cut at the first stop string, trim.

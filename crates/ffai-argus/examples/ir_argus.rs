@@ -14,7 +14,7 @@
 //! | mode | region | covers |
 //! |---|---|---|
 //! | `pre` | `ir_region_pre` | one 512x512 still, split: 16 tiles and a thumbnail |
-//! | `frame` | `ir_region_frame` | two 640x480 video frames, unsplit |
+//! | `frame` | `ir_region_frame` | two 640x480 video frames, one RGB and one RGBA, unsplit |
 //! | `assemble` | `ir_region_assemble` | 12 questions over a 17-tile still, 1142 tokens each |
 //! | `text` | `ir_region_text` | 48 questions over an unsplit image, 48 answers detokenised |
 //! | `tile2` | `ir_region_tile` | one 512x512 tile, **2 of 12** vision layers, connector |
@@ -176,6 +176,15 @@ fn picture(w: usize, h: usize, phase: f64) -> ImageBuffer {
     ImageBuffer { width: w as u32, height: h as u32, format: PixelFormat::Rgb8, data }
 }
 
+/// The same picture as RGBA, which is what a browser canvas hands over.
+fn rgba(img: &ImageBuffer) -> ImageBuffer {
+    let mut data = Vec::with_capacity(img.data.len() / 3 * 4);
+    for px in img.data.chunks_exact(3) {
+        data.extend_from_slice(&[px[0], px[1], px[2], 255]);
+    }
+    ImageBuffer { width: img.width, height: img.height, format: PixelFormat::Rgba8, data }
+}
+
 /// Questions of the lengths people type, so the tokenizer sees different text
 /// on every pass rather than one string from its cache.
 const QUESTIONS: [&str; 12] = [
@@ -317,7 +326,7 @@ pub fn ir_region_generate(dec: &mut TextDecoder, embeds: &Tensor, tokens: usize)
 }
 
 fn preprocess(img: &ImageBuffer, split: bool) -> ffai_argus::preprocess::Preprocessed {
-    ffai_argus::preprocess::preprocess_rgb8_opts(&img.data, img.width as usize, img.height as usize, split)
+    ffai_argus::engine::preprocess_for_probe(img, split).expect("preprocess")
 }
 
 #[inline(never)]
@@ -454,7 +463,7 @@ fn pre_mode(pool: &rayon::ThreadPool) {
 }
 
 fn frame_mode(pool: &rayon::ThreadPool) {
-    let frames = [picture(640, 480, 0.0), picture(640, 480, 0.21)];
+    let frames = [picture(640, 480, 0.0), rgba(&picture(640, 480, 0.21))];
     std::hint::black_box(pool.install(|| preprocess(&frames[0], false).tiles));
     let pres = counted(pool, "frame", || ir_region_frame(&frames));
     let h = pres.iter().fold(FNV, |h, p| fnv_slice(h, &p.pixel_values));
