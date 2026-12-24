@@ -850,6 +850,71 @@ unsafe fn rgb_pixel_avx2<const N: usize>(
     _mm_cvtsi128_si32(_mm_packus_epi16(px, px))
 }
 
+/// RGBA to RGB, the alpha byte dropped.
+pub(crate) fn drop_alpha(rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rgba.len() / 4 * 3);
+    #[cfg(target_arch = "x86_64")]
+    if have_avx2() {
+        // SAFETY: AVX2 is there.
+        #[allow(unsafe_code)]
+        unsafe {
+            drop_alpha_avx2(rgba, &mut out);
+        }
+    }
+    drop_alpha_from(rgba, &mut out);
+    out
+}
+
+/// The pixels of `rgba` that `out` does not have yet.
+fn drop_alpha_from(rgba: &[u8], out: &mut Vec<u8>) {
+    for p in rgba[out.len() / 3 * 4..].chunks_exact(4) {
+        out.extend_from_slice(&p[..3]);
+    }
+}
+
+/// [`drop_alpha_from`] with AVX2, eight pixels a trip, as far as whole 32-byte
+/// stores fit: a trip writes 24 bytes that count and eight that the next one
+/// writes over. The last pixels are left to the scalar loop.
+///
+/// aarch64 and wasm32 run the scalar loop. A NEON twin is `vld4` and `vst3`,
+/// and is not written yet.
+///
+/// # Safety
+/// The caller must have verified `avx2`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+unsafe fn drop_alpha_avx2(rgba: &[u8], out: &mut Vec<u8>) {
+    use std::arch::x86_64::{
+        _mm256_loadu_si256, _mm256_permutevar8x32_epi32, _mm256_setr_epi8, _mm256_setr_epi32, _mm256_shuffle_epi8,
+        _mm256_storeu_si256,
+    };
+    let bytes = rgba.len() / 4 * 3;
+    out.clear();
+    out.reserve(bytes);
+    let trips = if bytes < 32 { 0 } else { (bytes - 32) / 24 + 1 };
+    // Twelve bytes at the bottom of each half, then the halves joined.
+    let pick = _mm256_setr_epi8(
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1, //
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1,
+    );
+    let join = _mm256_setr_epi32(0, 1, 2, 4, 5, 6, 7, 7);
+    for i in 0..trips {
+        // SAFETY: trip `i` stores `[24 * i, 24 * i + 32)`, inside the reserved
+        // `bytes`, and loads `[32 * i, 32 * i + 32)`: `24 * i + 24 <= bytes`
+        // makes that `4 / 3 * bytes` at most, the whole pixels of `rgba`.
+        unsafe {
+            let px = _mm256_loadu_si256(rgba.as_ptr().add(32 * i).cast());
+            let px = _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(px, pick), join);
+            _mm256_storeu_si256(out.as_mut_ptr().add(24 * i).cast(), px);
+        }
+    }
+    // SAFETY: the trips wrote the first `24 * trips` bytes.
+    unsafe {
+        out.set_len(24 * trips);
+    }
+}
+
 /// One row of interleaved RGB, as long as `r`, to its three planes, normalised.
 ///
 /// `v / 127.5 - 1` is [`normalize_u8`]'s own expression, so the floats are the
@@ -1463,6 +1528,18 @@ mod tests {
             assert_eq!(a % 512, 0, "{w}x{h} -> {a}x{b}: width not a tile multiple");
             assert_eq!(b % 512, 0, "{w}x{h} -> {a}x{b}: height not a tile multiple");
             assert!(a >= 512 && b >= 512, "{w}x{h} -> {a}x{b}: degenerate");
+        }
+    }
+
+    #[test]
+    fn dropping_alpha_matches_scalar() {
+        for n in (0..70).chain([255, 256, 1001]) {
+            let rgba = noise(4 * n);
+            let mut want = Vec::new();
+            drop_alpha_from(&rgba, &mut want);
+            assert_eq!(want.len(), 3 * n);
+            assert!(want.chunks(3).zip(rgba.chunks(4)).all(|(w, p)| w == &p[..3]));
+            assert_eq!(drop_alpha(&rgba), want, "{n} pixels");
         }
     }
 

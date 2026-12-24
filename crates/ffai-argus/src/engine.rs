@@ -994,10 +994,7 @@ fn to_rgb8(img: &ImageBuffer) -> Result<Vec<u8>> {
     }
     Ok(match img.format {
         PixelFormat::Rgb8 => img.data[..want].to_vec(),
-        PixelFormat::Rgba8 => img.data[..want]
-            .chunks_exact(4)
-            .flat_map(|p| [p[0], p[1], p[2]])
-            .collect(),
+        PixelFormat::Rgba8 => crate::preprocess::drop_alpha(&img.data[..want]),
         PixelFormat::Gray8 => img.data[..want].iter().flat_map(|&g| [g, g, g]).collect(),
     })
 }
