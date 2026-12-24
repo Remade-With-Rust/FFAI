@@ -264,3 +264,79 @@ than the size claims; the content class is measured only for the PARSeq arm; the
 `force_scalar` exists only where it is called; the misplaced and stale comments and the four dead citations listed
 above. Still open: `conv3x3`'s scalar tail multiplies then adds while its tiles fuse. Fixing it moves output bits, so
 it belongs with v14d and its oracles.
+
+## Round 2: queued, not counted
+
+On top of round 1's tip, one commit each, in this order. **Nothing in this table has been counted, and none of the new
+tests had been run when this was written.** Round 1 had not been counted either, so candidates were chosen from the
+source and not from a census. Every estimate above that a commit below rests on is still an estimate.
+
+Repairs after review, before the wins:
+
+| label | what |
+|---|---|
+| v10a-fix | the softmax test compares with an exact f64 softmax on fixed inputs; its old bar was one the kernel could miss on a random draw. The kernel is unchanged |
+| v05c-fix | the upsample-and-add refuses rows that do not pair up, instead of leaving a tail unwritten |
+| v03a-fix | the recogniser's graph is resolved before the lines fan out, so parallel lines do not each fetch the weights |
+
+Fixes: a buffer shorter than the image's size is an error at every engine's entry (before the wins) and in a live
+session (after them); `tests/oracles.rs` fails when `FFAI_FIXTURES` is set and a fixture is missing.
+
+| vein | label | what | gate |
+|---|---|---|---|
+| V08 | v08b | the detector's and the recogniser's activation passes compiled for eight lanes (v08d is the same idea and is in it) | bit |
+| V05 | v05d | a grey page is resized once, not once per channel | bit |
+| V05 | v05a | a step's class and its probability from one walk in lanes, in both recognisers | bit |
+| V14 | v14c | a stride-1 depthwise row is held in registers over all its taps | bit |
+| V09 | v09b | the mean over the height adds whole rows | bit |
+| V06 | v06b | grey conversion by chunks of one pixel | bit |
+| V11 | v11b | the live change gate reads its samples by row, one loop per format | bit |
+| V15 | v15b | order statistics are selected, not sorted for: the ink mask and the CRNN crop's contrast (v15c is the same idea and is in it) | bit |
+| V01 | v01b | the 3x3 and depthwise outputs written once, zeros only in the 3x3's border (v01c is in it) | bit |
+| V07 | v07c | the 3x3 tile's channel count is a constant | bit |
+| V02 | v02d | a 3x3 tile inside one image row is stored straight to it | bit |
+| V04 | v04c | the bicubic resize's column table | bit |
+| V03 | v03b | the CRNN's LSTM stepped on slices, with the same two products | bit |
+| V13 | v12c | the softmax only for the steps that emit. Shows in `ocr` alone: `rec` calls the public `forward` | bit |
+| V12 | v12e | the 3x3 tile skips input rows that are all zero, for layers with 64 or more output channels | bit |
+| V14 | v14e | 3x3 filters re-laid for candle's matmul by 8x8 transposes | bit |
+| V10 | v10b | the text map's sigmoid in lanes. **Float-close**: 7.8e-7 of the exact value at worst in an emulation, against the detector oracle's 5e-3 | close |
+
+### Coverage
+
+| vein | round 1 | round 2 | on the chain |
+|---|---|---|---:|
+| V01 | v01a | v01b | 2 |
+| V02 | v02a, v02f | v02d | 3 |
+| V03 | v03a | v03b | 2 |
+| V04 | v04a | v04c | 2 |
+| V05 | v05c | v05d, v05a | 3 |
+| V06 | v06a | v06b | 2 |
+| V07 | v07a | v07c | 2 |
+| V08 | v08a | v08b | 2 |
+| V09 | v09e | v09b | 2 |
+| V10 | v10a | v10b | 2 |
+| V11 | v11a | v11b | 2 |
+| V12 | v12a | v12e | 2 |
+| V13 | v13a | v12c | 2 |
+| V14 | v14a | v14c, v14e | 3 |
+| V15 | v15a | v15b | 2 |
+
+Where a win is least sure:
+
+- **v01b** pays only for the clears the allocator does not get for free. It is not the refuted scratch buffer: the block
+  still comes from the allocator on every call, so there is no stale border to clear.
+- **v07c** may be nothing, if the compiler had already unrolled the channel loop. v02d and v12e
+  are written on top of it, so it stays in the code either way; it is only not a win.
+- **v04c**, **v03b** and half of **v15b** are CRNN preprocessing and sequence work. `live` is the mode to judge them on.
+- **v12e** rests on a probe of the CRNN fixture line: 16 to 25 % of the row windows are zero in five of the six 3x3
+  layers, 1 % in the first. The first layer has 32 outputs and keeps the plain walk, as do all of the detector's.
+
+Left out: v12b (one addition of about twelve operations, and in the recogniser it can turn a negative zero); v14b (after
+v07c the compiler should walk four weight pointers by itself: look at the listing before interleaving them).
+
+Next, by size: v08c, the detector's stride-2 stem through the row-wise im2col; v14d, the 3x3's scalar tail, which moves
+bits and so needs the oracles.
+
+Every row type-checks on its own: library, tests and examples on x86-64, the library on aarch64 and wasm32. The new AVX2
+kernels fall back to a portable loop on both, except `conv3x3`, which has its own wasm32 twin.
