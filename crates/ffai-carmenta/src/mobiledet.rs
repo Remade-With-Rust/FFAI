@@ -427,6 +427,89 @@ impl RseLayer {
     }
 }
 
+/// `lat + upsample_nearest(low)`: one step down the neck's top-down path.
+///
+/// Every level is exactly twice the one below it (the input is a multiple of
+/// 32), so the upsample is each value twice, on two rows. Candle writes that
+/// out through two index tables, one checked element at a time, and adds it in
+/// a second pass; here each value goes straight into its four sums. One
+/// addition of the same two numbers either way.
+fn add_upsampled(lat: &Tensor, low: &Tensor) -> Result<Tensor> {
+    let ((n, c, h, w), (ln, lc, lh, lw)) = (lat.dims4()?, low.dims4()?);
+    if fast() && (n, c, h, w) == (ln, lc, 2 * lh, 2 * lw) && lat.elem_count() > 0 {
+        return lat.contiguous()?.apply_op2_no_bwd(&low.contiguous()?, &AddDoubled);
+    }
+    lat + low.upsample_nearest2d(h, w)?
+}
+
+struct AddDoubled;
+
+impl candle_core::CustomOp2 for AddDoubled {
+    fn name(&self) -> &'static str {
+        "ffai-mobiledet-add-doubled"
+    }
+
+    fn cpu_fwd(
+        &self,
+        s1: &candle_core::CpuStorage,
+        l1: &candle_core::Layout,
+        s2: &candle_core::CpuStorage,
+        l2: &candle_core::Layout,
+    ) -> Result<(candle_core::CpuStorage, candle_core::Shape)> {
+        let (candle_core::CpuStorage::F32(lat), candle_core::CpuStorage::F32(low)) = (s1, s2) else {
+            candle_core::bail!("ffai-mobiledet-add-doubled: f32 only")
+        };
+        let (Some((a0, a1)), Some((b0, b1))) = (l1.contiguous_offsets(), l2.contiguous_offsets())
+        else {
+            candle_core::bail!("ffai-mobiledet-add-doubled: non-contiguous input")
+        };
+        let (lat, low) = (&lat[a0..a1], &low[b0..b1]);
+        let (_, _, _, w) = l1.shape().dims4()?;
+        if lat.len() != 4 * low.len() || w % 2 != 0 || w == 0 {
+            candle_core::bail!("ffai-mobiledet-add-doubled: {:?} is not twice {:?}", l1.shape(), l2.shape())
+        }
+        // SAFETY: `lat` is a whole number of row pairs, and `add_doubled`
+        // writes both rows of every pair.
+        #[allow(unsafe_code)]
+        let out = unsafe {
+            crate::uninit::vec_filled_by(lat.len(), |out| {
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    // SAFETY (inside the block above): AVX2 was just detected.
+                    add_doubled_avx2(lat, low, w, out);
+                    return;
+                }
+                add_doubled(lat, low, w, out);
+            })
+        };
+        Ok((candle_core::CpuStorage::F32(out), l1.shape().clone()))
+    }
+}
+
+/// Rows `2y` and `2y + 1` of the `w`-wide `lat`, each plus row `y` of `low`
+/// with every value doubled. Writes all of `out`.
+#[inline(always)]
+fn add_doubled(lat: &[f32], low: &[f32], w: usize, out: &mut [std::mem::MaybeUninit<f32>]) {
+    use std::mem::MaybeUninit;
+    let pairs = lat.chunks_exact(2 * w).zip(out.chunks_exact_mut(2 * w));
+    for (low, (lat, out)) in low.chunks_exact(w / 2).zip(pairs) {
+        for (lat, out) in lat.chunks_exact(w).zip(out.chunks_exact_mut(w)) {
+            let ((lat, _), (out, _)) = (lat.as_chunks::<2>(), out.as_chunks_mut::<2>());
+            for ((o, l), &u) in out.iter_mut().zip(lat).zip(low) {
+                *o = [MaybeUninit::new(l[0] + u), MaybeUninit::new(l[1] + u)];
+            }
+        }
+    }
+}
+
+/// The same loop compiled for eight lanes: one addition an element, so the
+/// bits cannot differ. Other targets use their baseline lanes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn add_doubled_avx2(lat: &[f32], low: &[f32], w: usize, out: &mut [std::mem::MaybeUninit<f32>]) {
+    add_doubled(lat, low, w, out);
+}
+
 pub struct MobileDet {
     stem: Conv2d,
     blocks: Vec<Block>,
@@ -517,9 +600,7 @@ impl MobileDet {
             .collect::<Result<Vec<_>>>()?;
         let mut outs = vec![lat[3].clone()];
         for i in (0..3).rev() {
-            let (_, _, lh, lw) = lat[i].dims4()?;
-            let up = outs.last().unwrap().upsample_nearest2d(lh, lw)?;
-            outs.push((&lat[i] + up)?);
+            outs.push(add_upsampled(&lat[i], outs.last().unwrap())?);
         }
         outs.reverse(); // outs[i] is now neck level i
 
@@ -1218,6 +1299,34 @@ mod tests {
             }
         }
         assert!(blobs > 100, "only {blobs} blobs");
+    }
+
+    /// The one-pass top-down step against candle's upsample and add, on both
+    /// builds of the loop.
+    #[test]
+    fn add_upsampled_matches_candle() {
+        let d = Device::Cpu;
+        for (c, h, w) in [(96, 9, 23), (3, 1, 1), (2, 4, 16), (1, 5, 17)] {
+            let low = Tensor::randn(0f32, 1.0, (1, c, h, w), &d).unwrap();
+            let lat = Tensor::randn(0f32, 1.0, (1, c, 2 * h, 2 * w), &d).unwrap();
+            let want = (&lat + low.upsample_nearest2d(2 * h, 2 * w).unwrap()).unwrap();
+            let got = add_upsampled(&lat, &low).unwrap();
+            assert_eq!(got.dims(), want.dims());
+            assert_eq!(bits(&got), bits(&want), "{c}x{h}x{w}");
+            let flat = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            // SAFETY: the plain loop writes every row pair of the output.
+            #[allow(unsafe_code)]
+            let plain = unsafe {
+                crate::uninit::vec_filled_by(want.elem_count(), |o| {
+                    add_doubled(&flat(&lat), &flat(&low), 2 * w, o);
+                })
+            };
+            assert_eq!(plain, flat(&want));
+        }
+        // A level that is not twice the other still goes through candle.
+        let low = Tensor::ones((1, 2, 2, 3), candle_core::DType::F32, &d).unwrap();
+        let lat = Tensor::ones((1, 2, 6, 6), candle_core::DType::F32, &d).unwrap();
+        assert_eq!(add_upsampled(&lat, &low).unwrap().dims(), &[1, 2, 6, 6]);
     }
 
     /// The matmul form against candle's own transposed convolution.
