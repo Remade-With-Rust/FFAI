@@ -15,7 +15,7 @@
 //!   also pre-activation.
 //!
 //! Oracle: region/affinity maps match the `PyTorch` reference on the pinned
-//! fixture crop — see `tests/craft_oracle.rs`.
+//! fixture crop — see `tests/oracles.rs::craft_maps_match_pytorch_reference`.
 
 use candle_core::{Result, Tensor};
 use candle_nn::{batch_norm, conv2d, BatchNorm, Conv2d, Conv2dConfig, Module, ModuleT, VarBuilder};

@@ -718,49 +718,6 @@ pub fn craft_input_color(img: &ImageBuffer, device: &Device) -> Result<(Tensor, 
     Ok((t, scale))
 }
 
-/// Input for PP-OCRv5 mobile-det, reproducing `DetResizeForTest`'s policy.
-///
-/// Returns the tensor and the per-axis scale from source to network pixels,
-/// which the postprocess needs to map boxes back. The axes scale
-/// independently — paddle resizes straight to the /32-rounded size rather than
-/// resizing proportionally and padding, so `sx != sy` in general.
-///
-/// ## The policy had a floor and no ceiling
-///
-/// `min_side` brings a SMALL image up. Nothing brought a LARGE one down except
-/// `max_side`, and `max_side` only watches the LONG side — so a 3000x4000 phone
-/// photo sits exactly at the 4000 cap and reaches the detector at 12 MP, every
-/// pixel of it above the ~736 short side the network works at. `max_short`
-/// (`FFAI_DET_MAX_SHORT`, or [`set_det_max_short`] where there is no
-/// environment) is the missing ceiling, and floor and ceiling now bound the
-/// SAME quantity: the short side lands in `[min_side, max_short]`.
-///
-/// **It defaults to 1280, and the section below is why it is not 736.** The
-/// aggressive form of this idea — cap the LONG side, as `PaddleOCR`'s own
-/// `limit_type='max', limit_side_len=960` does — is the arm that destroyed a
-/// receipt here, and a 736 short-side ceiling reproduces that failure at
-/// smaller magnitude on both gated corpora. [`DET_MAX_SHORT_DEFAULT`] carries
-/// the table that chose 1280 instead.
-///
-/// ## The policy is a MINIMUM side, not a maximum, and that is the whole ball game
-///
-/// The obvious reading of `inference.yml` — "`resize_long`: 960", so scale the
-/// long side to 960 — is wrong, and wrong by a factor of 17 in pixel count.
-/// The reference resizes only to bring the SHORT side UP to `min_side`, leaves
-/// larger images alone, and then caps the long side at `max_side`. A 2376x4224
-/// receipt therefore reaches the detector at 2240x4000, not 544x960.
-///
-/// Measured, not inferred: the reference logs
-/// `Resized image size (2376x4224) exceeds max_side_limit of 4000`, which can
-/// only happen if the ratio was still 1.0 when the cap was applied. Running our
-/// port at 544x960 merged an entire receipt into one 1903x1781 blob — and so
-/// did paddle's own postprocess on paddle's own probability map at that size.
-/// The detector was never the problem; the input was.
-///
-/// One faithful oddity, deliberate: channels are **BGR**. `PaddleOCR` decodes BGR
-/// and then normalizes with `ImageNet`'s *RGB* statistics, so mean 0.485 lands on
-/// the blue channel. It looks like a bug and is not one — it is what these
-/// weights were trained against.
 /// Programmatic override for [`det_max_short`], for targets with no environment.
 ///
 /// `std::env::var` returns `Err` on `wasm32-unknown-unknown` — every `FFAI_*`
@@ -889,6 +846,49 @@ fn det_max_up() -> f32 {
 /// the LIVE record is untouched.
 pub const DET_MAX_UP_DEFAULT: f32 = 4.0;
 
+/// Input for PP-OCRv5 mobile-det, reproducing `DetResizeForTest`'s policy.
+///
+/// Returns the tensor and the per-axis scale from source to network pixels,
+/// which the postprocess needs to map boxes back. The axes scale
+/// independently — paddle resizes straight to the /32-rounded size rather than
+/// resizing proportionally and padding, so `sx != sy` in general.
+///
+/// ## The policy had a floor and no ceiling
+///
+/// `min_side` brings a SMALL image up. Nothing brought a LARGE one down except
+/// `max_side`, and `max_side` only watches the LONG side — so a 3000x4000 phone
+/// photo sits exactly at the 4000 cap and reaches the detector at 12 MP, every
+/// pixel of it above the ~736 short side the network works at. `max_short`
+/// (`FFAI_DET_MAX_SHORT`, or [`set_det_max_short`] where there is no
+/// environment) is the missing ceiling, and floor and ceiling now bound the
+/// SAME quantity: the short side lands in `[min_side, max_short]`.
+///
+/// **It defaults to 1280, and the section below is why it is not 736.** The
+/// aggressive form of this idea — cap the LONG side, as `PaddleOCR`'s own
+/// `limit_type='max', limit_side_len=960` does — is the arm that destroyed a
+/// receipt here, and a 736 short-side ceiling reproduces that failure at
+/// smaller magnitude on both gated corpora. [`DET_MAX_SHORT_DEFAULT`] carries
+/// the table that chose 1280 instead.
+///
+/// ## The policy is a MINIMUM side, not a maximum, and that is the whole ball game
+///
+/// The obvious reading of `inference.yml` — "`resize_long`: 960", so scale the
+/// long side to 960 — is wrong, and wrong by a factor of 17 in pixel count.
+/// The reference resizes only to bring the SHORT side UP to `min_side`, leaves
+/// larger images alone, and then caps the long side at `max_side`. A 2376x4224
+/// receipt therefore reaches the detector at 2240x4000, not 544x960.
+///
+/// Measured, not inferred: the reference logs
+/// `Resized image size (2376x4224) exceeds max_side_limit of 4000`, which can
+/// only happen if the ratio was still 1.0 when the cap was applied. Running our
+/// port at 544x960 merged an entire receipt into one 1903x1781 blob — and so
+/// did paddle's own postprocess on paddle's own probability map at that size.
+/// The detector was never the problem; the input was.
+///
+/// One faithful oddity, deliberate: channels are **BGR**. `PaddleOCR` decodes BGR
+/// and then normalizes with `ImageNet`'s *RGB* statistics, so mean 0.485 lands on
+/// the blue channel. It looks like a bug and is not one — it is what these
+/// weights were trained against.
 pub fn mobiledet_input(
     img: &ImageBuffer,
     min_side: usize,

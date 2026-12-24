@@ -209,7 +209,7 @@ fn force_scalar() -> bool {
     std::env::var("FFAI_CONV3X3").as_deref() == Ok("scalar")
 }
 
-/// The wasm SIMD128 twin — Step 2 of `docs/plans/carmenta-wasm-plan.md`.
+/// The wasm SIMD128 twin — Step 2 of `docs/finished/carmenta-wasm-plan.md`.
 ///
 /// **Why this exists when the AVX2 kernel could not simply be `cfg`-ed wider.**
 /// A browser build has no AVX2, so it fell to [`conv3x3_scalar`], and measured
@@ -408,7 +408,7 @@ pub fn apply(x: &Tensor, conv: &Conv2d) -> Result<Tensor> {
         && x.device().is_cpu()
         && std::env::var("FFAI_CONV3X3").as_deref() != Ok("0")
         // Not on wasm32, and this is a MEASURED default rather than a
-        // concession (Step 0, docs/plans/carmenta-wasm-plan.md).
+        // concession (Step 0, docs/finished/carmenta-wasm-plan.md).
         //
         // The kernel only beats candle when it is VECTORISED: §8.101 measured
         // every scalar form below candle and only the AVX2 one above it. wasm

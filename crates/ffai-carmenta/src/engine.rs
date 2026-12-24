@@ -1040,8 +1040,9 @@ impl OcrEngine for CraftCrnn {
                         // §53: word fragments on large-font pages merge back
                         // into lines BEFORE the corridor splitter, so a rare
                         // gutter-jumping merge is re-split by the guard below.
-                        // Opt-in (`FFAI_WORD_MERGE=1`); the merged crop is
-                        // what recognition then reads, as one line.
+                        // ON by default (`FFAI_WORD_MERGE=0` disables); the
+                        // merged crop is what recognition then reads, as one
+                        // line.
                         let b = boxes::merge_word_fragments(b);
                         // §8.88: split any box carrying a white corridor wide
                         // enough to be a column gutter, read from the SOURCE

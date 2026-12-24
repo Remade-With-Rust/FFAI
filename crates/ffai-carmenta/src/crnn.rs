@@ -10,8 +10,8 @@
 //! printed reading mixed-case text as ALL CAPS (SROIE-trained) — a lineage
 //! that can't approach a case-scoring CER gate. The g2 charset below is the
 //! reason this model won: 96 characters covering digits, punctuation, and
-//! BOTH cases. Oracle: `tests/crnn_oracle.rs` reproduces the reference's CTC
-//! ids exactly on the pinned fixture tensor.
+//! BOTH cases. Oracle: `tests/oracles.rs` (`crnn_ids_match_…`) reproduces the
+//! reference's CTC ids exactly on the pinned fixture tensor.
 
 use candle_core::{Result, Tensor};
 use candle_nn::rnn::{lstm, Direction, LSTMConfig, LSTM, RNN};

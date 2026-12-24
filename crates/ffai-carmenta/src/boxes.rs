@@ -362,11 +362,12 @@ const GUTTER_MIN_FRAC: f32 = 0.025;
 /// Gutters touching either margin are margins, not gutters.
 const MARGIN_FRAC: f32 = 0.08;
 
-/// Interior vertical gaps that NO column-content box crosses.
+/// A float from the environment, or `default` when unset or unparseable.
 fn env_f32(key: &str, default: f32) -> f32 {
     std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
+/// Interior vertical gaps that NO column-content box crosses.
 pub(crate) fn find_gutters(lines: &[Vec<DetBox>], page_w: usize) -> Vec<(usize, usize)> {
     if page_w == 0 {
         return Vec::new();
@@ -715,19 +716,6 @@ fn sparse_scatter(ord: &[Vec<DetBox>]) -> f32 {
 /// (+0.304), so it is not one lucky rule/strategy pairing.
 const ORDER_GATE_T: f32 = 0.0525;
 
-/// Cut only pages that HAVE column structure; read the rest top-to-bottom.
-///
-/// §8.37 measured a sign flip, on annotated regions so detection is not in the
-/// question: recursive cutting halves raster's inversions on newspapers
-/// (29.65 % -> 13.42 %) and LOSES to it on slides (0.14 % -> 2.50 %) and exam
-/// papers (0.00 % -> 0.35 %). A page with no columns has no structure for the
-/// recursion to find, so every cut it makes is invented, and a slide read
-/// top-to-bottom is simply correct.
-///
-/// The separator costs nothing extra because it is the projection the cut
-/// already computes: no vertical valley at the top level means no columns.
-/// Note this tests the WHOLE page once — it does not disable the recursion's
-/// own per-node choices, which are what handle a headline above two columns.
 /// Emit one row of cut telemetry per recursion node, for Prometheus to distill.
 ///
 /// The thresholds this recursion turns on — `H_GAP_MIN`, `V_GAP_MIN`,
@@ -1045,8 +1033,8 @@ fn order_objective(ord: &[Vec<DetBox>], page_w: usize) -> f32 {
 /// is beyond reach and the challenger fires only when explicitly asked —
 /// salvage, if any, is a sparse-page-only condition, not a lower bar.
 ///
-/// Reached only via `FFAI_ORDER_SELECT=2`; the §8.156 sparse gate still runs
-/// on whatever this returns.
+/// The default since 0.9.0; `FFAI_ORDER_SELECT=1` takes `order_by_selection`
+/// instead. The §8.156 sparse gate still runs on whatever this returns.
 fn order_by_selection_v2(lines: Vec<Vec<DetBox>>, page_w: usize) -> Vec<Vec<DetBox>> {
     if lines.len() < 6 || page_w == 0 {
         return xy_cut_pernode(lines, page_w, 0);
@@ -1296,6 +1284,19 @@ fn xy_cut_vfirst(lines: Vec<Vec<DetBox>>, page_w: usize, depth: usize) -> Vec<Ve
     out
 }
 
+/// Cut only pages that HAVE column structure; read the rest top-to-bottom.
+///
+/// §8.37 measured a sign flip, on annotated regions so detection is not in the
+/// question: recursive cutting halves raster's inversions on newspapers
+/// (29.65 % -> 13.42 %) and LOSES to it on slides (0.14 % -> 2.50 %) and exam
+/// papers (0.00 % -> 0.35 %). A page with no columns has no structure for the
+/// recursion to find, so every cut it makes is invented, and a slide read
+/// top-to-bottom is simply correct.
+///
+/// The separator costs nothing extra because it is the projection the cut
+/// already computes: no vertical valley at the top level means no columns.
+/// Note this tests the WHOLE page once — it does not disable the recursion's
+/// own per-node choices, which are what handle a headline above two columns.
 fn adaptive_cut(lines: Vec<Vec<DetBox>>, page_w: usize) -> Vec<Vec<DetBox>> {
     if lines.len() < 2 {
         return sorted_by_y(lines);
@@ -1578,72 +1579,6 @@ fn element_tops(lines: &[Vec<DetBox>], page_w: usize, lh: f32) -> Vec<usize> {
     tops
 }
 
-/// Split a detected box at a white corridor visible in the SOURCE PIXELS.
-///
-/// §8.85-§8.87: `DBNet` occasionally emits one component spanning two columns, so
-/// its text comes out interleaved — `"...Knowledge   except that the range..."`
-/// — which no reordering can repair, and the wide box then suppresses the column
-/// grid for the whole page. `omni-0069` loses 68 pp to three such lines.
-///
-/// Five triggers were refused (§8.86, §8.87) and every one of them asked the
-/// wrong source. In particular the probability map was tried and rejected
-/// because it reads **1.000 at the true gutter** — but that hallucination IS the
-/// bug, so the map is the last thing that can arbitrate it. The paper cannot
-/// lie: a merge has real whitespace between the columns, a masthead has glyphs.
-///
-/// Measured on holdout, widest internal white corridor in line-heights:
-///
-/// | | n | median |
-/// |---|---:|---:|
-/// | gutter merges | 20 | **1.14** |
-/// | legitimate spans | 22 588 | **0.33** |
-///
-/// A 3.5x separation, against the 1.05-vs-1.03 that box HEIGHT gave. At 0.8x it
-/// catches 17 of 20 merges and touches 1.9 % of everything else; at 1.0x, 15 of
-/// 20 and 0.7 %.
-/// Split a TALL-NARROW box into upright glyph cells — vertical CJK typesetting.
-///
-/// §43. Detection is not the defect on these pages: on `page-942ac90d` DBNet's
-/// probability map reads 0.242 inside the GT text against 0.002 outside, and
-/// `boxes_from_probability` passes 16 of 19 components with a median shape of
-/// **19 x 1115**. Those boxes are the text columns, found correctly. The loss is
-/// in recognition: `svtr_input` scales every crop to height 48 and derives the
-/// width from the aspect, so a 1115-pixel column collapses to the 8-px floor and
-/// the page emits ONE character.
-///
-/// **Rotation was tried first and REFUTED.** PaddleOCR turns a crop 90° when
-/// height/width exceeds ~1.5, and that rule is for genuinely ROTATED lines. In
-/// classical CJK vertical typesetting the glyphs stay UPRIGHT and stack
-/// downward, so rotating the column lays every glyph on its side. Measured: 1
-/// character became 43, of which nearly all were rotation-symmetric forms
-/// (`一`, `。`, `十`, `日`, `）`) against 719 GT characters. The output was the
-/// hypothesis refuting itself.
-///
-/// The transform that matches the typesetting is to CUT the column into cells
-/// about as tall as it is wide. Each cell is one upright glyph, which the
-/// recognizer already handles — it is just a very short line.
-///
-/// ## The threshold is 4.0, and it was chosen by blast radius, not by recovery
-///
-/// A vertical column and a tall glyph are not close: the columns measure
-/// **aspect ~59** (19x1115), while the tallest single glyphs in the corpus —
-/// digits like `27x69 '4'` and `72x171 '2'` in books — sit at **2.4-2.6**.
-/// Counting every box the engine currently emits, by threshold:
-///
-/// | thr | boxes split OUTSIDE vertical pages | pages hit |
-/// |---|---:|---:|
-/// | 2.0 | **199** | 92 |
-/// | 3.0 | 1 | 1 |
-/// | **4.0** | **0** | **0** |
-///
-/// At 2.0 the split would slice 199 tall digits into meaningless strips. At 4.0
-/// nothing the engine currently emits is touched anywhere in the corpus, and
-/// recovery is unchanged — 270 / 72 / 446 characters on the three vertical pages
-/// against 270 / 72 / 464 at 2.0. So the safe threshold costs 18 characters on
-/// one page and removes every measured regression.
-///
-/// DEFAULT ON at 4.0. `FFAI_VSPLIT_ASPECT=0` disables it, and the disabled path
-/// is byte-identical to the pre-§43 engine, so it stays the oracle.
 /// §53 — merge WORD FRAGMENTS back into lines on the DBNet path.
 ///
 /// Large-font slide and exam text defeats DBNet's line forming: detection
@@ -1667,8 +1602,8 @@ fn element_tops(lines: &[Vec<DetBox>], page_w: usize, lh: f32) -> Vec<usize> {
 /// crop as one line with full context — strictly better than concatenating
 /// separately-recognized words, which is what the +0.0079 floor measured.
 ///
-/// `FFAI_WORD_MERGE` is the gap multiplier; unset/0 = off (byte-identical),
-/// `1` = the swept default.
+/// `FFAI_WORD_MERGE` is the gap multiplier: unset is `1`, the swept default,
+/// and `0` turns the merge off.
 pub fn merge_word_fragments(boxes: Vec<DetBox>) -> Vec<DetBox> {
     // DEFAULT ON since 0.9.0 (§55): +0.0097 text AND +0.0044 order on the full
     // benchmark, both CIs excluding zero, no losing content class. The page
@@ -1773,6 +1708,49 @@ pub fn merge_word_fragments(boxes: Vec<DetBox>) -> Vec<DetBox> {
     out
 }
 
+/// Split a TALL-NARROW box into upright glyph cells — vertical CJK typesetting.
+///
+/// §43. Detection is not the defect on these pages: on `page-942ac90d` DBNet's
+/// probability map reads 0.242 inside the GT text against 0.002 outside, and
+/// `boxes_from_probability` passes 16 of 19 components with a median shape of
+/// **19 x 1115**. Those boxes are the text columns, found correctly. The loss is
+/// in recognition: `svtr_input` scales every crop to height 48 and derives the
+/// width from the aspect, so a 1115-pixel column collapses to the 8-px floor and
+/// the page emits ONE character.
+///
+/// **Rotation was tried first and REFUTED.** PaddleOCR turns a crop 90° when
+/// height/width exceeds ~1.5, and that rule is for genuinely ROTATED lines. In
+/// classical CJK vertical typesetting the glyphs stay UPRIGHT and stack
+/// downward, so rotating the column lays every glyph on its side. Measured: 1
+/// character became 43, of which nearly all were rotation-symmetric forms
+/// (`一`, `。`, `十`, `日`, `）`) against 719 GT characters. The output was the
+/// hypothesis refuting itself.
+///
+/// The transform that matches the typesetting is to CUT the column into cells
+/// about as tall as it is wide. Each cell is one upright glyph, which the
+/// recognizer already handles — it is just a very short line.
+///
+/// ## The threshold is 4.0, and it was chosen by blast radius, not by recovery
+///
+/// A vertical column and a tall glyph are not close: the columns measure
+/// **aspect ~59** (19x1115), while the tallest single glyphs in the corpus —
+/// digits like `27x69 '4'` and `72x171 '2'` in books — sit at **2.4-2.6**.
+/// Counting every box the engine currently emits, by threshold:
+///
+/// | thr | boxes split OUTSIDE vertical pages | pages hit |
+/// |---|---:|---:|
+/// | 2.0 | **199** | 92 |
+/// | 3.0 | 1 | 1 |
+/// | **4.0** | **0** | **0** |
+///
+/// At 2.0 the split would slice 199 tall digits into meaningless strips. At 4.0
+/// nothing the engine currently emits is touched anywhere in the corpus, and
+/// recovery is unchanged — 270 / 72 / 446 characters on the three vertical pages
+/// against 270 / 72 / 464 at 2.0. So the safe threshold costs 18 characters on
+/// one page and removes every measured regression.
+///
+/// DEFAULT ON at 4.0. `FFAI_VSPLIT_ASPECT=0` disables it, and the disabled path
+/// is byte-identical to the pre-§43 engine, so it stays the oracle.
 pub fn split_vertical_columns(boxes: Vec<DetBox>) -> Vec<DetBox> {
     let thr = env_f32("FFAI_VSPLIT_ASPECT", 4.0);
     if thr <= 0.0 {
@@ -1819,6 +1797,29 @@ fn column_minima(
     }
 }
 
+/// Split a detected box at a white corridor visible in the SOURCE PIXELS.
+///
+/// §8.85-§8.87: `DBNet` occasionally emits one component spanning two columns, so
+/// its text comes out interleaved — `"...Knowledge   except that the range..."`
+/// — which no reordering can repair, and the wide box then suppresses the column
+/// grid for the whole page. `omni-0069` loses 68 pp to three such lines.
+///
+/// Five triggers were refused (§8.86, §8.87) and every one of them asked the
+/// wrong source. In particular the probability map was tried and rejected
+/// because it reads **1.000 at the true gutter** — but that hallucination IS the
+/// bug, so the map is the last thing that can arbitrate it. The paper cannot
+/// lie: a merge has real whitespace between the columns, a masthead has glyphs.
+///
+/// Measured on holdout, widest internal white corridor in line-heights:
+///
+/// | | n | median |
+/// |---|---:|---:|
+/// | gutter merges | 20 | **1.14** |
+/// | legitimate spans | 22 588 | **0.33** |
+///
+/// A 3.5x separation, against the 1.05-vs-1.03 that box HEIGHT gave. At 0.8x it
+/// catches 17 of 20 merges and touches 1.9 % of everything else; at 1.0x, 15 of
+/// 20 and 0.7 %.
 pub fn split_at_white_corridor(
     boxes: Vec<DetBox>,
     gray: &[f32],

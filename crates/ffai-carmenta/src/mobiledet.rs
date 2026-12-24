@@ -37,8 +37,9 @@
 //! must never be used. The fused file simply omits them, which is why
 //! [`RepConv`] can decide by presence instead of by rule.
 //!
-//! Oracle: `tests/mobiledet_oracle.rs` checks the probability map against
-//! paddle's exported program on a pinned page.
+//! Oracle: `tests/oracles.rs` (`mobiledet_probability_map_matches_paddle`)
+//! checks the probability map against paddle's exported program on a pinned
+//! page.
 
 use candle_core::{Result, Tensor, D};
 use candle_nn::{

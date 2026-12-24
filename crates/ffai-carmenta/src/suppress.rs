@@ -1146,13 +1146,6 @@ fn verifier_blind(lines: &[OcrLine], lowconf: f32) -> bool {
     low as f32 / lines.len() as f32 > VERIFY_ABSTAIN_FRAC
 }
 
-/// Join fluency of a reading order (§8.160). Higher = the text flows better.
-///
-/// Per consecutive pair: +2 when a hyphenated fragment is completed by a
-/// lowercase (or digit) start; +1 when a mid-sentence line is continued
-/// lowercase; -1 when a mid-sentence line is followed by a capital (a broken
-/// join). Crude on purpose — no dictionary, no language model. Crude measured
-/// AUC 0.750 on the rescue/wreck question; refinement is upside, not rescue.
 /// True for a character in a script with no letter case and no inter-word
 /// spacing — CJK ideographs, kana, and the CJK punctuation block.
 fn is_cjk(c: char) -> bool {
@@ -1250,6 +1243,14 @@ fn join_fluency_cjk(texts: &[&str]) -> f32 {
     s / (pairs.max(1) as f32)
 }
 
+/// Join fluency of a reading order (§8.160), the cased-script arm. Higher =
+/// the text flows better.
+///
+/// Per consecutive pair: +2 when a hyphenated fragment is completed by a
+/// lowercase (or digit) start; +1 when a mid-sentence line is continued
+/// lowercase; -1 when a mid-sentence line is followed by a capital (a broken
+/// join). Crude on purpose — no dictionary, no language model. Crude measured
+/// AUC 0.750 on the rescue/wreck question; refinement is upside, not rescue.
 fn join_fluency_latin(texts: &[&str]) -> f32 {
     const TERM: &[char] = &['.', '!', '?', ':', ';', '"', '\'', '\u{201d}', '\u{2019}', ')'];
     let (mut s, mut pairs) = (0.0f32, 0u32);
