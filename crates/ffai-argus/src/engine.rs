@@ -481,8 +481,7 @@ fn run_tower(
         return Ok((out, ms));
     }
 
-    // The kernels stand down: this loop is the parallelism now. Restored
-    // before returning so a later single-tile call gets them back.
+    // The kernels of these towers stand down: this loop is the parallelism now.
     //
     // ...but only when the tile loop actually saturates the machine.
     //
@@ -513,14 +512,13 @@ fn run_tower(
         Some("0") => false,
         _ => workers.saturating_mul(6) <= cores,
     };
-    let prev = crate::siglip::set_kernels_parallel(kernels_on);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let slots: Mutex<Vec<Option<(Tensor, f64)>>> = Mutex::new((0..tiles).map(|_| None).collect());
     let failed: Mutex<Option<String>> = Mutex::new(None);
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| loop {
+            scope.spawn(|| crate::siglip::with_kernels_parallel(kernels_on, || loop {
                 // Claimed by an atomic counter rather than a fixed split: the
                 // tiles cost the same in principle, and in practice the last
                 // worker of a fixed split waits on whichever core the OS
@@ -550,11 +548,10 @@ fn run_tower(
                         }
                     }
                 }
-            });
+            }));
         }
     });
 
-    crate::siglip::set_kernels_parallel(prev);
     if let Some(e) = failed.into_inner().ok().flatten() {
         return Err(Error::Model(format!("vision tower: {e}")));
     }

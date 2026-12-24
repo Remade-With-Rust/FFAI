@@ -80,13 +80,36 @@ use crate::par::prelude::*;
 static KERNELS_PARALLEL: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
 
-/// Tell the kernels whether they own the machine. Returns the previous value.
+thread_local! {
+    /// The answer for the towers of this thread, where [`with_kernels_parallel`]
+    /// gave one.
+    static HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tell the kernels whether they own the machine: all threads', but for those
+/// inside [`with_kernels_parallel`]. Returns the previous value.
 pub fn set_kernels_parallel(on: bool) -> bool {
     KERNELS_PARALLEL.swap(on, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Run `f` with the kernels told `on`, on this thread and no other.
+///
+/// Two captions at once each have towers to run. Were this the switch of the
+/// whole process, set and put back, the one that starts second would find the
+/// first one's answer there and put that back at the end.
+pub(crate) fn with_kernels_parallel<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Back(Option<bool>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            HERE.set(self.0);
+        }
+    }
+    let _back = Back(HERE.replace(Some(on)));
+    f()
+}
+
 fn kernels_parallel() -> bool {
-    KERNELS_PARALLEL.load(std::sync::atomic::Ordering::Relaxed)
+    HERE.get().unwrap_or_else(|| KERNELS_PARALLEL.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Patch + position embeddings.
@@ -2647,6 +2670,36 @@ impl VisionTower {
 
 #[cfg(test)]
 mod tests {
+    /// Two captions at once, one inside the other's time and out after it.
+    #[test]
+    fn two_captions_at_once_leave_the_kernels_as_they_were() {
+        use super::{kernels_parallel, with_kernels_parallel};
+        use std::sync::mpsc::channel;
+        assert!(kernels_parallel());
+        let ((first_in, first_is_in), (second_in, second_is_in), (first_out, first_is_out)) =
+            (channel(), channel(), channel());
+        let second = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                with_kernels_parallel(false, || {
+                    first_in.send(()).expect("the second waits");
+                    second_is_in.recv().expect("the second is in");
+                });
+                first_out.send(()).expect("the second waits");
+            });
+            let second = scope.spawn(move || {
+                first_is_in.recv().expect("the first is in");
+                with_kernels_parallel(false, || {
+                    second_in.send(()).expect("the first waits");
+                    first_is_out.recv().expect("the first is out");
+                    kernels_parallel()
+                })
+            });
+            second.join().expect("the second")
+        });
+        assert!(!second, "the first caption's end is not the second's");
+        assert!(kernels_parallel(), "both are over");
+    }
+
     /// A stride-N, kernel-N convolution IS a matmul over permuted patches.
     ///
     /// `Embeddings::forward` relies on that identity to replace candle's
