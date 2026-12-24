@@ -269,3 +269,47 @@ fused q\|k\|v at decode (+2 M); per-head and blocked vision attention (wall cloc
 | `src/text.rs` `TextTower::load` | the vocabulary size 49280 is written out twice |
 | `tests/video_oracle.rs` | prints SKIP and passes when the model is missing |
 | comments | `Block::qkv` and "Three matmuls, deliberately" describe the unfused form; `DecodeArm::Direct` is called the default (`Gemm` is); `describe_image_traced`'s doc sits on `describe_image_unsplit` |
+
+## Batch 1: built, queued, NOT counted
+
+One change a commit, one behind the other, on `base1` (the instrument, with the channel conversion now inside `pre` and `frame`).
+Each is measured against the commit before it. All are meant to be bit-identical. They type-check, on x86-64 and aarch64; no test has
+run yet and there is no number here until the counts are in.
+
+| label | vein | what | where it should show |
+|---|---|---|---|
+| v15a | V15 | the thread count is asked for once a process, not once a product | every text mode |
+| v02a | V02 | the merge reads the tower's blocks in place, no 2.5 MB stack | assemble |
+| v02d | V02 | text rows come straight from the embedding table | assemble |
+| v05b | V05 | the prompt is a list of runs, not an id a position | assemble |
+| v13d | V13 | ids without character offsets | tokenise, assemble |
+| v04b | V04 | the template's opening and closing are tokenised at load | tokenise, assemble |
+| v13b | V13 | no pass after the last token of the budget | generate; nothing for a caption that stops by itself |
+| v03c | V03 | one scratch row for the resampler's weights | pre, frame |
+| v04a | V04 | one weight table for both axes of a square image | square stills |
+| v06a | V06 | windows checked once a table | pre, frame |
+| v04d | V04 | repeating rows of weights computed once | pre, frame |
+| v01a | V01 | the first vertical tap writes the sum | pre, frame |
+| v12b | V12 | vertical taps of weight 0 skipped | sizes with a whole-number scale of three |
+| v14c | V14 | 64 vertical sums in registers over all taps | pre, frame |
+| v11b | V11 | sums leave the registers as bytes | pre, frame |
+| v08c | V08 | AVX2 kernel for the horizontal RGB pass | pre, frame |
+
+Two notes for whoever reads the counts:
+
+- v06a went in before v04d, the other way round from the order above: rows that are shared need one more lookup a pixel unless the
+  windows are already walked as structs, and that lookup would have cost more than the table saves.
+- v08c and v14c replace the loops that v06a and v01a improve. Those two only count for what they are worth where they stand in the
+  chain; with AVX2 most of their gain is inside the later kernels' gain.
+
+Not in this batch, next in the order: v02c (before v14a), v11a, v05a, v11c, v02e, v14d, v08b, v14b, v03a, v03b. Replaced: v12a by v12c.
+Dropped before building: v01c, v04c (part of v04b), v06b, v07a, v10c, v13c, v15b, v15c.
+
+### Defects fixed at the end of the chain
+
+- The KV cache could not grow: a generation of more than 256 new tokens failed. Test: 600 positions one at a time against one pass.
+- The vocabulary size was written into the loader; another one silently meant the slower tower. It is the table's own height now.
+- The stale comments in the table above.
+
+Still open: the process-global switch in `run_tower`; the dropped load error in `load_vb`; `tests/video_oracle.rs` passing without a
+model; a caption that reaches the last position of the text tower fails instead of returning what it has.
