@@ -240,7 +240,7 @@ number below has been measured.** The verdict column is filled when the counts a
 | v12a | V12 | the AVX2 tile's sums start from the first product and the first batch, not from zeros | queued |
 | v09a | V09 | a tile's eight totals are added up together and stored once | queued |
 | v05a | V05 | the tile subtracts the activation sums as it stores; the second pass is gone | queued |
-| v02b | V02 | the words of a text share one pair of encoding buffers | queued |
+| v02b | V03 | the words of a text share one pair of encoding buffers | queued |
 
 Notes for reading the counts:
 
@@ -250,6 +250,11 @@ Notes for reading the counts:
   the oracle tests alone and are not to be quoted.
 - v04b tries more places than before where a special token starts with a char of several bytes,
   since many chars share a lead byte. The b1.58 file has none.
+- v02b was committed under V02. What it removes is a `String` and a `Vec` made and freed for each
+  word, so it is V03's win; every word is still copied into the byte alphabet, and V02 stays open.
+- v14b's shape was replaced by v11d, so its count holds only as the step before v11d, and v11d's
+  own difference includes going from four to eight blocks a trip. If v14b alone reads under 0.1 %
+  it is refuted, not folded into v11d.
 - NEON and wasm keep one-token GEMM tails; SSSE3 keeps rows outside. Not worked on in this batch.
 
 Carried to the next batch, in the critic's order: v08d, v08a, v04d, v15e, v15c, v13b, v15d, v09c,
