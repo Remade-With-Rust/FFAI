@@ -1070,7 +1070,7 @@ mod tests {
         let n = (w * h) as usize;
         for (format, bpp) in [(PixelFormat::Rgb8, 3), (PixelFormat::Rgba8, 4)] {
             // One spare byte: a longer buffer than the size claims is legal.
-            let data: Vec<u8> = (0..n * bpp + 1).map(|i| (i * 167 + i / 5) as u8).collect();
+            let data: Vec<u8> = (0..=n * bpp).map(|i| (i * 167 + i / 5) as u8).collect();
             let img = ImageBuffer { width: w, height: h, format, data: data.clone() };
             let got = to_gray_f32(&img).unwrap();
             assert_eq!(got.len(), n);
