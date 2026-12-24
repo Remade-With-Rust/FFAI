@@ -260,25 +260,29 @@ impl Tokenizer {
     fn next_special(&self, s: &str) -> Option<(usize, usize, u32)> {
         // By bytes: a marked byte starts a char, so `at` is a char boundary.
         for (at, b) in s.bytes().enumerate() {
-            if !self.special_first[usize::from(b)] {
-                continue;
-            }
-            let tail = &s[at..];
-            // Char boundaries after 1..=special_max chars, longest first.
-            let mut ends: Vec<usize> = tail
-                .char_indices()
-                .map(|(i, ch)| i + ch.len_utf8())
-                .take(self.special_max)
-                .collect();
-            ends.reverse();
-            if let Some((e, id)) = ends
-                .into_iter()
-                .find_map(|e| self.specials.get(&tail[..e]).map(|&id| (e, id)))
+            if self.special_first[usize::from(b)]
+                && let Some((e, id)) = self.special_at_start(&s[at..])
             {
                 return Some((at, e, id));
             }
         }
         None
+    }
+
+    /// The longest special-token string `tail` starts with: its byte length and id. Out of line:
+    /// its registers are not the byte scan's.
+    #[cold]
+    #[inline(never)]
+    fn special_at_start(&self, tail: &str) -> Option<(usize, u32)> {
+        // Char boundaries after 1..=special_max chars, longest first.
+        let mut ends: Vec<usize> = tail
+            .char_indices()
+            .map(|(i, ch)| i + ch.len_utf8())
+            .take(self.special_max)
+            .collect();
+        ends.reverse();
+        ends.into_iter()
+            .find_map(|e| self.specials.get(&tail[..e]).map(|&id| (e, id)))
     }
 
     fn encode_plain(&self, text: &str, buf: &mut WordBuf, out: &mut Vec<u32>) {
@@ -293,8 +297,15 @@ impl Tokenizer {
         mapped.extend(word.bytes().map(|b| self.byte_char[b as usize]));
         if let Some(&id) = self.vocab.get(mapped.as_str()) {
             out.push(id);
-            return;
+        } else {
+            self.merge_word(mapped, syms, out);
         }
+    }
+
+    /// The tokens of a word that is not one itself. Out of line, as [`Self::special_at_start`] is:
+    /// most words are one token, and their path keeps only its own registers.
+    #[inline(never)]
+    fn merge_word(&self, mapped: &str, syms: &mut Vec<u32>, out: &mut Vec<u32>) {
         syms.clear();
         syms.extend(
             mapped
