@@ -850,6 +850,70 @@ unsafe fn rgb_pixel_avx2<const N: usize>(
     _mm_cvtsi128_si32(_mm_packus_epi16(px, px))
 }
 
+/// One row of interleaved RGB, as long as `r`, to its three planes, normalised.
+///
+/// `v / 127.5 - 1` is [`normalize_u8`]'s own expression, so the floats are the
+/// same. `row` may go on past the pixels wanted.
+fn planes_row(row: &[u8], r: &mut [f32], g: &mut [f32], b: &mut [f32]) {
+    for (((px, r), g), b) in row.chunks_exact(3).zip(r).zip(g).zip(b) {
+        *r = f32::from(px[0]) / 127.5 - 1.0;
+        *g = f32::from(px[1]) / 127.5 - 1.0;
+        *b = f32::from(px[2]) / 127.5 - 1.0;
+    }
+}
+
+/// [`planes_row`] with AVX2: the same divide and subtract, so the same bits.
+///
+/// Eight pixels a trip. A permute puts four of them into each half of the
+/// register, and one shuffle a channel then picks its bytes out as eight 32-bit
+/// integers. The load reads eight bytes too many, so the last pixels of the
+/// image go through [`planes_row`].
+///
+/// aarch64 and wasm32 run [`planes_row`]. A NEON twin would start with `vld3`,
+/// and is not written yet.
+///
+/// # Safety
+/// The caller must have verified `avx2`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+unsafe fn planes_row_avx2(row: &[u8], r: &mut [f32], g: &mut [f32], b: &mut [f32]) {
+    use std::arch::x86_64::{
+        _mm256_cvtepi32_ps, _mm256_div_ps, _mm256_loadu_si256, _mm256_permutevar8x32_epi32,
+        _mm256_set1_ps, _mm256_setr_epi8, _mm256_setr_epi32, _mm256_shuffle_epi8, _mm256_storeu_ps,
+        _mm256_sub_ps,
+    };
+    let n = r.len();
+    assert!(g.len() == n && b.len() == n && row.len() >= n * 3, "planes of different lengths");
+    let trips = if row.len() < 32 { 0 } else { (n / 8).min((row.len() - 32) / 24 + 1) };
+    let halves = _mm256_setr_epi32(0, 1, 2, 2, 3, 4, 5, 5);
+    // The byte of this channel in each of a half's four pixels, zeros above it.
+    macro_rules! channel {
+        ($c:literal) => {
+            _mm256_setr_epi8(
+                $c, -1, -1, -1, $c + 3, -1, -1, -1, $c + 6, -1, -1, -1, $c + 9, -1, -1, -1, //
+                $c, -1, -1, -1, $c + 3, -1, -1, -1, $c + 6, -1, -1, -1, $c + 9, -1, -1, -1,
+            )
+        };
+    }
+    let (cr, cg, cb) = (channel!(0), channel!(1), channel!(2));
+    let (half, one) = (_mm256_set1_ps(127.5), _mm256_set1_ps(1.0));
+    for i in 0..trips {
+        // SAFETY: `trips` keeps `24 * i + 32` bytes inside `row` and
+        // `8 * i + 8` floats inside each plane (lengths asserted above).
+        unsafe {
+            let px = _mm256_loadu_si256(row.as_ptr().add(24 * i).cast());
+            let px = _mm256_permutevar8x32_epi32(px, halves);
+            for (plane, pick) in [(r.as_mut_ptr(), cr), (g.as_mut_ptr(), cg), (b.as_mut_ptr(), cb)] {
+                let v = _mm256_cvtepi32_ps(_mm256_shuffle_epi8(px, pick));
+                _mm256_storeu_ps(plane.add(8 * i), _mm256_sub_ps(_mm256_div_ps(v, half), one));
+            }
+        }
+    }
+    let at = trips * 8;
+    planes_row(&row[at * 3..], &mut r[at..], &mut g[at..], &mut b[at..]);
+}
+
 /// AVX2 present? Always `false` off x86_64, where the plain kernels are the
 /// only ones (NEON and simd128 are those targets' baselines, so the plain build
 /// already uses them).
@@ -1011,28 +1075,33 @@ pub fn preprocess_rgb8_opts(
     let per = TILE * TILE * 3;
     let tiles = rows * cols + 1;
     let mut pixel_values = vec![0.0f32; tiles * per];
+    let avx2 = have_avx2();
+    // Consumed only by the x86_64 arm below.
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = avx2;
 
     // `src` holds `TILE` rows of `TILE` RGB pixels, row `y` starting at
     // `y * stride` bytes.
     let mut write_tile = |idx: usize, src: &[u8], stride: usize| {
         // Interleaved HWC -> planar CHW (the tower's layout), normalised on
-        // the way. The form this replaces built a 3 MB `normalize_u8` Vec per
-        // tile and then gathered from it; this reads each pixel once and
-        // writes its three planes. `v / 127.5 - 1` is `normalize_u8`'s own
-        // expression, so the floats are identical.
+        // the way: each pixel is read once and its three planes written.
         let base = idx * per;
         let (r, rest) = pixel_values[base..base + per].split_at_mut(TILE * TILE);
         let (g, bl) = rest.split_at_mut(TILE * TILE);
         for y in 0..TILE {
-            let row = &src[y * stride..y * stride + TILE * 3];
+            let row = &src[y * stride..];
             let o = y * TILE..(y + 1) * TILE;
-            for (((px, r), g), bl) in
-                row.chunks_exact(3).zip(&mut r[o.clone()]).zip(&mut g[o.clone()]).zip(&mut bl[o])
-            {
-                *r = f32::from(px[0]) / 127.5 - 1.0;
-                *g = f32::from(px[1]) / 127.5 - 1.0;
-                *bl = f32::from(px[2]) / 127.5 - 1.0;
+            let (r, g, bl) = (&mut r[o.clone()], &mut g[o.clone()], &mut bl[o]);
+            #[cfg(target_arch = "x86_64")]
+            if avx2 {
+                // SAFETY: `avx2` was probed by `have_avx2()` above.
+                #[allow(unsafe_code)]
+                unsafe {
+                    planes_row_avx2(row, r, g, bl);
+                }
+                continue;
             }
+            planes_row(row, r, g, bl);
         }
     };
 
@@ -1395,6 +1464,38 @@ mod tests {
             assert_eq!(b % 512, 0, "{w}x{h} -> {a}x{b}: height not a tile multiple");
             assert!(a >= 512 && b >= 512, "{w}x{h} -> {a}x{b}: degenerate");
         }
+    }
+
+    #[test]
+    fn the_avx2_planes_row_matches_scalar() {
+        if !have_avx2() {
+            return;
+        }
+        // Every byte value in every channel, rows that end with the image, and
+        // rows with 1 to 9 bytes of the next one behind them.
+        let bytes: Vec<u8> = (0..3 * 520).map(|i| (i * 89 % 256) as u8).collect();
+        for n in (0..40).chain([255, 256, 511, 512]) {
+            for behind in 0..10 {
+                let row = &bytes[..n * 3 + behind];
+                let mut want = vec![[9f32; 520]; 3];
+                let mut got = want.clone();
+                let [r, g, b] = &mut want[..] else { unreachable!() };
+                planes_row(row, &mut r[..n], &mut g[..n], &mut b[..n]);
+                let [r, g, b] = &mut got[..] else { unreachable!() };
+                // SAFETY: AVX2 was probed above.
+                #[allow(unsafe_code)]
+                unsafe {
+                    planes_row_avx2(row, &mut r[..n], &mut g[..n], &mut b[..n]);
+                }
+                let bits = |p: &[[f32; 520]]| p.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&got), bits(&want), "{n} pixels, {behind} bytes behind");
+            }
+        }
+        let norm = normalize_u8(&bytes[..1536]);
+        let mut p = vec![[0f32; 512]; 3];
+        let [r, g, b] = &mut p[..] else { unreachable!() };
+        planes_row(&bytes, r, g, b);
+        assert!(norm.iter().enumerate().all(|(i, v)| v.to_bits() == p[i % 3][i / 3].to_bits()));
     }
 
     #[test]
