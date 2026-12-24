@@ -163,6 +163,14 @@ unsafe fn plane_fma(
     out: &mut [f32],
     wo: usize,
 ) {
+    // Every layer that keeps its width, unless the image is a few pixels wide.
+    if stride.1 == 1 && wo >= 8 {
+        match kw {
+            3 => return plane_tiled::<3>(inp, h, w, wt, stride.0, pad, out, wo),
+            5 => return plane_tiled::<5>(inp, h, w, wt, stride.0, pad, out, wo),
+            _ => {}
+        }
+    }
     plane_with(
         inp,
         h,
@@ -177,6 +185,130 @@ unsafe fn plane_fma(
         |w, x, acc| w.mul_add(x, acc),
         |o, s, w| axpy2_fma(o, s, w),
     );
+}
+
+/// [`plane_fma`] for a horizontal stride of one, with the output in registers.
+///
+/// The row-at-a-time form loads and stores the output row once per tap, and
+/// sets up a loop for it: 25 times a row for a 5x5 kernel, on rows that are 23
+/// to 46 pixels wide in the detector's deep half. Here a run of output pixels
+/// stays in registers while all of its taps are added, so a tap costs one
+/// broadcast and one fused step per eight pixels.
+///
+/// Rows are read from a copy of the plane with its side padding in place, so
+/// the columns at the edges take the same path as the others. There the kernel
+/// adds `w * 0`, as candle's own matrix does, which leaves a sum as it is. The
+/// taps come in the same `(ky, kx)` order with the same fused step: the same
+/// bits. aarch64 and wasm32 keep the portable loop.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+fn plane_tiled<const KW: usize>(
+    inp: &[f32],
+    h: usize,
+    w: usize,
+    wt: &[f32],
+    sh: usize,
+    (ph, pw): (usize, usize),
+    out: &mut [f32],
+    wo: usize,
+) {
+    let wide = w + 2 * pw;
+    let mut padded = vec![0f32; h * wide];
+    for (row, src) in padded.chunks_exact_mut(wide).zip(inp.chunks_exact(w)) {
+        row[pw..pw + w].copy_from_slice(src);
+    }
+    let (taps, _) = wt.as_chunks::<KW>();
+    for (oy, orow) in out.chunks_exact_mut(wo).enumerate() {
+        // Kernel row `ky` reads image row `top + ky - ph`; the rows of the
+        // kernel that fall above or below the image are left out.
+        let top = oy * sh;
+        let first = ph.saturating_sub(top).min(taps.len());
+        let end = (h + ph).saturating_sub(top).clamp(first, taps.len());
+        let src = padded.get((top + first).saturating_sub(ph) * wide..).unwrap_or_default();
+        row_tiled(src, wide, &taps[first..end], orow);
+    }
+}
+
+/// One output row: `out[x]` is the sum over the taps of `taps[ky][kx] *
+/// src[ky * stride + x + kx]`, added in that order. `out` holds at least eight.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(unsafe_code)]
+fn row_tiled<const KW: usize>(src: &[f32], stride: usize, taps: &[[f32; KW]], out: &mut [f32]) {
+    let n = out.len();
+    assert!(n >= 8, "a row of {n} is shorter than a vector");
+    if let Some(above) = taps.len().checked_sub(1) {
+        assert!(src.len() >= above * stride + n + KW - 1, "the last tap reads past the plane");
+    }
+    let mut x = 0;
+    while x < n {
+        // The tile covers `len` pixels in `len / 8` vectors, rounded up: the
+        // last one ends with the tile and may overlap the one before it, which
+        // computes some pixels twice, to the same value. A rest shorter than
+        // a vector is one vector that starts further left.
+        let (at, len) = match n - x {
+            rest @ 0..8 => (x + rest - 8, 8),
+            rest => (x, rest.min(64)),
+        };
+        // SAFETY: `at + len <= n`, and the assertions above put pixel `n - 1`
+        // of `out` and everything its taps read inside the two slices. The
+        // tile touches `[0, len)` of `out` and, for each tap, `len` floats
+        // from the tap's offset on.
+        unsafe {
+            let (s, o) = (src.as_ptr().add(at), out.as_mut_ptr().add(at));
+            match len.div_ceil(8) {
+                1 => tile::<KW, 1>(s, stride, taps, o, len - 8),
+                2 => tile::<KW, 2>(s, stride, taps, o, len - 8),
+                3 => tile::<KW, 3>(s, stride, taps, o, len - 8),
+                4 => tile::<KW, 4>(s, stride, taps, o, len - 8),
+                5 => tile::<KW, 5>(s, stride, taps, o, len - 8),
+                6 => tile::<KW, 6>(s, stride, taps, o, len - 8),
+                7 => tile::<KW, 7>(s, stride, taps, o, len - 8),
+                _ => tile::<KW, 8>(s, stride, taps, o, len - 8),
+            }
+        }
+        x = at + len;
+    }
+}
+
+/// `T` vectors of an output row, held in registers over every tap: at columns
+/// 0, 8, 16, ... and the last one at `last`.
+///
+/// # Safety
+/// The CPU must support AVX2 and FMA. For every tap `(ky, kx)` the floats
+/// `src[ky * stride + kx ..][.. last + 8]` must be readable, `out[.. last + 8]`
+/// must be writable, and `last` must be at least `8 * (T - 1) - 7`, so that no
+/// column is left out.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+#[allow(unsafe_code)]
+unsafe fn tile<const KW: usize, const T: usize>(
+    src: *const f32,
+    stride: usize,
+    taps: &[[f32; KW]],
+    out: *mut f32,
+    last: usize,
+) {
+    use std::arch::x86_64::*;
+    let column = |k: usize| if k + 1 == T { last } else { 8 * k };
+    let mut acc = [_mm256_setzero_ps(); T];
+    for (ky, row) in taps.iter().enumerate() {
+        for (kx, &w) in row.iter().enumerate() {
+            let w = _mm256_set1_ps(w);
+            for (k, acc) in acc.iter_mut().enumerate() {
+                // SAFETY: the caller's contract covers `last + 8` floats from
+                // each tap's offset, and every column is at most `last`.
+                let x = unsafe { _mm256_loadu_ps(src.add(ky * stride + kx + column(k))) };
+                *acc = _mm256_fmadd_ps(w, x, *acc);
+            }
+        }
+    }
+    for (k, acc) in acc.iter().enumerate() {
+        // SAFETY: as above, for `out`.
+        unsafe { _mm256_storeu_ps(out.add(column(k)), *acc) };
+    }
 }
 
 /// `out[i] = fma(w, src[2 * i], out[i])`: the row step of a stride-2 layer.
@@ -371,6 +503,54 @@ mod tests {
             #[allow(unsafe_code)]
             unsafe { axpy2_fma(&mut got, &src, w) };
             assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want, "n = {n}");
+        }
+    }
+
+    /// The register tiles against the portable loop with the same fused step,
+    /// to the bit: every width over a tile and a half, so that the last vector
+    /// overlaps by every amount, both kernels, both vertical strides, and
+    /// images lower than the kernel.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn tiles_match_scalar() {
+        if !has_fma() {
+            return;
+        }
+        for w in 8..110usize {
+            for (k, pad) in [(3usize, (1usize, 1usize)), (5, (2, 2)), (3, (0, 0)), (5, (1, 2))] {
+                for (h, sh) in [(1usize, 1usize), (2, 1), (7, 1), (6, 2)] {
+                    if h + 2 * pad.0 < k || w + 2 * pad.1 < k + 7 {
+                        continue;
+                    }
+                    let (ho, wo) = (out_len(h, k, sh, pad.0), out_len(w, k, 1, pad.1));
+                    let inp: Vec<f32> =
+                        (0..h * w).map(|i| ((i * 37 + w) % 97) as f32 / 31.0 - 1.4).collect();
+                    let wt: Vec<f32> =
+                        (0..k * k).map(|i| ((i * 53 + 7) % 89) as f32 / 41.0 - 1.1).collect();
+                    let mut want = vec![0f32; ho * wo];
+                    plane_with(
+                        &inp,
+                        h,
+                        w,
+                        &wt,
+                        k,
+                        k,
+                        (sh, 1),
+                        pad,
+                        &mut want,
+                        wo,
+                        |w, x, acc| w.mul_add(x, acc),
+                        |_, _, _| unreachable!("stride 1"),
+                    );
+                    // A NaN left in the output would show.
+                    let mut got = vec![f32::NAN; ho * wo];
+                    // SAFETY: `has_fma` confirmed AVX2 and FMA.
+                    #[allow(unsafe_code)]
+                    unsafe { plane_fma(&inp, h, w, &wt, k, k, (sh, 1), pad, &mut got, wo) };
+                    let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                    assert_eq!(bits(&got), bits(&want), "{h}x{w} k{k} pad {pad:?} stride {sh}");
+                }
+            }
         }
     }
 
