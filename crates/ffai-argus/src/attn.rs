@@ -10,7 +10,8 @@
 //! A block of query rows is taken through all three steps at once, so its scores
 //! stay in the L2 cache and nothing the size of `rows x keys` is ever made.
 //!
-//! Causality is in how far each row looks ([`Seen`]), the attention scale in q's
+//! Causality is in how far each row looks ([`Seen`]): past the diagonal nothing
+//! is multiplied but the corner of a register tile. The attention scale is in q's
 //! weights, and the softmax's divide is done on the output, 64 floats a row.
 
 use std::mem::MaybeUninit;
@@ -21,7 +22,9 @@ use crate::kern::{Aligned, Block, WIDE, depth, product};
 use crate::par::prelude::*;
 use crate::text::rope_row;
 
-/// Most query rows in a block: whole register tiles of three.
+/// Rows of a register tile in [`product`].
+const TILE: usize = 3;
+/// Most query rows in a block: whole register tiles.
 const MOST_ROWS: usize = 63;
 /// Most floats of scores in a block.
 const MOST_SCORES: usize = 48 * 1024;
@@ -93,33 +96,64 @@ unsafe fn attend_block(
         "attention of {m} rows over {keys} keys of {hd}"
     );
     let at = scores.as_mut_ptr().cast::<f32>();
-    // SAFETY: `m` rows of `hd` at `q`, whole panels of `hd * 32` for `wide`
-    // keys, and `m` rows of `wide` floats at `scores` (asserted).
-    unsafe {
-        let b = Block { panel: WIDE * hd, ins: hd, outs: wide, depth: hd };
-        product::<WIDE>(&b, m, q.as_ptr(), hd, head.keys.as_ptr(), at, wide, false);
+    let o_at = dst.as_mut_ptr().cast::<f32>();
+    // The panels the first row looks into go under all the rows. Each one after
+    // that starts at the register tile of the first row that looks into it.
+    let all = seen.first.next_multiple_of(WIDE);
+    for from in std::iter::once(0).chain((all..wide).step_by(WIDE)) {
+        let (top, outs) = if from == 0 { (0, all) } else { ((from + 1 - seen.first) / TILE * TILE, WIDE) };
+        // SAFETY: rows `[top, m)` of `hd` at `q`, whole panels of `hd * 32` for
+        // keys `[from, from + outs)`, and rows of `wide` floats at `scores`
+        // (asserted).
+        unsafe {
+            let b = Block { panel: WIDE * hd, ins: hd, outs, depth: hd };
+            let (q, k) = (q.as_ptr().add(top * hd), head.keys.as_ptr().add(from * hd));
+            product::<WIDE>(&b, m - top, q, hd, k, at.add(top * wide + from), wide, false);
+        }
     }
     let mut sums = [0f32; MOST_ROWS];
     for (r, sum) in sums[..m].iter_mut().enumerate() {
-        // SAFETY: row `r` of the scores, all of it written just above.
-        let row = unsafe { std::slice::from_raw_parts_mut(at.add(r * wide), keys) };
-        let (live, past) = row.split_at_mut(seen.by(r));
+        // SAFETY: the keys row `r` sees, whose scores were written just above.
+        let live = unsafe { std::slice::from_raw_parts_mut(at.add(r * wide), seen.by(r)) };
         let max = (rk.max)(live);
         *sum = (rk.exp_sub_rowmax_sum)(live, max);
-        for x in past {
-            *x = 0.0;
+        // The rows of a register tile are multiplied as far as its last one sees.
+        for past in seen.by(r)..seen.by((r / TILE * TILE + TILE).min(m) - 1) {
+            // SAFETY: below `keys`, inside row `r`.
+            unsafe {
+                at.add(r * wide + past).write(0.0);
+            }
         }
     }
-    let b = Block { panel: WIDE, ins: keys, outs: hd, depth: depth(rows, keys) };
-    // SAFETY: `m` rows of `keys` probabilities every `wide`, `keys` rows of `hd`
-    // values, and `m` rows of `hd` floats every `ds` (asserted). A row of values
-    // is `hd / 32` panels side by side.
-    unsafe {
-        let (v, o) = (head.values.as_ptr(), dst.as_mut_ptr().cast());
-        if hd == 64 {
-            product::<64>(&b, m, at, wide, v, o, ds, false);
-        } else {
-            product::<32>(&b, m, at, wide, v, o, ds, false);
+    // Keys that all rows see, as many whole cuts of the depth as there are, go
+    // under all the rows; the rest go under a tile at a time, up to its diagonal.
+    // The cuts fall where they would with no such split.
+    let cut = depth(rows, keys);
+    let common = if seen.first == keys { keys } else { seen.first / cut * cut };
+    let values = |top: usize, m: usize, from: usize, to: usize| {
+        let b = Block { panel: WIDE, ins: to - from, outs: hd, depth: cut };
+        // SAFETY: rows `[top, top + m)` of probabilities, every `wide`, for keys
+        // `[from, to)`, which the loop above wrote; those keys' rows of `hd`
+        // values; and as many rows of `hd` floats every `ds` (asserted). A row of
+        // values is `hd / 32` panels side by side.
+        unsafe {
+            let (p, v) = (at.add(top * wide + from), head.values.as_ptr().add(from * hd));
+            let o = o_at.add(top * ds);
+            if hd == 64 {
+                product::<64>(&b, m, p, wide, v, o, ds, from > 0);
+            } else {
+                product::<32>(&b, m, p, wide, v, o, ds, from > 0);
+            }
+        }
+    };
+    if common > 0 {
+        values(0, m, 0, common);
+    }
+    for top in (0..m).step_by(TILE) {
+        let n = TILE.min(m - top);
+        let to = seen.by(top + n - 1);
+        if to > common {
+            values(top, n, common, to);
         }
     }
     for (o, sum) in dst.chunks_mut(ds).zip(&sums[..m]) {
@@ -135,10 +169,10 @@ unsafe fn attend_block(
 
 /// Query rows a task, for `rows` of them over up to `keys` keys.
 fn block_rows(rows: usize, keys: usize) -> usize {
-    let most = (MOST_SCORES / keys.next_multiple_of(WIDE)).clamp(3, MOST_ROWS) / 3 * 3;
+    let most = (MOST_SCORES / keys.next_multiple_of(WIDE)).clamp(TILE, MOST_ROWS) / TILE * TILE;
     match crate::par::current_num_threads() {
         1 => most,
-        n => rows.div_ceil(2 * n).next_multiple_of(3).min(most),
+        n => rows.div_ceil(2 * n).next_multiple_of(TILE).min(most),
     }
 }
 
