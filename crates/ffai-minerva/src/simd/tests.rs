@@ -206,6 +206,36 @@ fn ternary_gemm_matches_the_oracle_at_every_tail() {
     }
 }
 
+/// The largest sums an i16 lane of the GEMM meets: every weight +1 (code 2) or -1 (code 0) with
+/// every activation at an extreme, at block counts below, at and past a whole batch of 15.
+#[test]
+fn ternary_gemm_holds_its_largest_sums() {
+    for blocks in [1usize, 14, 15, 16, 20, 30, 31, 54] {
+        let cols = 128 * blocks;
+        for t in [1i8, -1] {
+            let packed = pack(&vec![t; 3 * cols], 3, cols, 1.0).unwrap();
+            for v in [-128i8, 127] {
+                for m in [3usize, 8] {
+                    let a = vec![v; m * cols];
+                    let sums = vec![act_sum(&a[..cols]); m];
+                    let want = i32::from(t) * i32::from(v) * i32::try_from(cols).unwrap();
+                    for isa in simd_tiers() {
+                        let mut got = vec![i32::MIN; 3 * m];
+                        let codes = &packed[..3 * cols / 4];
+                        ternary_gemm(isa, codes, cols, m, &a, &sums, &mut got);
+                        assert_eq!(
+                            got,
+                            vec![want; 3 * m],
+                            "{} {blocks} blocks, m {m}, {t} x {v}",
+                            isa.name()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn i8f_matvec_matches_the_oracle() {
     let mut rng = Rng(12);
