@@ -229,12 +229,30 @@ fn quantise(w: f64) -> i32 {
     }
 }
 
+/// One output position's window: `n` source samples from `start`, and where its
+/// weights begin in [`FixedTaps::k`].
+struct Win {
+    start: usize,
+    n: usize,
+    at: usize,
+}
+
 /// Taps in PIL's fixed-point form, computed in f64 then quantised.
+///
+/// The row kernels read windows and weights unchecked, on two facts that
+/// [`build_fixed_taps`] checks once for the whole table: every window ends
+/// inside `src` samples, and every row of weights inside `k`.
 struct FixedTaps {
-    starts: Vec<usize>,
-    lens: Vec<usize>,
+    wins: Vec<Win>,
     k: Vec<i32>,
-    ksize: usize,
+    src: usize,
+}
+
+impl FixedTaps {
+    /// The weights of one window.
+    fn weights(&self, w: &Win) -> &[i32] {
+        &self.k[w.at..w.at + w.n]
+    }
 }
 
 fn build_fixed_taps(src: usize, dst: usize) -> FixedTaps {
@@ -247,8 +265,7 @@ fn build_fixed_taps(src: usize, dst: usize) -> FixedTaps {
     let support = 3.0 * filter_scale;
     let ksize = (support.ceil() as usize) * 2 + 1;
 
-    let mut starts = Vec::with_capacity(dst);
-    let mut lens = Vec::with_capacity(dst);
+    let mut wins = Vec::with_capacity(dst);
     let mut k = vec![0i32; dst * ksize];
     let inv = 1.0 / filter_scale;
     // One output position's weights before they are quantised.
@@ -279,15 +296,17 @@ fn build_fixed_taps(src: usize, dst: usize) -> FixedTaps {
         for (k, &v) in k[xx * ksize..].iter_mut().zip(w.iter()) {
             *k = quantise(v);
         }
-        starts.push(xmin);
-        lens.push(n);
+        wins.push(Win {
+            start: xmin,
+            n,
+            at: xx * ksize,
+        });
     }
-    FixedTaps {
-        starts,
-        lens,
-        k,
-        ksize,
-    }
+    assert!(
+        wins.iter().all(|w| w.start + w.n <= src && w.at + w.n <= k.len()),
+        "a resampling window outside its image"
+    );
+    FixedTaps { wins, k, src }
 }
 
 /// f64 Lanczos-3, for coefficient computation.
@@ -409,18 +428,18 @@ pub fn resize_lanczos_u8(
         .for_each_init(
             || vec![0i32; wide],
             |acc, (y, orow)| {
-                let (start, n) = (t.starts[y], t.lens[y]);
-                let row = &t.k[y * t.ksize..y * t.ksize + t.ksize];
+                let win = &t.wins[y];
+                let (start, row) = (win.start, t.weights(win));
                 #[cfg(target_arch = "x86_64")]
                 if avx2 {
                     // SAFETY: `avx2` was probed by `have_avx2()` above.
                     #[allow(unsafe_code)]
                     unsafe {
-                        vertical_row_avx2(acc, orow, &mid, start, &row[..n], wide);
+                        vertical_row_avx2(acc, orow, &mid, start, row, wide);
                     }
                     return;
                 }
-                vertical_row(acc, orow, &mid, start, &row[..n], wide);
+                vertical_row(acc, orow, &mid, start, row, wide);
             },
         );
     out
@@ -453,10 +472,18 @@ fn vertical_row(acc: &mut [i32], orow: &mut [u8], mid: &[u8], start: usize, taps
 fn horizontal_row(orow: &mut [u8], srow: &[u8], t: &FixedTaps, channels: usize) {
     let seed: i32 = 1 << (PRECISION_BITS - 1);
     if channels == 3 {
-        for (x, o) in orow.chunks_exact_mut(3).enumerate() {
-            let (start, n) = (t.starts[x], t.lens[x]);
-            let taps = &t.k[x * t.ksize..x * t.ksize + n];
-            let win = &srow[start * 3..(start + n) * 3];
+        assert!(srow.len() >= t.src * 3, "a source row shorter than its table");
+        for (w, o) in t.wins.iter().zip(orow.chunks_exact_mut(3)) {
+            // SAFETY: `start + n <= src` and `at + n <= k.len()` for every
+            // window of a table (checked where it is built, and the fields are
+            // private to this module), and `srow` holds `src` pixels (above).
+            #[allow(unsafe_code)]
+            let (win, taps) = unsafe {
+                (
+                    srow.get_unchecked(w.start * 3..(w.start + w.n) * 3),
+                    t.k.get_unchecked(w.at..w.at + w.n),
+                )
+            };
             let (mut r, mut g, mut b) = (seed, seed, seed);
             for (px, &w) in win.chunks_exact(3).zip(taps) {
                 r += i32::from(px[0]) * w;
@@ -469,13 +496,12 @@ fn horizontal_row(orow: &mut [u8], srow: &[u8], t: &FixedTaps, channels: usize) 
         }
         return;
     }
-    for (x, o) in orow.chunks_exact_mut(channels).enumerate() {
-        let (start, n) = (t.starts[x], t.lens[x]);
-        let taps = &t.k[x * t.ksize..x * t.ksize + n];
+    for (win, o) in t.wins.iter().zip(orow.chunks_exact_mut(channels)) {
+        let taps = t.weights(win);
         for (c, o) in o.iter_mut().enumerate() {
             let mut acc = seed;
             for (kk, &w) in taps.iter().enumerate() {
-                acc += i32::from(srow[(start + kk) * channels + c]) * w;
+                acc += i32::from(srow[(win.start + kk) * channels + c]) * w;
             }
             *o = clip8(acc);
         }
@@ -894,10 +920,10 @@ mod tests {
     fn the_weight_tables_match_the_plain_ones() {
         for (src, dst) in SCALES {
             let (t, plain) = (build_fixed_taps(src, dst), plain_taps(src, dst));
-            assert_eq!((t.starts.len(), t.lens.len()), (dst, dst));
-            for (x, (start, w)) in plain.iter().enumerate() {
-                let row = &t.k[x * t.ksize..x * t.ksize + t.lens[x]];
-                assert_eq!((t.starts[x], row), (*start, &w[..]), "{src}->{dst} position {x}");
+            assert_eq!(t.wins.len(), dst);
+            for (x, (win, (start, w))) in t.wins.iter().zip(&plain).enumerate() {
+                let got = (win.start, t.weights(win));
+                assert_eq!(got, (*start, &w[..]), "{src}->{dst} position {x}");
             }
         }
     }
