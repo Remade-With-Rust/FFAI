@@ -121,6 +121,91 @@ impl Geometry {
     }
 }
 
+/// One filter from `(channel, tap)` order to `(tap, channel)`: a transpose.
+/// `out` is as long as `filter`, a whole number of `taps`, and all of it is
+/// written.
+///
+/// It runs for every filter of every call. CRAFT has 22 million weights, and
+/// on a small image they are more numbers than the pixels they are for.
+fn by_tap(filter: &[f32], taps: usize, out: &mut [MaybeUninit<f32>]) {
+    if taps == 1 {
+        out.write_copy_of_slice(filter);
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if taps == 9 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was just detected.
+        #[allow(unsafe_code)]
+        unsafe { by_tap9_avx2(filter, out) };
+        return;
+    }
+    by_tap_from(0, filter, taps, out);
+}
+
+/// The channels from `first` on, one weight at a time: every kernel that is
+/// not 3x3, the channels that do not fill a block of eight, and every filter
+/// on aarch64 and wasm32.
+fn by_tap_from(first: usize, filter: &[f32], taps: usize, out: &mut [MaybeUninit<f32>]) {
+    let channels = filter.len() / taps;
+    for (tap, row) in out.chunks_exact_mut(channels).enumerate() {
+        for (o, c) in row[first..].iter_mut().zip(filter[first * taps..].chunks_exact(taps)) {
+            o.write(c[tap]);
+        }
+    }
+}
+
+/// [`by_tap`] for a 3x3 filter, eight channels at a time: taps 0 to 7 of eight
+/// channels are an 8x8 transpose, tap 8 is picked out behind it.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+fn by_tap9_avx2(filter: &[f32], out: &mut [MaybeUninit<f32>]) {
+    use std::arch::x86_64::*;
+    let channels = filter.len() / 9;
+    assert!(out.len() == channels * 9, "a filter of {} into {}", filter.len(), out.len());
+    let blocks = channels / 8;
+    for (b, eight) in filter.chunks_exact(72).enumerate() {
+        // SAFETY: row `c` of the block starts at `9 * c <= 63`, and 64 + 8 is
+        // 72. Column `b * 8 + 7` is below `channels` in each of the nine rows
+        // of `out`, whose length was checked.
+        unsafe {
+            let row = |c: usize| _mm256_loadu_ps(eight.as_ptr().add(9 * c));
+            // Channels 0 and 1 interleaved, 2 and 3, and so on, then by fours,
+            // then the halves put together.
+            let (a0, a1) = (_mm256_unpacklo_ps(row(0), row(1)), _mm256_unpackhi_ps(row(0), row(1)));
+            let (a2, a3) = (_mm256_unpacklo_ps(row(2), row(3)), _mm256_unpackhi_ps(row(2), row(3)));
+            let (a4, a5) = (_mm256_unpacklo_ps(row(4), row(5)), _mm256_unpackhi_ps(row(4), row(5)));
+            let (a6, a7) = (_mm256_unpacklo_ps(row(6), row(7)), _mm256_unpackhi_ps(row(6), row(7)));
+            let b0 = _mm256_shuffle_ps::<0b01_00_01_00>(a0, a2);
+            let b1 = _mm256_shuffle_ps::<0b11_10_11_10>(a0, a2);
+            let b2 = _mm256_shuffle_ps::<0b01_00_01_00>(a1, a3);
+            let b3 = _mm256_shuffle_ps::<0b11_10_11_10>(a1, a3);
+            let b4 = _mm256_shuffle_ps::<0b01_00_01_00>(a4, a6);
+            let b5 = _mm256_shuffle_ps::<0b11_10_11_10>(a4, a6);
+            let b6 = _mm256_shuffle_ps::<0b01_00_01_00>(a5, a7);
+            let b7 = _mm256_shuffle_ps::<0b11_10_11_10>(a5, a7);
+            let columns = [
+                _mm256_permute2f128_ps::<0x20>(b0, b4),
+                _mm256_permute2f128_ps::<0x20>(b1, b5),
+                _mm256_permute2f128_ps::<0x20>(b2, b6),
+                _mm256_permute2f128_ps::<0x20>(b3, b7),
+                _mm256_permute2f128_ps::<0x31>(b0, b4),
+                _mm256_permute2f128_ps::<0x31>(b1, b5),
+                _mm256_permute2f128_ps::<0x31>(b2, b6),
+                _mm256_permute2f128_ps::<0x31>(b3, b7),
+            ];
+            let to = out.as_mut_ptr().cast::<f32>().add(8 * b);
+            for (tap, column) in columns.into_iter().enumerate() {
+                _mm256_storeu_ps(to.add(tap * channels), column);
+            }
+            for c in 0..8 {
+                *to.add(8 * channels + c) = *eight.as_ptr().add(9 * c + 8);
+            }
+        }
+    }
+    by_tap_from(8 * blocks, filter, 9, out);
+}
+
 /// Zeros for the padding. It is nearly always no pixel or one, and a fill of
 /// unknown length is a call to `memset`.
 #[inline]
@@ -190,12 +275,16 @@ impl CustomOp2 for TiledConv {
         // `(c_out, ky, kx, c_in)`: the order of the column matrix's rows.
         let taps = kh * kw;
         let depth = g.c_in * taps;
-        let mut k = Vec::with_capacity(c_out * depth);
-        for filter in wt.chunks_exact(depth) {
-            for tap in 0..taps {
-                k.extend(filter.chunks_exact(taps).map(|c| c[tap]));
-            }
-        }
+        // SAFETY: `by_tap` writes the whole of a filter, and the filters split
+        // the buffer: the weight has `c_out * depth` elements.
+        #[allow(unsafe_code)]
+        let k = unsafe {
+            crate::uninit::vec_filled_by(c_out * depth, |out| {
+                for (out, filter) in out.chunks_exact_mut(depth).zip(wt.chunks_exact(depth)) {
+                    by_tap(filter, taps, out);
+                }
+            })
+        };
         let k = CpuStorage::F32(k);
         let k_l = Layout::contiguous((c_out, depth));
 
@@ -267,6 +356,27 @@ mod tests {
     use super::*;
     use candle_core::Device;
     use candle_nn::Conv2dConfig;
+
+    /// The transpose of a filter against indexing it, for whole and broken
+    /// blocks of eight channels.
+    #[test]
+    fn by_tap_matches_scalar() {
+        for taps in [1usize, 4, 9] {
+            for channels in (1usize..=26).chain([64, 100]) {
+                let filter: Vec<f32> = (0..channels * taps).map(|i| i as f32 + 0.5).collect();
+                // NaN stands for "not written".
+                let mut out = vec![MaybeUninit::new(f32::NAN); filter.len()];
+                by_tap(&filter, taps, &mut out);
+                // SAFETY: initialised above.
+                #[allow(unsafe_code)]
+                let got = unsafe { out.assume_init_ref() };
+                for (i, g) in got.iter().enumerate() {
+                    let (tap, c) = (i / channels, i % channels);
+                    assert_eq!(*g, filter[c * taps + tap], "{channels} channels, {taps} taps, {i}");
+                }
+            }
+        }
+    }
 
     /// Every shape family CRAFT and the CRNN use, plus tiles that start and
     /// end inside a row, and images smaller than the padding's reach.
