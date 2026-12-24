@@ -110,6 +110,57 @@ unsafe fn exp_sub_row_avx2(row: &[f32], m: f32, out: &mut [f32]) {
     }
 }
 
+/// The largest score of a row that is not empty; NaN only where the first
+/// score is NaN, as nothing is greater than that.
+fn row_max(row: &[f32]) -> f32 {
+    let mut m = row[0];
+    for &v in &row[1..] {
+        m = if v > m { v } else { m };
+    }
+    m
+}
+
+/// [`row_max`] sixteen scores at a time, for rows of sixteen and more.
+///
+/// `_mm256_max_ps(v, m)` is `if v > m { v } else { m }`, NaN included. Every
+/// lane starts at the first score, so a NaN there stays in all of them. Of two
+/// zeros of different sign the result may be the other one; `v - m` then
+/// differs in the sign of a zero at most, and `exp` gives 1 for both.
+///
+/// aarch64 and wasm32 use the scalar loop.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+fn row_max_avx2(row: &[f32]) -> f32 {
+    use std::arch::x86_64::{_mm256_loadu_ps, _mm256_max_ps, _mm256_set1_ps, _mm256_storeu_ps};
+
+    let n = row.len();
+    if n < 16 {
+        return row_max(row);
+    }
+    let first = _mm256_set1_ps(row[0]);
+    let (mut a, mut b) = (first, first);
+    let mut take = |i: usize| {
+        // SAFETY: every use has `i + 16 <= n`.
+        let (v, w) = unsafe { (_mm256_loadu_ps(row.as_ptr().add(i)), _mm256_loadu_ps(row.as_ptr().add(i + 8))) };
+        a = _mm256_max_ps(v, a);
+        b = _mm256_max_ps(w, b);
+    };
+    let mut i = 0;
+    while i + 16 <= n {
+        take(i);
+        i += 16;
+    }
+    if i < n {
+        // The last sixteen again: a score counted twice changes no maximum.
+        take(n - 16);
+    }
+    let mut lanes = [0f32; 8];
+    // SAFETY: `lanes` is eight floats.
+    unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), _mm256_max_ps(b, a)) };
+    row_max(&lanes)
+}
+
 /// `softmax(x, D::Minus1)` for a contiguous f32 tensor of rank >= 1.
 pub fn softmax_last(x: &Tensor) -> Result<Tensor> {
     let dims = x.dims();
@@ -132,20 +183,17 @@ pub fn softmax_last(x: &Tensor) -> Result<Tensor> {
         #[allow(unsafe_code)]
         let mut out = unsafe { crate::cpuop::uninit_f32(xs.len()) };
         for (row, o) in xs.chunks_exact(n).zip(out.chunks_exact_mut(n)) {
-            let mut m = row[0];
-            for &v in &row[1..] {
-                m = if v > m { v } else { m };
-            }
             #[cfg(target_arch = "x86_64")]
             if avx2 {
                 // SAFETY: `avx2_enabled()` verified AVX2 at runtime.
                 #[allow(unsafe_code)]
                 unsafe {
-                    exp_sub_row_avx2(row, m, o);
+                    exp_sub_row_avx2(row, row_max_avx2(row), o);
                 }
                 normalize(o);
                 continue;
             }
+            let m = row_max(row);
             for (d, &v) in o.iter_mut().zip(row) {
                 *d = v - m;
             }
@@ -217,6 +265,37 @@ mod tests {
             check(&row, 6.02);
         }
         check(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, 1.0, -1.0, 87.0, 88.5], 0.0);
+    }
+
+    /// Rows of every length modulo a vector, the maximum in every place, NaN
+    /// in front and behind: the scalar rule, but for the sign of a zero.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn row_max_avx2_matches_scalar() {
+        if !crate::silu_avx2::available() {
+            return;
+        }
+        let check = |row: &[f32]| {
+            // SAFETY: AVX2 checked above.
+            #[allow(unsafe_code)]
+            let got = unsafe { row_max_avx2(row) };
+            let want = row_max(row);
+            assert!(got == want || (got.is_nan() && want.is_nan()), "{row:?}: {got} vs {want}");
+        };
+        for n in (1..=50usize).chain([280, 1201]) {
+            let mut row: Vec<f32> = (0..n).map(|i| ((i * 7919) % 2003) as f32 * 0.013 - 20.0).collect();
+            check(&row);
+            for at in 0..n {
+                let was = row[at];
+                for v in [40.0, f32::INFINITY, f32::NAN, f32::NEG_INFINITY, 0.0, -0.0] {
+                    row[at] = v;
+                    check(&row);
+                }
+                row[at] = was;
+            }
+        }
+        check(&[f32::NEG_INFINITY; 20]);
+        check(&[-0.0; 17]);
     }
 
     #[test]
