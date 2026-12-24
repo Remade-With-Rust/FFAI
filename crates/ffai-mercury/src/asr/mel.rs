@@ -115,11 +115,8 @@ impl MelFilters {
 /// the filterbank, both of which are expensive to rebuild per call.
 pub struct MelSpectrogram {
     filters: MelFilters,
-    /// The filterbank as the `(n_mels, n_bins)` tensor the projection
-    /// multiplies by, built ONCE here rather than copied out of `filters`
-    /// on every window (vein 4). `None` only if the tensor could not be
-    /// built, in which case the scalar projection serves.
-    filters_t: Option<ffai_core::candle::Tensor>,
+    /// The bins `[first, end)` where each filter has weight, found once here.
+    support: Vec<(usize, usize)>,
     window: Vec<f32>,
     fft: Arc<dyn Fft<f32>>,
 }
@@ -132,15 +129,10 @@ impl MelSpectrogram {
             .map(|n| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * n as f32 / N_FFT as f32).cos()))
             .collect();
         let filters = MelFilters::new(n_mels);
-        let filters_t = ffai_core::candle::Tensor::from_slice(
-            &filters.weights,
-            (filters.n_mels, filters.n_bins),
-            &ffai_core::candle::Device::Cpu,
-        )
-        .ok();
+        let support = (0..n_mels).map(|m| support_of(filters.row(m))).collect();
         Self {
             filters,
-            filters_t,
+            support,
             window,
             fft: FftPlanner::new().plan_fft_forward(N_FFT),
         }
@@ -151,9 +143,9 @@ impl MelSpectrogram {
         self.filters.n_mels
     }
 
-    /// The original scalar projection, kept as the fallback and the oracle:
-    /// if a tensor cannot be built the front end must still produce identical
-    /// output rather than fail.
+    /// The original scalar projection, kept as the oracle of
+    /// [`project_support`].
+    #[cfg(test)]
     fn filterbank_scalar(filters: &MelFilters, power: &[f32], n_frames: usize) -> Vec<f32> {
         let mut mel = vec![0.0f32; filters.n_mels * n_frames];
         for m in 0..filters.n_mels {
@@ -238,58 +230,26 @@ impl MelSpectrogram {
             }
         }
 
-        // Filterbank projection: (n_mels, n_bins) @ (n_bins, n_frames).
-        //
-        // This is a matmul, and it was hand-written as a scalar triple loop —
-        // 87 % of all mel time at 5.1 GFLOP/s, against the ~600 GFLOP/s the
-        // tuned GEMM reaches. Handing it to candle turns the single largest
-        // cost in the front end into one of the smallest. A hot loop that is
-        // secretly a matmul is worth looking for anywhere it appears.
+        // Filterbank projection: (n_mels, n_bins) @ (n_bins, n_frames), over
+        // the bins where the filter has weight. A triangle covers a few of the
+        // 201 bins, so all but two or three percent of the full product is
+        // multiplication by zero.
         let n_mels = self.filters.n_mels;
-        let device = ffai_core::candle::Device::Cpu;
-        // log10 with a floor, applied as the product is read out of the
-        // tensor (vein 4): one pass that writes the final buffer, instead of
-        // a `to_vec1` copy followed by an in-place pass over it. Same
-        // sequence of operations per element, same running peak.
-        let log_pass = |src: &[f32]| -> (Vec<f32>, f32) {
-            let mut peak = f32::MIN;
-            let mel: Vec<f32> = src
-                .iter()
-                .map(|&v| {
-                    // `fastmath::log10` — one libm call per mel bin per frame
-                    // otherwise, and the loop cannot vectorise around a call.
-                    let l = ffai_core::fastmath::log10(v.max(1e-10));
-                    peak = peak.max(l);
-                    l
-                })
-                .collect();
-            (mel, peak)
-        };
-        // `power` is MOVED into its tensor (vein 4), not copied: 2.4 MB per
-        // window on a 30 s context. The scalar fallback reads it back through
-        // the tensor if the projection ever declines.
-        let projected = match (
-            &self.filters_t,
-            ffai_core::candle::Tensor::from_vec(power, (n_bins, n_frames), &device),
-        ) {
-            (Some(f), Ok(p)) => match f.matmul(&p) {
-                Ok(t) => crate::buf::with_f32(&t, log_pass).ok(),
-                Err(_) => crate::buf::with_f32(&p, |pw| {
-                    log_pass(&Self::filterbank_scalar(&self.filters, pw, n_frames))
-                })
-                .ok(),
-            },
-            (None, Ok(p)) => crate::buf::with_f32(&p, |pw| {
-                log_pass(&Self::filterbank_scalar(&self.filters, pw, n_frames))
-            })
-            .ok(),
-            (_, Err(_)) => None,
-        };
-        let (mut mel, peak) = projected.unwrap_or_else(|| {
-            // Unreachable in practice (a shape mismatch on our own buffer);
-            // stay total rather than panic in the front end.
-            log_pass(&vec![0.0f32; n_mels * n_frames])
-        });
+        let mut mel = project_support(
+            &self.filters.weights,
+            &self.support,
+            &power,
+            n_bins,
+            n_frames,
+        );
+        // log10 with a floor, in place. `fastmath::log10`: one libm call per
+        // mel bin per frame otherwise, and the loop cannot vectorise around a
+        // call.
+        let mut peak = f32::MIN;
+        for v in &mut mel {
+            *v = ffai_core::fastmath::log10(v.max(1e-10));
+            peak = peak.max(*v);
+        }
         let floor = peak - 8.0;
         for v in &mut mel {
             *v = (v.max(floor) + 4.0) / 4.0;
@@ -299,6 +259,112 @@ impl MelSpectrogram {
             n_mels,
             n_frames,
             data: mel,
+        }
+    }
+}
+
+/// The range of bins outside which a filter is zero.
+fn support_of(filter: &[f32]) -> (usize, usize) {
+    let first = filter.iter().position(|&w| w != 0.0).unwrap_or(0);
+    let end = filter.iter().rposition(|&w| w != 0.0).map_or(0, |l| l + 1);
+    (first, end)
+}
+
+/// `weights . power` over each filter's support: `(n_mels, n_frames)`.
+///
+/// Each output is `w * p` summed from the lowest bin up, fused where the CPU
+/// has the instruction: what the matrix product computes, less its terms with
+/// a zero weight, and adding zero changes nothing.
+fn project_support(
+    weights: &[f32],
+    support: &[(usize, usize)],
+    power: &[f32],
+    n_bins: usize,
+    n_frames: usize,
+) -> Vec<f32> {
+    let n = support.len() * n_frames;
+    crate::buf::filled_f32(n, |out| {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: both features probed on the line above.
+            #[allow(unsafe_code)]
+            unsafe {
+                project_rows_avx2(weights, support, power, n_bins, n_frames, out);
+            }
+            return;
+        }
+        // aarch64 has a fused multiply-add in its baseline; x86-64 and wasm32
+        // would make it a library call per element.
+        project_rows::<{ cfg!(target_arch = "aarch64") }>(
+            weights, support, power, n_bins, n_frames, out,
+        );
+    })
+}
+
+/// [`project_rows`] compiled where FMA is an instruction.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn project_rows_avx2(
+    weights: &[f32],
+    support: &[(usize, usize)],
+    power: &[f32],
+    n_bins: usize,
+    n_frames: usize,
+    out: &mut [f32],
+) {
+    project_rows::<true>(weights, support, power, n_bins, n_frames, out);
+}
+
+/// Writes every element of `out`, one filter's row at a time: the first bin
+/// sets the row, the others are added to it four to a pass.
+#[inline(always)]
+fn project_rows<const FUSED: bool>(
+    weights: &[f32],
+    support: &[(usize, usize)],
+    power: &[f32],
+    n_bins: usize,
+    n_frames: usize,
+    out: &mut [f32],
+) {
+    if n_frames == 0 {
+        return;
+    }
+    let add = |acc: f32, w: f32, p: f32| {
+        if FUSED {
+            w.mul_add(p, acc)
+        } else {
+            acc + w * p
+        }
+    };
+    for ((row, filter), &(first, end)) in out
+        .chunks_exact_mut(n_frames)
+        .zip(weights.chunks_exact(n_bins))
+        .zip(support)
+    {
+        // The filter's live weights and, bin by bin, the frames they weigh.
+        let w = &filter[first..end];
+        let bin = |k: usize| &power[(first + k) * n_frames..][..n_frames];
+        let Some(&w0) = w.first() else {
+            row.fill(0.0);
+            continue;
+        };
+        for (o, &p) in row.iter_mut().zip(bin(0)) {
+            *o = w0 * p;
+        }
+        let mut k = 1;
+        while let Some(&[a, b, c, d]) = w.get(k..k + 4) {
+            let (pa, pb, pc, pd) = (bin(k), bin(k + 1), bin(k + 2), bin(k + 3));
+            for (((o, &pa), &pb), (&pc, &pd)) in
+                row.iter_mut().zip(pa).zip(pb).zip(pc.iter().zip(pd))
+            {
+                *o = add(add(add(add(*o, a, pa), b, pb), c, pc), d, pd);
+            }
+            k += 4;
+        }
+        for (k, &wk) in w.iter().enumerate().skip(k) {
+            for (o, &p) in row.iter_mut().zip(bin(k)) {
+                *o = add(*o, wk, p);
+            }
         }
     }
 }
@@ -441,6 +507,37 @@ mod tests {
             );
             assert!(row.iter().any(|&w| w > 0.0), "filter {m} is empty");
         }
+    }
+
+    #[test]
+    fn projection_over_the_support_matches_scalar() {
+        // Spectra span many orders of magnitude, with silent frames among them.
+        for (n_mels, n_frames) in [(80usize, 301usize), (128, 64), (80, 1), (3, 17)] {
+            let f = MelFilters::new(n_mels);
+            let support: Vec<(usize, usize)> = (0..n_mels).map(|m| support_of(f.row(m))).collect();
+            let power: Vec<f32> = (0..f.n_bins * n_frames)
+                .map(|i| {
+                    if (i % n_frames) % 7 == 3 {
+                        0.0
+                    } else {
+                        (((i * 2_654_435_761) % 4093) as f32 * 0.01 - 30.0).exp()
+                    }
+                })
+                .collect();
+            let want = MelSpectrogram::filterbank_scalar(&f, &power, n_frames);
+            let got = project_support(&f.weights, &support, &power, f.n_bins, n_frames);
+            assert_eq!(got.len(), want.len());
+            for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                // Fused against not: a rounding per term. Nothing is negative,
+                // so nothing cancels.
+                assert!(
+                    (a - b).abs() <= 2e-6 * b,
+                    "{n_mels} x {n_frames}, element {i}: {a} against {b}"
+                );
+            }
+        }
+        assert_eq!(support_of(&[0.0, 0.0]), (0, 0));
+        assert_eq!(support_of(&[0.0, 1.0, 0.0, 2.0, 0.0]), (1, 4));
     }
 
     #[test]
