@@ -369,6 +369,38 @@ fn gelu_scalar(t: f32) -> f32 {
     0.5 * t * (1.0 + (num / den).clamp(-1.0, 1.0))
 }
 
+/// [`gelu_scalar`] over a span: the portable loop, and the oracle of its twin.
+#[inline(always)]
+fn gelu_span_scalar(src: &[f32], out: &mut [f32]) {
+    for (o, &t) in out.iter_mut().zip(src) {
+        *o = gelu_scalar(t);
+    }
+}
+
+/// [`gelu_span_scalar`] compiled where FMA is an instruction. The kernel holds
+/// one `mul_add`, a library call per element otherwise, and the loop cannot
+/// widen around a call. One fused operation either way: the same bits. aarch64
+/// has FMA in its baseline and needs no twin.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn gelu_span_avx2(src: &[f32], out: &mut [f32]) {
+    gelu_span_scalar(src, out);
+}
+
+/// `out[i] = gelu_scalar(src[i])`.
+fn gelu_span(src: &[f32], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        // SAFETY: both features probed on the line above.
+        #[allow(unsafe_code)]
+        unsafe {
+            gelu_span_avx2(src, out);
+        }
+        return;
+    }
+    gelu_span_scalar(src, out);
+}
+
 /// A candle custom op, so the kernel reads the tensor's storage directly.
 ///
 /// The first version round-tripped through `to_vec1` → `Vec` → `from_vec`,
@@ -406,11 +438,7 @@ impl ffai_core::candle::CustomOp1 for FastGelu {
                 let out = crate::buf::filled_f32(src.len(), |out| {
                     out.par_chunks_mut(CHUNK)
                         .zip(src.par_chunks(CHUNK))
-                        .for_each(|(o, i)| {
-                            for (o, &t) in o.iter_mut().zip(i.iter()) {
-                                *o = gelu_scalar(t);
-                            }
-                        });
+                        .for_each(|(o, i)| gelu_span(i, o));
                 });
                 CpuStorage::F32(out)
             }
@@ -1950,6 +1978,22 @@ mod flat_kv_tests {
             kt.flatten_all().unwrap().to_vec1().unwrap(),
             vs.flatten_all().unwrap().to_vec1().unwrap(),
         )
+    }
+
+    #[test]
+    fn gelu_span_matches_scalar() {
+        let mut x: Vec<f32> = (0..20_003).map(|i| (i as f32 - 10_000.0) * 1.1e-3).collect();
+        x.extend([0.0, -0.0, 1e-42, 80.0, -80.0, 1e20, -1e20, f32::NAN]);
+        assert_ne!(x.len() % 8, 0, "the length must leave a tail");
+        let mut fast = vec![0f32; x.len()];
+        super::gelu_span(&x, &mut fast);
+        for (&t, a) in x.iter().zip(&fast) {
+            let b = super::gelu_scalar(std::hint::black_box(t));
+            assert!(
+                a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()),
+                "gelu({t}): {a} against {b}"
+            );
+        }
     }
 
     #[test]
