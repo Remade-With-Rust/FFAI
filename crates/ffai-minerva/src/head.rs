@@ -343,7 +343,9 @@ fn quantise_row(isa: Isa, bytes: &[u8], w: &mut [f32], qr: &mut [i8]) -> (f32, f
         if a > m { a } else { m }
     });
     if top >= 0x7c00 {
-        // A non-finite weight: the row can never be ruled out.
+        // A non-finite weight: the row can never be ruled out. Its codes are zeros, whatever row
+        // the scratch held last.
+        qr.fill(0);
         return (0.0, f32::INFINITY, f32::INFINITY);
     }
     let sc = half::f16::from_bits(top.cast_unsigned()).to_f32() / 127.0;
@@ -704,6 +706,26 @@ mod tests {
                 assert!(s == 0.0 && c.is_infinite(), "{h:#06x}");
             }
         }
+    }
+
+    /// A model with an infinite weight in a sampled row opens the head file made from it: the row's
+    /// codes do not depend on the row quantised before it.
+    #[test]
+    fn a_head_file_with_a_row_that_is_not_finite_opens() {
+        let mut f = crate::tiny::model_file(3);
+        let (_, dims, _, head) = &mut f.tensors[0];
+        let at = (SAMPLE * dims[0] as usize + 5) * 2;
+        head[at..at + 2].copy_from_slice(&0x7c00u16.to_le_bytes());
+        let m = Model::from_bytes(f.bytes()).expect("the tiny model loads");
+        let built = HeadQ8::build(&m);
+        assert!(built.c[SAMPLE].is_infinite());
+        let name = format!("minerva-head-{}.mnvh", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        built.write(&m, &path).expect("write");
+        let opened = HeadQ8::open(&m, &path);
+        let same = opened.map(|o| o.q.as_slice() == built.q.as_slice());
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(same, Ok(true));
     }
 
     /// The real model, from `MINERVA_GGUF` (the ignored tests need it).
