@@ -279,8 +279,8 @@ Repairs after review, before the wins:
 | v05c-fix | the upsample-and-add refuses rows that do not pair up, instead of leaving a tail unwritten |
 | v03a-fix | the recogniser's graph is resolved before the lines fan out, so parallel lines do not each fetch the weights |
 
-Fixes: a buffer shorter than the image's size is an error at every engine's entry (before the wins) and in a live
-session (after them); `tests/oracles.rs` fails when `FFAI_FIXTURES` is set and a fixture is missing.
+Fixes: a buffer shorter than the image's size is an error in `recognize`, whichever engine (before the wins), and in a
+live session (after them); the other public entries followed with the repairs after round 2, below. `tests/oracles.rs` fails when `FFAI_FIXTURES` is set and a fixture is missing.
 
 | vein | label | what | gate |
 |---|---|---|---|
@@ -290,12 +290,12 @@ session (after them); `tests/oracles.rs` fails when `FFAI_FIXTURES` is set and a
 | V14 | v14c | a stride-1 depthwise row is held in registers over all its taps | bit |
 | V09 | v09b | the mean over the height adds whole rows | bit |
 | V06 | v06b | grey conversion by chunks of one pixel | bit |
-| V11 | v11b | the live change gate reads its samples by row, one loop per format | bit |
+| none | v11b | the live change gate reads its samples by row, one loop per format. Built as V11, **not credited**: see the rulings below | bit |
 | V15 | v15b | order statistics are selected, not sorted for: the ink mask and the CRNN crop's contrast (v15c is the same idea and is in it) | bit |
 | V01 | v01b | the 3x3 and depthwise outputs written once, zeros only in the 3x3's border (v01c is in it) | bit |
-| V07 | v07c | the 3x3 tile's channel count is a constant | bit |
+| V06 | v07c | the 3x3 tile's channel count is a constant. Built as V07, refiled: see the rulings below | bit |
 | V02 | v02d | a 3x3 tile inside one image row is stored straight to it | bit |
-| V04 | v04c | the bicubic resize's column table | bit |
+| V04 | v04c | the bicubic resize's column table. Kin to v04a: see the rulings below | bit |
 | V03 | v03b | the CRNN's LSTM stepped on slices, with the same two products | bit |
 | V13 | v12c | the softmax only for the steps that emit. Shows in `ocr` alone: `rec` calls the public `forward` | bit |
 | V12 | v12e | the 3x3 tile skips input rows that are all zero, for layers with 64 or more output channels | bit |
@@ -311,12 +311,12 @@ session (after them); `tests/oracles.rs` fails when `FFAI_FIXTURES` is set and a
 | V03 | v03a | v03b | 2 |
 | V04 | v04a | v04c | 2 |
 | V05 | v05c | v05d, v05a | 3 |
-| V06 | v06a | v06b | 2 |
-| V07 | v07a | v07c | 2 |
+| V06 | v06a | v06b, v07c | 3 |
+| V07 | v07a | none | 1 |
 | V08 | v08a | v08b | 2 |
 | V09 | v09e | v09b | 2 |
 | V10 | v10a | v10b | 2 |
-| V11 | v11a | v11b | 2 |
+| V11 | v11a | none | 1 |
 | V12 | v12a | v12e | 2 |
 | V13 | v13a | v12c | 2 |
 | V14 | v14a | v14c, v14e | 3 |
@@ -340,3 +340,53 @@ bits and so needs the oracles.
 
 Every row type-checks on its own: library, tests and examples on x86-64, the library on aarch64 and wasm32. The new AVX2
 kernels fall back to a portable loop on both, except `conv3x3`, which has its own wasm32 twin.
+
+### Review of round 2: rulings
+
+An independent reviewer read every commit of round 2. **Still nothing is counted and none of its tests had been run**;
+"sound" below means by reading and by emulation. The commits keep the vein they were built under in their messages;
+this page decides what they count for.
+
+- **v11b is not a V11 win.** The frames `live` measures are 8-bit grey, and each sample still gets its one scalar
+  conversion. What the commit removes is a computed offset, a repeated format match, checked indices and `Vec::push`:
+  V06's mechanism, and the same idea as v06b in the sibling grey conversion. The code stays; it is credited to no vein
+  and is not a second V06 idea. V11 has v11a only.
+- **v07c belongs to V06.** It takes a loop test per tap out of the tile by making the count a constant. That is a fact
+  given to the compiler, not a prologue, a cold arm or a call. V07 has v07a only.
+- **v04a and v04c are kin**: both lift per-column work out of the row loop of a resize. They count as two because they
+  are different functions, shown by different modes, and neither was split off the other: v04c removes four cubic
+  evaluations and sixteen clamps a pixel that v04a never touched.
+- **v01a and v01b** are two, narrowly. The uninitialised outputs of v01b are v01a's idea in other kernels; writing zeros
+  only in the padding's border is new. v01b has to clear the bar on its own count.
+- v01b, v02d, v07c and v12e share a kernel and are four mechanisms. Each is read against its direct parent.
+- **v02f and v14e** are two. v14e replaces a weight-by-weight loop that v02f wrote, but candle walked the weights the
+  same way before, so it does not undo its own regression.
+- Two each, or three, with nothing shared: v10a and v10b, v09e and v09b; v10a, v12c and v05a; v05c, v05d and v05a. v12c
+  stays in V13.
+- **v12e and v14c are bit-identical for finite weights, up to the sign of a zero.** A skipped `w * 0` would have made a
+  NaN of an infinite or NaN weight, and can leave a -0.0 where the full sum ends at +0.0. Neither can be expected from
+  the shipped weights.
+
+### Repairs after round 2
+
+| for | what | code changed |
+|---|---|---|
+| v12c | a decode test that fails without the margin in `pick_steps`: two logits one `f32` apart behind a step of the larger one's class. The old test's peaks were too large for the softmax to tie them | test only |
+| short buffer | `detect_orientation`, the formula, table and layout models, `mobiledet_input`, `craft_input_color` and `svtr_input` refuse a buffer shorter than the image's size, each with a test that needs no weights | yes, one comparison a call |
+| v12e, v14c | the comments on skipped zeros name their conditions, and the older depthwise comments name the paths they describe | comments |
+| v06b | a test's comment back on its test | comments |
+
+These can still panic on a short buffer, because their signatures have no error to return: `rotate`, `decimate`, `straighten`,
+`remove_horizontal_rules`, `checkbox::find`, `content::flatness` and `content::classify`. Inside the crate every caller
+of the first four and of `classify` has been through a check; whoever calls them directly has to hold the size
+themselves, for instance with `image::checked_pixels`.
+
+`red-r3` is a branch with the margin and the new checks taken out: its seven named tests must fail there. The lint job of
+round 2 covered the library alone, where the workflow lints this crate with `--all-targets`; `clippy-all-r3` runs what
+the workflow runs, so only that one speaks for the tests and examples.
+
+Open: `tests/production.rs` and `tests/from_bytes.rs` still skip and pass when weights or images are missing, also with
+`FFAI_FIXTURES` set.
+
+Wanted for 30 of 30: a second win for V07 (v07b in the map is the open candidate) and one for V11. Neither is claimed
+until it is built and counted.
