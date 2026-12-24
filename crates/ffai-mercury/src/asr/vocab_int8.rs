@@ -248,6 +248,12 @@ fn project(q: &Shared, x: &[f32], out: &mut [f32]) {
     let (d, nb) = (q.d, q.nblocks);
     let blk = d / nb;
     let legacy = super::knobs::VEINS_OFF.get();
+    // The shipping block length as a constant, any other as an argument.
+    let pair = if blk == 32 {
+        dot_i8_blocked_x2::<32>
+    } else {
+        dot_i8_blocked_x2::<0>
+    };
     out.par_chunks_mut(512).enumerate().for_each(|(ci, o)| {
         let v0 = ci * 512;
         let mut i = 0;
@@ -261,7 +267,7 @@ fn project(q: &Shared, x: &[f32], out: &mut [f32]) {
             // kernel are derived from `nblocks`/`blk`, which partition the quantized
             // weight buffer exactly.
             let (acc_a, acc_b) = unsafe {
-                dot_i8_blocked_x2(
+                pair(
                     &q.qw[va * d..(va + 1) * d],
                     &q.qw[vb * d..(vb + 1) * d],
                     &q.bscale[va * nb..(va + 1) * nb],
@@ -476,11 +482,16 @@ unsafe fn dot_i8_blocked(w: &[i8], bscale: &[f32], xu: &[u8], nblocks: usize, bl
 /// Two rows at once (vein 8): one load of each activation block feeds both
 /// rows' `maddubs`. Per-row arithmetic and order are exactly
 /// [`dot_i8_blocked`]'s.
+///
+/// `BLK` is the block length where the caller knows it at compile time (0:
+/// read `blk`). At 32, the shipping length, a block is one load and one
+/// multiply, and the loop over it, with its counter, test and the clear-then-add
+/// of its accumulators, is gone.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
 // SAFETY: as `dot_i8_blocked`, for both rows.
-unsafe fn dot_i8_blocked_x2(
+unsafe fn dot_i8_blocked_x2<const BLK: usize>(
     wa: &[i8],
     wb: &[i8],
     sa: &[f32],
@@ -491,6 +502,7 @@ unsafe fn dot_i8_blocked_x2(
 ) -> (f32, f32) {
     // SAFETY: the fn's contract (avx2 present, slices hold nblocks*blk) covers this body.
     unsafe {
+        let blk = if BLK == 0 { blk } else { BLK };
         let ones = _mm256_set1_epi16(1);
         let (wpa, wpb) = (wa.as_ptr(), wb.as_ptr());
         let xp = xu.as_ptr();
@@ -564,7 +576,7 @@ unsafe fn dot_i8_blocked_legacy(_w: &[i8], _b: &[f32], _xu: &[u8], _n: usize, _k
 #[cfg(not(target_arch = "x86_64"))]
 #[allow(clippy::too_many_arguments)]
 // SAFETY: non-x86 stub, as above.
-unsafe fn dot_i8_blocked_x2(
+unsafe fn dot_i8_blocked_x2<const BLK: usize>(
     _wa: &[i8],
     _wb: &[i8],
     _sa: &[f32],
@@ -614,15 +626,25 @@ mod reduction_tests {
                 .map(|_| (next() % 1000) as f32 * 1e-3 + 1e-3)
                 .collect();
             // SAFETY: avx2 checked above; every slice is exactly nblocks*blk.
-            let (la, lb, ga, gb, (xa, xb)) = unsafe {
+            let (la, lb, ga, gb, (xa, xb), fixed) = unsafe {
                 (
                     dot_i8_blocked_legacy(&wa, &sa, &xu, nblocks, blk),
                     dot_i8_blocked_legacy(&wb, &sb, &xu, nblocks, blk),
                     dot_i8_blocked(&wa, &sa, &xu, nblocks, blk),
                     dot_i8_blocked(&wb, &sb, &xu, nblocks, blk),
-                    dot_i8_blocked_x2(&wa, &wb, &sa, &sb, &xu, nblocks, blk),
+                    dot_i8_blocked_x2::<0>(&wa, &wb, &sa, &sb, &xu, nblocks, blk),
+                    (blk == 32).then(|| {
+                        dot_i8_blocked_x2::<32>(&wa, &wb, &sa, &sb, &xu, nblocks, blk)
+                    }),
                 )
             };
+            if let Some((fa, fb)) = fixed {
+                assert_eq!(
+                    (la.to_bits(), lb.to_bits()),
+                    (fa.to_bits(), fb.to_bits()),
+                    "fixed block length, nblocks {nblocks}"
+                );
+            }
             assert_eq!(
                 la.to_bits(),
                 ga.to_bits(),
