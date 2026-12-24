@@ -728,6 +728,41 @@ mod tests {
         assert_eq!(same, Ok(true));
     }
 
+    /// Every sampled row is checked, all of it: one bit flipped in its first, a middle or its last
+    /// code, or in one of its three numbers, and the file is refused for that row.
+    #[test]
+    fn a_head_file_with_one_changed_bit_in_a_sampled_row_is_refused() {
+        let m = crate::tiny::model(3);
+        let (rows, cols) = (m.cfg.vocab, m.cfg.embd);
+        let name = format!("minerva-head-bits-{}.mnvh", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        HeadQ8::build(&m).write(&m, &path).expect("write");
+        let good = std::fs::read(&path).expect("read");
+        let whole = HeadQ8::open(&m, &path).map(|_| ());
+        let at_codes = (HEADER + 12 * rows).next_multiple_of(PAGE);
+        let mut wrong = Vec::new();
+        for r in (0..rows).step_by(SAMPLE) {
+            let codes = [0, cols / 2, cols - 1].map(|c| at_codes + r * cols + c);
+            let floats = [0, 1, 2].map(|k| HEADER + 4 * (k * rows + r));
+            for at in codes.into_iter().chain(floats) {
+                for bit in [0x01, 0x80] {
+                    let mut bad = good.clone();
+                    bad[at] ^= bit;
+                    std::fs::write(&path, &bad).expect("write bad");
+                    let said = HeadQ8::open(&m, &path).map(|_| ());
+                    let want = format!("head file row {r} differs");
+                    if !matches!(&said, Err(e) if e.starts_with(&want)) {
+                        wrong.push((r, at, bit, said));
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(whole, Ok(()), "the file as written");
+        assert!(rows > 4 * SAMPLE, "a tiny head with few sampled rows");
+        assert!(wrong.is_empty(), "(row, byte, bit, answer): {wrong:?}");
+    }
+
     /// The real model, from `MINERVA_GGUF` (the ignored tests need it).
     fn ours() -> String {
         std::env::var("MINERVA_GGUF").expect("set MINERVA_GGUF to a BitNet b1.58 I2_S GGUF")
