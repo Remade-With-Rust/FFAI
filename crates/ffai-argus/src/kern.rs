@@ -116,7 +116,6 @@ impl Panels {
     }
 
     /// `dst += x @ w^T`.
-    #[cfg(test)]
     pub(crate) fn mul_add(&self, x: &[f32], dst: &mut [f32]) {
         // SAFETY: the same floats under a type that asks less of them; `write`
         // stores nothing but floats there.

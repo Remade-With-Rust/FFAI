@@ -320,6 +320,46 @@ impl Weight {
             Self::Dense(w) => matmul(&x.reshape(((), ins))?, &w.t()?)?.reshape(shape),
         }
     }
+
+    /// `dst += x @ w^T` for rows that lie together in `dst`.
+    pub(crate) fn mul_add(&self, dst: &Tensor, x: &Tensor) -> Result<()> {
+        match self {
+            Self::Panels(p) => dst.inplace_op2(x, &AddProduct(p)),
+            Self::Dense(w) => matmul_acc_into(dst, x, &w.t()?),
+        }
+    }
+
+    /// The checkpoint's own tensor, where gemm does the products.
+    pub(crate) const fn dense(&self) -> Option<&Tensor> {
+        match self {
+            Self::Panels(_) => None,
+            Self::Dense(w) => Some(w),
+        }
+    }
+}
+
+/// [`Weight::mul_add`] on panels.
+struct AddProduct<'a>(&'a Panels);
+
+impl candle_core::InplaceOp2 for AddProduct<'_> {
+    fn name(&self) -> &'static str {
+        "ffai-argus-add-product"
+    }
+
+    fn cpu_fwd(&self, dst: &mut CpuStorage, dl: &Layout, x: &CpuStorage, xl: &Layout) -> Result<()> {
+        let (CpuStorage::F32(dst), CpuStorage::F32(x)) = (dst, x) else {
+            candle_core::bail!("ffai-argus-add-product expects f32")
+        };
+        let (Some((d0, d1)), Some((x0, x1))) = (dl.contiguous_offsets(), xl.contiguous_offsets()) else {
+            candle_core::bail!("ffai-argus-add-product expects contiguous operands")
+        };
+        if xl.dims().last() != Some(&self.0.ins()) || (d1 - d0) * self.0.ins() != (x1 - x0) * self.0.outs() {
+            let (o, i) = (self.0.outs(), self.0.ins());
+            candle_core::bail!("ffai-argus-add-product: {:?} by {o}x{i} into {:?}", xl.dims(), dl.dims());
+        }
+        self.0.mul_add(&x[x0..x1], &mut dst[d0..d1]);
+        Ok(())
+    }
 }
 
 /// The floats of a contiguous CPU tensor.
@@ -359,9 +399,22 @@ mod tests {
         let weight = Weight::new(&w).expect("weight");
         let got = weight.mul(&x).expect("mul");
         assert_eq!((weight.outs(), got.dims()), (70, &[2, 9, 70][..]));
-        let want = Weight::Dense(w).mul(&x.contiguous().expect("c")).expect("dense");
-        let far = (got - want).and_then(|d| d.abs()?.max_all()?.to_scalar::<f32>()).expect("diff");
-        assert!(far < 1e-5, "{far}");
+        let x = x.contiguous().expect("c");
+        let dense = Weight::Dense(w);
+        let want = dense.mul(&x).expect("dense");
+        let far = |a: &Tensor, b: &Tensor| {
+            (a - b).and_then(|d| d.abs()?.max_all()?.to_scalar::<f32>()).expect("diff")
+        };
+        assert!(far(&got, &want) < 1e-5, "{}", far(&got, &want));
+        // Added to the second half of a buffer, as a residual lies.
+        let x = x.reshape((18, 48)).expect("rows");
+        let sums = [&weight, &dense].map(|w| {
+            let both = Tensor::ones((2, 18, 70), candle_core::DType::F32, &d).expect("ones");
+            w.mul_add(&both.narrow(0, 1, 1).and_then(|r| r.squeeze(0)).expect("half"), &x).expect("add");
+            both
+        });
+        assert!(far(&sums[0], &sums[1]) < 1e-5, "{}", far(&sums[0], &sums[1]));
+        assert!(far(&sums[0].narrow(0, 1, 1).expect("half"), &(want.reshape((1, 18, 70)).expect("w") + 1.0).expect("+")) < 1e-5);
         assert!(weight.mul(&Tensor::zeros((3, 47), candle_core::DType::F32, &d).expect("z")).is_err());
     }
 

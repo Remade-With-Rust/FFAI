@@ -41,13 +41,14 @@
 //!
 //! # What is NOT changed
 //!
-//! Every matmul still goes through candle — they are at parity and §19 already
-//! refuted touching them. `RoPE` is candle's. This is the same graph with the
-//! memory-bound steps rewritten, which is exactly what `siglip.rs` says about
-//! itself.
+//! The graph. The memory-bound steps are rewritten, and the linear layers run on
+//! a kernel of their own where the machine has one ([`crate::mm`]), which is
+//! exactly what `siglip.rs` says about itself.
 
 use candle_core::{DType, Device, IndexOp, Result as CandleResult, Tensor};
 use candle_nn::VarBuilder;
+
+use crate::mm::Weight;
 use crate::par::prelude::*;
 
 /// Geometry, read from the checkpoint rather than assumed.
@@ -94,18 +95,13 @@ struct Block {
     /// last axis, which yields STRIDED views, and the reshape that follows
     /// then copies them — reintroducing exactly the copies the fusion was
     /// supposed to remove, plus a strided read.
-    qkv: Tensor,
-    o: Tensor,
+    qkv: Weight,
+    o: Weight,
     /// `gate_proj` and `up_proj` stacked into one `(2*inter, hidden)` weight:
-    /// one GEMM, one pass over the normalised activation, half the calls.
-    ///
-    /// This is NOT the refuted q/k/v fusion again. That lost because candle's
-    /// `reshape` copied the strided views a fused output must be split into;
-    /// here the consumers are our own — the SwiGLU op works on
-    /// each row's two halves, and the down projection reads the gate half at
-    /// its row stride through `mm::matmul` — so nothing is copied.
-    gate_up: Tensor,
-    down: Tensor,
+    /// one product, one pass over the normalised activation. [`SwiGluOut`] reads
+    /// each row's two halves where they lie.
+    gate_up: Weight,
+    down: Weight,
 }
 
 /// Write `seq` new positions into a preallocated KV cache, in place.
@@ -1282,7 +1278,7 @@ impl candle_core::InplaceOp2 for SwiGluInplace {
 
 /// `(.., 2*inter)` rows of `[gate | up]` -> a DENSE `(b*seq, inter)` product.
 ///
-/// The fused gate|up GEMM halves the calls and the passes over the normalised
+/// The fused gate|up product halves the calls and the passes over the normalised
 /// activation; writing the product out of place keeps the down projection's
 /// left operand contiguous. Writing it in place on the gate half (12a) handed
 /// gemm a row-strided operand, which it packs through a slower generic path:
@@ -1351,7 +1347,7 @@ pub struct TextTower {
     embed: Tensor,
     blocks: Vec<Block>,
     norm: Tensor,
-    lm_head: Tensor,
+    lm_head: Weight,
     /// Host copies of the `RoPE` cos / sin tables, `(max_pos, head_dim / 2)` row-major, for
     /// the fused transpose+`RoPE` ops ([`RopeHeads`]).
     cos_host: std::sync::Arc<[f32]>,
@@ -1374,6 +1370,16 @@ impl TextTower {
     /// # Errors
     /// Propagates candle's load errors; a missing tensor names itself.
     pub fn load(vb: &VarBuilder, cfg: Cfg, device: &Device) -> CandleResult<Self> {
+        Self::load_with(vb, cfg, device, Weight::new)
+    }
+
+    /// [`TextTower::load`], the linear layers' weights kept as `pack` says.
+    fn load_with(
+        vb: &VarBuilder,
+        cfg: Cfg,
+        device: &Device,
+        pack: fn(&Tensor) -> CandleResult<Weight>,
+    ) -> CandleResult<Self> {
         let scale = 1.0 / (cfg.head_dim as f64).sqrt();
         let m = vb.pp("model").pp("text_model");
         let mut blocks = Vec::with_capacity(cfg.layers);
@@ -1389,25 +1395,23 @@ impl TextTower {
                 ln1: l.pp("input_layernorm").get(cfg.hidden, "weight")?,
                 ln2_host: ln2_host.into(),
                 // THE FOLD. Exact: `1/sqrt(64) = 0.125`, a power of two.
-                qkv: Tensor::cat(
+                qkv: pack(&Tensor::cat(
                     &[
                         &(a.pp("q_proj").get((qh, cfg.hidden), "weight")? * scale)?,
                         &a.pp("k_proj").get((kh, cfg.hidden), "weight")?,
                         &a.pp("v_proj").get((kh, cfg.hidden), "weight")?,
                     ],
                     0,
-                )?
-                .contiguous()?,
-                o: a.pp("o_proj").get((cfg.hidden, qh), "weight")?,
-                gate_up: Tensor::cat(
+                )?)?,
+                o: pack(&a.pp("o_proj").get((cfg.hidden, qh), "weight")?)?,
+                gate_up: pack(&Tensor::cat(
                     &[
                         &f.pp("gate_proj").get((cfg.inter, cfg.hidden), "weight")?,
                         &f.pp("up_proj").get((cfg.inter, cfg.hidden), "weight")?,
                     ],
                     0,
-                )?
-                .contiguous()?,
-                down: f.pp("down_proj").get((cfg.hidden, cfg.inter), "weight")?,
+                )?)?,
+                down: pack(&f.pp("down_proj").get((cfg.hidden, cfg.inter), "weight")?)?,
             });
         }
         // The vocabulary is the table's own height: a checkpoint with another
@@ -1426,7 +1430,7 @@ impl TextTower {
             embed,
             blocks,
             norm: m.pp("norm").get(cfg.hidden, "weight")?,
-            lm_head: vb.pp("lm_head").get((vocab, cfg.hidden), "weight")?,
+            lm_head: pack(&vb.pp("lm_head").get((vocab, cfg.hidden), "weight")?)?,
             cfg,
             kv: (0..cfg.layers).map(|_| None).collect(),
             kv_len: 0,
@@ -1465,8 +1469,8 @@ impl TextTower {
         // of the 33 forwards a caption runs.
         let x = x.i((.., seq - 1, ..))?.unsqueeze(1)?.contiguous()?;
         let x = rms_norm(&x, &self.norm, c.eps)?.squeeze(1)?;
-        let logits = crate::mm::matmul(&x, &self.lm_head.t()?)?;
-        crate::cost::matmul(1, 1, c.hidden as u64, self.lm_head.dim(0)? as u64);
+        let logits = self.lm_head.mul(&x)?;
+        crate::cost::matmul(1, 1, c.hidden as u64, self.lm_head.outs() as u64);
         Ok(logits)
     }
 
@@ -1504,23 +1508,23 @@ impl TextTower {
         let normed = rms_norm(xs, &blk.ln1, c.eps)?;
         prof::add("rms_norm", t);
         let t = prof::now();
-        // Prefill: ONE GEMM for q, k and v, each consumer below reading its
-        // own columns of the fused output. Decode (one row): three m = 1
-        // products over row views of the same weight — the fused m = 1
-        // product measured +2.02 M over eight steps (12b), the fused prefill
-        // GEMM wins. Same views either way: no weight is duplicated.
+        // One product for q, k and v, each consumer below reading its own
+        // columns of the fused output. Only gemm at decode (one row) does
+        // better with three, over row views of the same weight: the fused
+        // m = 1 product measured +2.02 M there over eight steps (12b).
         let (qw, kw) = (c.heads * c.head_dim, c.kv_heads * c.head_dim);
-        let (q, k, v, kcol, vcol) = if seq > 1 {
-            let qkv = linear(&normed, &blk.qkv)?;
-            (qkv.clone(), qkv.clone(), qkv, qw, qw + kw)
-        } else {
-            (
-                linear(&normed, &blk.qkv.narrow(0, 0, qw)?)?,
-                linear(&normed, &blk.qkv.narrow(0, qw, kw)?)?,
-                linear(&normed, &blk.qkv.narrow(0, qw + kw, kw)?)?,
+        let (q, k, v, kcol, vcol) = match blk.qkv.dense() {
+            Some(w) if seq == 1 => (
+                linear(&normed, &w.narrow(0, 0, qw)?)?,
+                linear(&normed, &w.narrow(0, qw, kw)?)?,
+                linear(&normed, &w.narrow(0, qw + kw, kw)?)?,
                 0,
                 0,
-            )
+            ),
+            _ => {
+                let qkv = blk.qkv.mul(&normed)?;
+                (qkv.clone(), qkv.clone(), qkv, qw, qw + kw)
+            }
         };
         prof::add("qkv proj", t);
         crate::cost::matmul(1, bu * sq, hd, (c.heads * c.head_dim) as u64);
@@ -1629,7 +1633,7 @@ impl TextTower {
         };
         prof::add("attention", t);
         let t = prof::now();
-        let y = linear(&y, &blk.o)?;
+        let y = blk.o.mul(&y)?;
         prof::add("o proj", t);
         crate::cost::matmul(1, bu * sq, hd, hd);
         let t = prof::now();
@@ -1640,36 +1644,37 @@ impl TextTower {
 
         // ---- mlp ----------------------------------------------------------
         let t = prof::now();
-        // gate and up: ONE GEMM at decode, two at prefill. Counted both ways
-        // (vein 12): the fused product won -1.23 M per eight decode steps (one
-        // m = 1 gemv instead of two) and lost +175.4 M per prefill (an
-        // N = 3072 GEMM plus the dense copy costs more than two N = 1536 ones),
-        // so the fusion is split by call site. `FFAI_ARGUS_GATEUP` =
-        // `decode` (default) | `never` | `always` keeps both measurable.
-        let fused = match gateup_arm() {
-            GateUp::Always => true,
-            GateUp::Never => false,
-            GateUp::Decode => seq == 1,
-        };
-        let h = if fused {
-            let gu = linear(&normed, &blk.gate_up)?;
-            prof::add("gate+up proj", t);
-            crate::cost::matmul(2, bu * sq, hd, c.inter as u64);
-            gu.apply_op1_no_bwd(&SwiGluOut { inter: c.inter })?
-        } else {
-            let g = linear(&normed, &blk.gate_up.narrow(0, 0, c.inter)?)?;
-            let u = linear(&normed, &blk.gate_up.narrow(0, c.inter, c.inter)?)?;
+        // gate and up: one product from the panels, which cost the same
+        // however many there are. gemm: one at decode, two at prefill, counted
+        // both ways (vein 12): the fused product won -1.23 M per eight decode
+        // steps (one m = 1 gemv instead of two) and lost +175.4 M per prefill
+        // (an N = 3072 GEMM plus the dense copy costs more than two N = 1536
+        // ones). `FFAI_ARGUS_GATEUP` = `decode` (default) | `never` | `always`
+        // keeps both measurable.
+        let apart = blk.gate_up.dense().filter(|_| match gateup_arm() {
+            GateUp::Always => false,
+            GateUp::Never => true,
+            GateUp::Decode => seq > 1,
+        });
+        let h = if let Some(w) = apart {
+            let g = linear(&normed, &w.narrow(0, 0, c.inter)?)?;
+            let u = linear(&normed, &w.narrow(0, c.inter, c.inter)?)?;
             prof::add("gate+up proj", t);
             crate::cost::matmul(2, bu * sq, hd, c.inter as u64);
             g.inplace_op2(&u, &SwiGluInplace)?;
             g.reshape((b * seq, c.inter))?
+        } else {
+            let gu = blk.gate_up.mul(&normed)?;
+            prof::add("gate+up proj", t);
+            crate::cost::matmul(2, bu * sq, hd, c.inter as u64);
+            gu.apply_op1_no_bwd(&SwiGluOut { inter: c.inter })?
         };
         let t = prof::now();
         prof::add("swiglu", t);
         let t = prof::now();
         // `xs` is this block's own residual buffer (from `AddRmsOp`), so the
         // down projection accumulates straight into it: `xs += h @ down^T`.
-        crate::mm::matmul_acc_into(&xs, &h, &blk.down.t()?)?;
+        blk.down.mul_add(&xs, &h)?;
         prof::add("down proj + residual", t);
         crate::cost::matmul(1, bu * sq, c.inter as u64, hd);
         Ok(xs)
@@ -2176,10 +2181,21 @@ pub(crate) mod tiny {
         max_pos: 1024,
     };
 
+    /// Heads as wide as the real tower's, so its own attention runs.
+    pub(crate) const WIDE: Cfg = Cfg {
+        hidden: 256,
+        head_dim: 64,
+        inter: 100,
+        ..CFG
+    };
+
     /// The tensors, and the `config.json` that goes with them.
     pub(crate) fn checkpoint(vocab: usize) -> (VarBuilder<'static>, String) {
+        checkpoint_of(&CFG, vocab)
+    }
+
+    pub(crate) fn checkpoint_of(cfg: &Cfg, vocab: usize) -> (VarBuilder<'static>, String) {
         let d = Device::Cpu;
-        let cfg = CFG;
         let mut weights = std::collections::HashMap::new();
         let mut seed = 0x9E37_79B9_u32;
         let mut put = |name: String, shape: &[usize]| {
@@ -2194,21 +2210,22 @@ pub(crate) mod tiny {
             weights.insert(name, Tensor::from_vec(data, shape, &d).expect("weight"));
         };
         let m = "model.text_model";
+        let (h, k, inter) = (cfg.hidden, cfg.kv_heads * cfg.head_dim, cfg.inter);
         for i in 0..cfg.layers {
             let l = format!("{m}.layers.{i}");
-            put(format!("{l}.input_layernorm.weight"), &[32]);
-            put(format!("{l}.post_attention_layernorm.weight"), &[32]);
-            put(format!("{l}.self_attn.q_proj.weight"), &[32, 32]);
-            put(format!("{l}.self_attn.k_proj.weight"), &[16, 32]);
-            put(format!("{l}.self_attn.v_proj.weight"), &[16, 32]);
-            put(format!("{l}.self_attn.o_proj.weight"), &[32, 32]);
-            put(format!("{l}.mlp.gate_proj.weight"), &[48, 32]);
-            put(format!("{l}.mlp.up_proj.weight"), &[48, 32]);
-            put(format!("{l}.mlp.down_proj.weight"), &[32, 48]);
+            put(format!("{l}.input_layernorm.weight"), &[h]);
+            put(format!("{l}.post_attention_layernorm.weight"), &[h]);
+            put(format!("{l}.self_attn.q_proj.weight"), &[h, h]);
+            put(format!("{l}.self_attn.k_proj.weight"), &[k, h]);
+            put(format!("{l}.self_attn.v_proj.weight"), &[k, h]);
+            put(format!("{l}.self_attn.o_proj.weight"), &[h, h]);
+            put(format!("{l}.mlp.gate_proj.weight"), &[inter, h]);
+            put(format!("{l}.mlp.up_proj.weight"), &[inter, h]);
+            put(format!("{l}.mlp.down_proj.weight"), &[h, inter]);
         }
-        put(format!("{m}.embed_tokens.weight"), &[vocab, 32]);
-        put(format!("{m}.norm.weight"), &[32]);
-        put("lm_head.weight".into(), &[vocab, 32]);
+        put(format!("{m}.embed_tokens.weight"), &[vocab, h]);
+        put(format!("{m}.norm.weight"), &[h]);
+        put("lm_head.weight".into(), &[vocab, h]);
         let config = serde_json::json!({"text_config": {
             "hidden_size": cfg.hidden, "intermediate_size": cfg.inter, "vocab_size": vocab,
             "num_hidden_layers": cfg.layers, "num_attention_heads": cfg.heads,
@@ -2252,6 +2269,37 @@ mod tests {
         let v = |t: &Tensor| t.flatten_all().and_then(|t| t.to_vec1::<f32>()).expect("logits");
         for (a, b) in v(&blocks).iter().zip(v(&whole)) {
             assert!((a - b).abs() < 1e-3, "{a} in blocks, {b} in one pass");
+        }
+    }
+
+    /// The tower on this machine's kernels, and the same one on gemm.
+    fn both_ways(cfg: Cfg) -> [TextTower; 2] {
+        let (vb, _) = tiny::checkpoint_of(&cfg, 50);
+        type Pack = fn(&Tensor) -> CandleResult<Weight>;
+        let (ours, gemm): (Pack, Pack) = (Weight::new, |w| Ok(Weight::Dense(w.contiguous()?)));
+        [ours, gemm].map(|pack| TextTower::load_with(&vb, cfg, &Device::Cpu, pack).expect("tower"))
+    }
+
+    #[test]
+    fn the_tower_on_its_own_kernels_matches_gemm() {
+        for cfg in [tiny::CFG, tiny::WIDE] {
+            let [mut ours, mut gemm] = both_ways(cfg);
+            // A prompt over two causal chunks, a second block on top of it, and
+            // steps of one.
+            let mut pos = 0;
+            for len in [131, 1, 1, 70, 1, 2, 1] {
+                let ids: Vec<u32> = (pos..pos + len).map(|i| (i * i % 50) as u32).collect();
+                let ids = Tensor::new(&ids[..], &Device::Cpu).expect("ids");
+                let x = gemm.embed(&ids).expect("embed");
+                let [a, b] = [&mut ours, &mut gemm].map(|t| {
+                    t.forward(&x, pos).and_then(|l| l.flatten_all()?.to_vec1::<f32>()).expect("logits")
+                });
+                let size = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+                for (i, (a, b)) in a.iter().zip(&b).enumerate() {
+                    assert!((a - b).abs() <= 1e-4 * size, "{len} at {pos}, logit {i}: {a} for {b}");
+                }
+                pos += len;
+            }
         }
     }
 
