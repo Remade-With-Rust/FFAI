@@ -975,10 +975,56 @@ fn fast_sigmoid(x: f32) -> f32 {
 /// as much as an upsample stage.
 fn leaky_inplace(x: &mut [f32], slope: f32) {
     x.par_chunks_mut(1 << 16).for_each(|c| {
-        for v in c {
-            *v = slope.mul_add(v.min(0.0), v.max(0.0));
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: both features probed on the line above.
+            #[allow(unsafe_code)]
+            unsafe {
+                leaky_span_mut_avx2(c, slope);
+            }
+            return;
         }
+        leaky_span_mut(c, slope);
     });
+}
+
+/// One element of the leaky relu. `mul_add` is one fused operation whether it
+/// is an instruction or a library call, so every caller gets the same bits.
+#[inline(always)]
+fn leaky_one(v: f32, slope: f32) -> f32 {
+    slope.mul_add(v.min(0.0), v.max(0.0))
+}
+
+/// The in-place span: the portable form, and the oracle of its twin.
+#[inline(always)]
+fn leaky_span_mut(c: &mut [f32], slope: f32) {
+    for v in c {
+        *v = leaky_one(*v, slope);
+    }
+}
+
+/// The out-of-place span: the portable form, and the oracle of its twin.
+#[inline(always)]
+fn leaky_span(xc: &[f32], oc: &mut [f32], slope: f32) {
+    for (o, &v) in oc.iter_mut().zip(xc) {
+        *o = leaky_one(v, slope);
+    }
+}
+
+/// [`leaky_span_mut`] compiled where FMA is an instruction. Without that the
+/// `mul_add` is a library call per element, and the loop cannot widen around a
+/// call. aarch64 has FMA in its baseline and needs no twin.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn leaky_span_mut_avx2(c: &mut [f32], slope: f32) {
+    leaky_span_mut(c, slope);
+}
+
+/// [`leaky_span`] compiled where FMA is an instruction.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn leaky_span_avx2(xc: &[f32], oc: &mut [f32], slope: f32) {
+    leaky_span(xc, oc, slope);
 }
 
 // ---------------------------------------------------------------------------
@@ -1265,9 +1311,16 @@ fn leaky_into(x: &[f32], out: &mut [f32], slope: f32) {
     out.par_chunks_mut(1 << 16)
         .zip(x.par_chunks(1 << 16))
         .for_each(|(oc, xc)| {
-            for (o, &v) in oc.iter_mut().zip(xc) {
-                *o = slope.mul_add(v.min(0.0), v.max(0.0));
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                // SAFETY: both features probed on the line above.
+                #[allow(unsafe_code)]
+                unsafe {
+                    leaky_span_avx2(xc, oc, slope);
+                }
+                return;
             }
+            leaky_span(xc, oc, slope);
         });
 }
 
@@ -1299,6 +1352,29 @@ mod tests {
             .zip(&bv)
             .map(|(x, y)| (x - y).abs())
             .fold(0f32, f32::max)
+    }
+
+    #[test]
+    fn leaky_twins_match_scalar() {
+        let mut x: Vec<f32> = (0..4099).map(|i| ((i as f32) * 0.37).sin() * 9.0).collect();
+        x.extend([0.0, -0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e-42, -1e-42]);
+        for slope in [0.1f32, 0.01] {
+            let want: Vec<f32> = x
+                .iter()
+                .map(|&v| std::hint::black_box(slope).mul_add(v.min(0.0), v.max(0.0)))
+                .collect();
+            let mut into = vec![7f32; x.len()];
+            leaky_into(&x, &mut into, slope);
+            let mut inplace = x.clone();
+            leaky_inplace(&mut inplace, slope);
+            for (i, w) in want.iter().enumerate() {
+                // `-0.0` and `0.0` are one value here: which of them min / max
+                // of two zeros gives is not specified.
+                let same = |a: f32| a == *w || a.to_bits() == w.to_bits();
+                assert!(same(into[i]), "into, x = {}: {} against {w}", x[i], into[i]);
+                assert!(same(inplace[i]), "in place, x = {}: {} against {w}", x[i], inplace[i]);
+            }
+        }
     }
 
     #[test]
