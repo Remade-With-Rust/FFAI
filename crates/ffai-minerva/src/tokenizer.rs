@@ -45,8 +45,13 @@ type Table<K, V> = HashMap<K, V, BuildHasherDefault<Fold>>;
 
 /// A hash of a few multiplies for the tokenizer's short keys, where the standard one keeps a
 /// secret and pays for it at every lookup. No secret is needed: only the model file puts keys into
-/// these tables, and a text's words are looked up, never stored. A file made to collide can slow
-/// its own loading, as a longer one would.
+/// these tables, and a text's words are looked up, never stored.
+///
+/// The price: keys that all hash alike are cheap to make, and `n` of them cost time in the square
+/// of `n` to load, then up to `n` comparisons for each lookup that meets them. So a hostile model
+/// file can stall whoever loads it, though never change a result (the tables still compare whole
+/// keys). That is accepted because a model file is trusted here, as its weights are; a caller who
+/// loads files from strangers needs a keyed hash instead.
 #[derive(Clone)]
 struct Fold(u64);
 
