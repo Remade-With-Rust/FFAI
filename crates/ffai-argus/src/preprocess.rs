@@ -457,7 +457,8 @@ pub fn resize_lanczos_u8(
     out.par_chunks_mut(wide)
         .enumerate()
         .for_each_init(
-            || (vec![0i32; wide], Vec::<(usize, i32)>::new()),
+            // The plain row keeps its sums here, the AVX2 one its tap list.
+            || (vec![0i32; if avx2 { 0 } else { wide }], Vec::<(usize, i32)>::new()),
             |(acc, rows), (y, orow)| {
                 let win = &t.wins[y];
                 let (start, row) = (win.start, t.weights(win));
@@ -466,7 +467,7 @@ pub fn resize_lanczos_u8(
                     // SAFETY: `avx2` was probed by `have_avx2()` above.
                     #[allow(unsafe_code)]
                     unsafe {
-                        vertical_row_avx2(rows, acc, orow, &mid, start, row, wide);
+                        vertical_row_avx2(rows, orow, &mid, start, row, wide);
                     }
                     return;
                 }
@@ -555,7 +556,8 @@ fn horizontal_row(orow: &mut [u8], srow: &[u8], t: &FixedTaps, channels: usize) 
 /// [`vertical_row`] with AVX2: the same integers, so the same bytes.
 ///
 /// 64 samples of the output row sit in eight registers while every tap is added
-/// to them, so the sums never travel through memory between two taps. `rows` is
+/// to them, and leave as 64 bytes: no sum is ever stored. The shift and the two
+/// saturating packs are [`clip8`] for every `i32`. `rows` is
 /// scratch: where each tap's source row begins, and its weight.
 ///
 /// aarch64 and wasm32 run [`vertical_row`], whose loop their baseline vectors
@@ -568,7 +570,6 @@ fn horizontal_row(orow: &mut [u8], srow: &[u8], t: &FixedTaps, channels: usize) 
 #[allow(unsafe_code)]
 unsafe fn vertical_row_avx2(
     rows: &mut Vec<(usize, i32)>,
-    acc: &mut [i32],
     orow: &mut [u8],
     mid: &[u8],
     start: usize,
@@ -576,14 +577,16 @@ unsafe fn vertical_row_avx2(
     wide: usize,
 ) {
     use std::arch::x86_64::{
-        __m256i, _mm_loadl_epi64, _mm256_add_epi32, _mm256_cvtepu8_epi32, _mm256_mullo_epi32,
-        _mm256_set1_epi32, _mm256_storeu_si256,
+        _mm_loadl_epi64, _mm_storel_epi64, _mm256_add_epi32, _mm256_castsi256_si128,
+        _mm256_cvtepu8_epi32, _mm256_mullo_epi32, _mm256_packs_epi32, _mm256_packus_epi16,
+        _mm256_permutevar8x32_epi32, _mm256_set1_epi32, _mm256_setr_epi32, _mm256_srai_epi32,
+        _mm256_storeu_si256,
     };
     rows.clear();
     let taps = taps.iter().enumerate().filter(|&(_, &w)| w != 0);
     rows.extend(taps.map(|(kk, &w)| ((start + kk) * wide, w)));
     assert!(
-        acc.len() == wide && rows.iter().all(|&(at, _)| at + wide <= mid.len()),
+        orow.len() == wide && rows.iter().all(|&(at, _)| at + wide <= mid.len()),
         "a tap outside the image"
     );
 
@@ -595,6 +598,22 @@ unsafe fn vertical_row_avx2(
             let s = unsafe { _mm256_cvtepu8_epi32(_mm_loadl_epi64($p.add($at).cast())) };
             $sum = _mm256_add_epi32($sum, _mm256_mullo_epi32(s, $w));
         };
+    }
+    // Four registers of sums to 32 bytes in order: the packs work within each
+    // 128-bit half, so the fours of bytes come out as 0 2 4 6 1 3 5 7.
+    let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    macro_rules! bytes {
+        ($a:expr, $b:expr, $c:expr, $d:expr) => {{
+            let ab = _mm256_packs_epi32(
+                _mm256_srai_epi32::<PRECISION_BITS>($a),
+                _mm256_srai_epi32::<PRECISION_BITS>($b),
+            );
+            let cd = _mm256_packs_epi32(
+                _mm256_srai_epi32::<PRECISION_BITS>($c),
+                _mm256_srai_epi32::<PRECISION_BITS>($d),
+            );
+            _mm256_permutevar8x32_epi32(_mm256_packus_epi16(ab, cd), order)
+        }};
     }
     let mut x = 0;
     while x + 64 <= wide {
@@ -614,9 +633,11 @@ unsafe fn vertical_row_avx2(
             add!(g, p, 48, w);
             add!(h, p, 56, w);
         }
-        for (i, v) in [a, b, c, d, e, f, g, h].into_iter().enumerate() {
-            // SAFETY: `x + 64 <= wide == acc.len()`.
-            unsafe { _mm256_storeu_si256(acc.as_mut_ptr().add(x + 8 * i).cast::<__m256i>(), v) };
+        // SAFETY: `x + 64 <= wide == orow.len()`.
+        unsafe {
+            let o = orow.as_mut_ptr().add(x);
+            _mm256_storeu_si256(o.cast(), bytes!(a, b, c, d));
+            _mm256_storeu_si256(o.add(32).cast(), bytes!(e, f, g, h));
         }
         x += 64;
     }
@@ -627,15 +648,15 @@ unsafe fn vertical_row_avx2(
             let p = unsafe { mid.as_ptr().add(at + x) };
             add!(a, p, 0, _mm256_set1_epi32(w));
         }
-        // SAFETY: `x + 8 <= wide == acc.len()`.
-        unsafe { _mm256_storeu_si256(acc.as_mut_ptr().add(x).cast::<__m256i>(), a) };
+        // SAFETY: `x + 8 <= wide == orow.len()`; the eight bytes come first.
+        unsafe {
+            let o = orow.as_mut_ptr().add(x);
+            _mm_storel_epi64(o.cast(), _mm256_castsi256_si128(bytes!(a, a, a, a)));
+        }
         x += 8;
     }
-    for (x, a) in acc.iter_mut().enumerate().skip(x) {
-        *a = rows.iter().fold(seed, |a, &(at, w)| a + i32::from(mid[at + x]) * w);
-    }
-    for (o, &a) in orow.iter_mut().zip(acc.iter()) {
-        *o = clip8(a);
+    for (x, o) in orow.iter_mut().enumerate().skip(x) {
+        *o = clip8(rows.iter().fold(seed, |a, &(at, w)| a + i32::from(mid[at + x]) * w));
     }
 }
 
@@ -1089,9 +1110,7 @@ mod tests {
                     // SAFETY: AVX2 was probed above.
                     #[allow(unsafe_code)]
                     unsafe {
-                        vertical_row_avx2(
-                            &mut rows, &mut acc, &mut got, &mid, start, &taps[..n], wide,
-                        );
+                        vertical_row_avx2(&mut rows, &mut got, &mid, start, &taps[..n], wide);
                     }
                     assert_eq!(got, want, "{wide} samples, {n} taps from row {start}");
                 }
