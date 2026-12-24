@@ -28,6 +28,85 @@ fn libm_exp() -> bool {
     *ON.get_or_init(|| std::env::var("FFAI_DIANA_SOFTMAX_LIBM").is_ok_and(|v| v == "1"))
 }
 
+/// Divide a row by its sum, added in index order.
+#[inline]
+fn normalize(o: &mut [f32]) {
+    let mut s = 0f32;
+    for &d in o.iter() {
+        s += d;
+    }
+    for d in o.iter_mut() {
+        *d /= s;
+    }
+}
+
+/// `out[i] = exp(row[i] - m)` with [`ffai_core::fastmath::exp`], eight lanes at
+/// a time and to the same bits.
+///
+/// Every step is the scalar form's, in its order: separate multiplies and
+/// adds, never a fused one, which would round once where the scalar rounds
+/// twice. The rounding trick leaves the integer in the low mantissa bits of
+/// `z`, so it reaches the exponent field with a shift and an add where the
+/// scalar converts to an integer first; the clamp keeps it in `-125..=125`,
+/// where both give the same field.
+///
+/// aarch64 and wasm32 keep the scalar loop, which vectorizes from source.
+///
+/// # Safety
+///
+/// The CPU has AVX2. The lengths are asserted.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+unsafe fn exp_sub_row_avx2(row: &[f32], m: f32, out: &mut [f32]) {
+    #[allow(clippy::wildcard_imports)]
+    use std::arch::x86_64::*;
+    // Derived as `fastmath` derives them, for the same bits.
+    const L1: f32 = std::f32::consts::LN_2;
+    const L2: f32 = L1 * L1 / 2.0;
+    const L3: f32 = L1 * L1 * L1 / 6.0;
+    const L4: f32 = L1 * L1 * L1 * L1 / 24.0;
+    const L5: f32 = L1 * L1 * L1 * L1 * L1 / 120.0;
+    const MAGIC: f32 = 12_582_912.0;
+
+    let n = row.len();
+    assert_eq!(n, out.len(), "softmax: row lengths differ");
+    if n < 8 {
+        for (d, &v) in out.iter_mut().zip(row) {
+            *d = ffai_core::fastmath::exp(v - m);
+        }
+        return;
+    }
+    let step = |i: usize| {
+        // SAFETY: every use has `i + 8 <= n`, the length of both slices.
+        let x = unsafe { _mm256_loadu_ps(row.as_ptr().add(i)) };
+        let t = _mm256_mul_ps(_mm256_sub_ps(x, _mm256_set1_ps(m)), _mm256_set1_ps(std::f32::consts::LOG2_E));
+        // `t` second in both: a NaN passes through, as it does in `clamp`.
+        let t = _mm256_min_ps(_mm256_set1_ps(125.0), _mm256_max_ps(_mm256_set1_ps(-125.0), t));
+        let z = _mm256_add_ps(t, _mm256_set1_ps(MAGIC));
+        let f = _mm256_sub_ps(t, _mm256_sub_ps(z, _mm256_set1_ps(MAGIC)));
+        let mut p = _mm256_add_ps(_mm256_set1_ps(L4), _mm256_mul_ps(f, _mm256_set1_ps(L5)));
+        p = _mm256_add_ps(_mm256_set1_ps(L3), _mm256_mul_ps(f, p));
+        p = _mm256_add_ps(_mm256_set1_ps(L2), _mm256_mul_ps(f, p));
+        p = _mm256_add_ps(_mm256_set1_ps(L1), _mm256_mul_ps(f, p));
+        p = _mm256_add_ps(_mm256_set1_ps(1.0), _mm256_mul_ps(f, p));
+        let scale = _mm256_add_epi32(_mm256_slli_epi32::<23>(_mm256_castps_si256(z)), _mm256_set1_epi32(127 << 23));
+        let y = _mm256_mul_ps(p, _mm256_castsi256_ps(scale));
+        // SAFETY: as the load; `out` is borrowed mutably, so apart from `row`.
+        unsafe { _mm256_storeu_ps(out.as_mut_ptr().add(i), y) };
+    };
+    let mut step = step;
+    let mut i = 0;
+    while i + 8 <= n {
+        step(i);
+        i += 8;
+    }
+    if i < n {
+        // The last eight again, from `row`: the overlap rewrites equal values.
+        step(n - 8);
+    }
+}
+
 /// `softmax(x, D::Minus1)` for a contiguous f32 tensor of rank >= 1.
 pub fn softmax_last(x: &Tensor) -> Result<Tensor> {
     let dims = x.dims();
@@ -36,6 +115,8 @@ pub fn softmax_last(x: &Tensor) -> Result<Tensor> {
         return candle_nn::ops::softmax(x, candle_core::D::Minus1);
     }
     let libm = libm_exp();
+    #[cfg(target_arch = "x86_64")]
+    let avx2 = !libm && crate::silu::avx2_enabled();
     crate::cpuop::SliceOp::new("ffai-softmax-last", move |xs, l| {
         // Four passes per row, like candle's four elementwise ops — because
         // the single-pass `push` form MEASURED SLOWER (+3.8 M Ir): the
@@ -48,6 +129,16 @@ pub fn softmax_last(x: &Tensor) -> Result<Tensor> {
             let mut m = row[0];
             for &v in &row[1..] {
                 m = if v > m { v } else { m };
+            }
+            #[cfg(target_arch = "x86_64")]
+            if avx2 {
+                // SAFETY: `avx2_enabled()` verified AVX2 at runtime.
+                #[allow(unsafe_code)]
+                unsafe {
+                    exp_sub_row_avx2(row, m, o);
+                }
+                normalize(o);
+                continue;
             }
             for (d, &v) in o.iter_mut().zip(row) {
                 *d = v - m;
@@ -66,13 +157,7 @@ pub fn softmax_last(x: &Tensor) -> Result<Tensor> {
                     *d = ffai_core::fastmath::exp(*d);
                 }
             }
-            let mut s = 0f32;
-            for &d in o.iter() {
-                s += d;
-            }
-            for d in o.iter_mut() {
-                *d /= s;
-            }
+            normalize(o);
         }
         Ok((out, l.shape().clone()))
     })
@@ -83,6 +168,42 @@ pub fn softmax_last(x: &Tensor) -> Result<Tensor> {
 mod tests {
     use super::*;
     use candle_core::{Device, D};
+
+    /// Every seventeenth `f32` bit pattern, special values, and every tail.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn exp_row_avx2_matches_scalar() {
+        if !crate::silu_avx2::available() {
+            return;
+        }
+        let check = |row: &[f32], m: f32| {
+            let mut got = vec![0f32; row.len()];
+            // SAFETY: AVX2 checked above.
+            #[allow(unsafe_code)]
+            unsafe {
+                exp_sub_row_avx2(row, m, &mut got);
+            }
+            for (&v, &g) in row.iter().zip(&got) {
+                let w = ffai_core::fastmath::exp(v - m);
+                assert!(g.to_bits() == w.to_bits() || (g.is_nan() && w.is_nan()), "exp({v:e} - {m:e}): {g:e} vs {w:e}");
+            }
+        };
+        let mut row = vec![0f32; 4096];
+        let mut at = 0u64;
+        while at <= u64::from(u32::MAX) {
+            for d in &mut row {
+                *d = f32::from_bits((at & u64::from(u32::MAX)) as u32);
+                at += 17;
+            }
+            check(&row, 0.0);
+        }
+        // The range softmax sees: differences from the row's maximum.
+        for len in (1..=40).chain([300, 1201]) {
+            let row: Vec<f32> = (0..len).map(|i| ((i * 7919) % 2003) as f32 * 0.013 - 20.0).collect();
+            check(&row, 6.02);
+        }
+        check(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, 1.0, -1.0, 87.0, 88.5], 0.0);
+    }
 
     #[test]
     fn matches_candle_bit_for_bit() {
