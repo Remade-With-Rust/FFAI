@@ -12,8 +12,13 @@ use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
 use std::path::PathBuf;
 
+/// `FFAI_FIXTURES` names the fixture directory for a checkout that does not
+/// carry the (untracked) corpora, where every test below would only SKIP.
 fn fixtures() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpora/refs/fixtures")
+    std::env::var_os("FFAI_FIXTURES").map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpora/refs/fixtures"),
+        PathBuf::from,
+    )
 }
 
 fn model_file(model: &str, file: &str) -> Option<PathBuf> {
