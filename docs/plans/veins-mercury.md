@@ -1,0 +1,341 @@
+# Mercury: a map of the 15 veins
+
+Candidates for deterministic instruction-count wins in `crates/ffai-mercury`,
+from reading the shipping paths. **Every number here is an estimate**
+(elements x calls x instructions each), made before any baseline was counted.
+Nothing below is a win until the instrument has counted it alone. Shares are
+against rough guesses of each mode's total and must be redone on the baseline.
+
+## Instrument
+
+`examples/ir_mercury.rs`, one public operation per mode, anchors printed with
+each count: `asr` (1.9 s clip), `asr30` (14.4 s clip, full context), `tts` (one
+sentence), `diarize`, `align`, `mel`, `vad`, `cluster`, `phon`, `lex`, `voice`.
+
+Guessed totals behind the shares: asr 1.0-1.3 G, asr30 5-6 G, tts 2.2 G, align
+3 G, diarize 2.5-3.5 G, mel 33 M, vad 50-60 M, cluster 35-40 M, phon 8 M, lex
+300-400 M, voice 60 M or more.
+
+Facts the estimates lean on:
+
+- Builds target baseline x86-64, so a plain loop runs 4 lanes. `mul_add`
+  outside a function with the `fma` feature is a library call per element, and
+  it stops the loop from becoming vector code.
+- The counter may charge a byte-wise string store or move per byte, so shares of
+  memset and memcpy can be overstated.
+- `fastops` calls its function through a pointer per element.
+
+## Candidates
+
+### V01 Zero-fill then overwrite
+
+- **v01a** `tts/decoder_kernels.rs:pack_quads (133)` [voice]: build the packed copy by pushing into reserved capacity, no zero pass.
+  Evidence: decoder weights only, about 1-2 M floats zeroed then all written.
+  Estimate: 0.3-2 M (0.5-3 %), depends on how the fill is counted. Gate: bit-identical.
+- **v01b** `asr/mel.rs:compute_padded (222)` [mel]: zero only the columns of skipped frames, write live ones once.
+  Evidence: 201 x 3000 floats = 2.4 MB cleared, on a full window all of it overwritten.
+  Estimate: 75 K or more (0.2 %); disappears if v12a lands. Gate: bit-identical.
+- **v01c** `tts/decoder_kernels.rs:FlatDecoder::run (658; lx 708, scratch 710)` [tts]: use the crate's unzeroed buffer helper for both stage buffers.
+  Evidence: 2.53 M floats x 2 buffers = 20 MB per sentence, every element written before it is read.
+  Estimate: 0.6-20 M (0.03-0.9 %): fresh pages may already cost nothing, read the memset line of the census first. Gate: bit-identical.
+- **v01d** `tts/decoder_kernels.rs:FlatFlow::run (1141-1143)` [tts]: cols, acts unzeroed; first skip layer assigns instead of adding to zero.
+  Evidence: 4 couplings x (182 K + 36 K + 36 K) floats = 4.1 MB.
+  Estimate: 0.15-4 M (0.01-0.2 %), probably below the line. Gate: bit-identical (assigning skip can change the sign of a zero: compare values).
+
+### V02 Copies and layout passes
+
+- **v02a** `asr/speaker.rs:TdnnBlock::forward (138)` [diarize]: k=1 convolutions as W times x directly, no im2col and no result transpose; k=3 dilated by row copies.
+  Evidence: per window 4.1 M gathered x about 8 Ir + 2.4 M transposed x about 5 = 45 M; about 6 windows.
+  Estimate: about 200-250 M (6-8 %). Gate: float-close + embedding cosine test and turn anchors (same sums if the product keeps its order).
+- **v02b** `asr/wav2vec2.rs:ConvLayer::forward (163)` [align]: row-copy im2col plus one product, like audio_encoder::conv1d_gemm, for any k and stride.
+  Evidence: 9 M gathered x about 8 + 6.2 M transposed x about 5 = 100 M.
+  Estimate: about 80 M (2.5 %). Gate: float-close + word-time anchors.
+- **v02c** `asr/wav2vec2.rs:PosConv::forward (424)` [align]: the grouped k=128 convolution reads its taps as slices instead of gathering per element.
+  Evidence: 94 x 768 x 128 = 9.2 M gathered x about 8 = 74 M.
+  Estimate: about 60 M (2 %). Gate: float-close + word-time anchors.
+- **v02d** `tts/decoder_kernels.rs:FlatFlow::from_weights (1024) and tts/vits.rs:from_parts` [voice]: reshape the tensor handle the weight map already holds; now it is copied to a Vec and copied back to a tensor.
+  Evidence: 16 layers x (369 K + 74 K) = 7.1 M floats x 2 copies x 0.25-0.5 Ir.
+  Estimate: 3.5-7 M (5-10 %); once, at load. Gate: bit-identical.
+- **v02e** `tts/decoder_kernels.rs:FlatDecoder::run (716)` [tts]: write y = x + conv(x) in the merge instead of cloning x and accumulating.
+  Evidence: 9 clones, 7.6 M floats, 30 MB.
+  Estimate: 2-4 M (0.1-0.2 %). Gate: bit-identical if the add order is kept.
+- **v02f** `tts/decoder_kernels.rs:conv_transpose1d_flat (492-494)` [tts]: write the interleaved phase accumulators straight to their output rows.
+  Evidence: 2.5 M values x about 4.
+  Estimate: about 5 M (0.25 %); merges into v14f if that lands. Gate: bit-identical.
+
+### V03 Per-call allocation and op dispatch
+
+- **v03a** `asr/mel.rs:compute_padded (process call)` [mel]: process_with_scratch with one buffer held for the window.
+  Evidence: 3000 calls, each malloc + clear 3.2 KB + free, about 300-400 Ir.
+  Estimate: about 1 M (3 %). Gate: bit-identical.
+- **v03b** `tts/lexicon.rs:Lexicon::load (111)` [lex]: reserve the map from the file size; phones in one flat arena instead of a growing Vec per word.
+  Evidence: about 126 K words x 150+ Ir of growth and malloc, rehashing about 25 M.
+  Estimate: about 40 M (10 %). Gate: bit-identical (same lookups for every word).
+- **v03c** `tts/phoneme_ids.rs:sentence_to_ids (57)` [phon]: table keyed by char; no String and no string hash per character.
+  Evidence: about 9 K characters x about 300 Ir = 2.7 M.
+  Estimate: about 2.4 M (30 %). Gate: bit-identical.
+- **v03d** `tts/phonemize.rs:tokenize (278)` [phon]: lower-case into one String per word, trim before building.
+  Evidence: about 1600 words x about 150 Ir for the second allocation and copy.
+  Estimate: about 0.2 M (3 %). Gate: bit-identical.
+- **v03e** `asr/text_decoder.rs:forward_cross (1046)` [asr30]: flat q and flat output for one query row; no split, scale, transpose, flatten tensors.
+  Evidence: about 6 ops x 4 layers x 45 tokens x about 3 K Ir.
+  Estimate: about 3 M (0.06 %): thin, count the census before building. Gate: bit-identical.
+
+### V04 Invariants and tables
+
+- **v04a** `asr/speaker.rs:AttentiveStatsPooling::forward (314)` [diarize]: mean and deviation do not change over time: multiply their two thirds of the weights once and add the result to every frame.
+  Evidence: 6144 of 9216 input channels, 119 M MAC a window (about 19 M Ir) + 9 M of expand, cat and gather.
+  Estimate: about 150 M (5 %). Gate: float-close + embedding cosine test and turn anchors.
+- **v04b** `tts/decoder_kernels.rs:conv_transpose1d_flat (472-475)` [tts]: step the taps of a phase directly instead of testing j modulo stride.
+  Evidence: 5.2 M tests x about 8 Ir.
+  Estimate: about 35 M (1.6 %). Gate: bit-identical.
+- **v04c** `tts/lexicon.rs:Phone::parse (59)` [lex]: two-byte key table instead of a binary search over strings.
+  Evidence: about 850 K phones x about 120 Ir = 100 M.
+  Estimate: about 80 M (20-25 %). Gate: bit-identical.
+- **v04d** `tts/lexicon.rs:Phone::is_vowel (39)` [phon]: bit mask over the symbol index instead of 15 string compares.
+  Evidence: about 5.6 K phones, asked several times each, x about 60 Ir.
+  Estimate: about 1 M (12 %). Gate: bit-identical.
+
+### V05 One walk, not several
+
+- **v05a** `asr/speaker.rs:TdnnBlock::forward (138)` [diarize]: relu and the four broadcast ops of batch norm in one pass; the square root once per channel.
+  Evidence: 1.95 M elements a window x about 7 Ir = 14 M; about 6 windows.
+  Estimate: about 60 M (2 %). Gate: bit-identical with the same operation order.
+- **v05b** `asr/wav2vec2.rs:ConvLayer::forward (163), group norm` [align]: one fused pass per channel for mean, variance, scale and shift.
+  Evidence: 3.1 M elements x about 9 passes x about 2 Ir = 60 M.
+  Estimate: about 40 M (1.3 %). Gate: bit-identical if the sums keep their order, else float-close + word times.
+- **v05c** `asr/diarize.rs:cluster (228)` [cluster]: keep the average of every live pair; recompute only pairs that touch the merged cluster, in the same member order.
+  Evidence: 28,680 terms x about 235 rounds x about 2.7 = 15 M.
+  Estimate: about 13 M (35 %). Gate: bit-identical (inner and outer order must be kept when the partner has the lower index).
+- **v05d** `tts/decoder_kernels.rs:conv1d_flat_prepacked_into (402-409) and add_inplace (1274)` [tts]: the resblock add joins the tile merge of its second convolution.
+  Evidence: about 15 M outputs x 1.2 Ir for the separate add.
+  Estimate: about 10 M (0.5 %). Gate: bit-identical if the add order is kept.
+- **v05e** `tts/vits.rs:from_parts (230)` [voice]: parse the voice config once and hand the value to the id map.
+  Evidence: one whole second JSON parse, about 0.3 M.
+  Estimate: about 0.3 M (0.5 %); once, at load. Gate: bit-identical.
+
+### V06 Facts for the compiler
+
+- **v06a** `asr/audio_encoder.rs:im2col_k3 (91)` [asr, asr30]: bounds of the stride-2 rows found first, then a plain strided loop.
+  Evidence: 576 K / 1.73 M elements x about 6 Ir of index test and checked read.
+  Estimate: about 2.5 M / 7 M (0.2 / 0.13 %). Gate: bit-identical.
+- **v06b** `asr/mel.rs:compute_padded (window loop)` [mel]: zip three slices of known length instead of three checked indexes.
+  Evidence: 400 x 3000 x about 4 Ir = 4.8 M.
+  Estimate: about 2.5 M (8 %). Gate: bit-identical.
+- **v06c** `asr/vocab_int8.rs:project (231), dot_i8_blocked_x2 (483)` [asr]: block length 32 as a constant: the inner loop and the arrays on the stack go.
+  Evidence: 25.9 K row pairs a token x about 360 Ir = 9 M a token.
+  Estimate: about 2-3 M a token, 25-35 M (2-3 %); overlaps v14b, build this first. Gate: bit-identical.
+- **v06d** `tts/lexicon.rs:Lexicon::load (111)` [lex]: scan bytes for line, comment and space; the text need not go through char iterators.
+  Evidence: 3.6 M bytes through lines, split, trim and split_whitespace.
+  Estimate: about 20 M (5 %). Gate: bit-identical.
+- **v06e** `asr/diarize.rs:cluster (inner sum)` [cluster]: one row slice per member instead of a checked a*n+b read.
+  Evidence: about 6.7 M reads x about 1 Ir.
+  Estimate: about 5 M (13 %) alone, little left after v05c. Gate: bit-identical.
+
+### V07 Frame economics
+
+- **v07a** `asr/vocab_int8.rs:project (231)` [asr]: row loop inside the function that has the vector features: no call, stack arguments and register clear per pair.
+  Evidence: 25.9 K calls a token x about 25 Ir = 0.6 M a token.
+  Estimate: about 7 M (0.6 %). Gate: bit-identical.
+- **v07b** `asr/f16_gemv.rs:cpu_fwd (176), dot_f16 (224)` [asr]: same: the row loop moves into the featured function.
+  Evidence: about 15 K rows a token x 10-15 Ir = 0.15-0.25 M.
+  Estimate: about 2.4 M (0.2 %). Gate: bit-identical.
+- **v07c** `asr/flash_attn.rs:softmax_row (1122)` [asr30]: softmax of a whole tile of rows per call.
+  Evidence: 1500 rows x 6 heads x 4 layers x 24 blocks = 864 K calls x about 15 Ir.
+  Estimate: about 13 M (0.25 %); asr 1.4 M. Gate: bit-identical.
+- **v07d** `asr/diarize.rs:cosine_distance_with_norms (197)` [cluster]: count distances once per batch, not one checked counter per pair.
+  Evidence: 28,680 x about 4 Ir.
+  Estimate: about 0.11 M (0.3 %). Gate: bit-identical.
+
+### V08 Vector width and kernel reach
+
+- **v08a** `asr/wav2vec2.rs (172, 341, 433); ffai-core fastops::gelu_erf` [align]: an 8-lane twin of the erf GELU; today one indirect call per element, with a library fused multiply-add and a scalar exponential.
+  Evidence: 9.7 M elements x 60-70 Ir = 600 M.
+  Estimate: about 500 M (17 %). Gate: bit-identical if every fused step stays fused; scalar stays as the oracle.
+- **v08b** `tts/decoder_kernels.rs:conv_transpose1d_flat (487)` [tts]: 8-lane multiply and add twin of the 4-lane inner loop.
+  Evidence: 498 M MAC x about 1.2 Ir = 600 M.
+  Estimate: about 300 M (13 %). Gate: bit-identical.
+- **v08c** `tts/decoder_kernels.rs:FlatFlow::run gate (1187-1198)` [tts]: 8-lane twin of the fused gate.
+  Evidence: 584 K elements x 2 exponentials, about 15 M.
+  Estimate: about 7 M (0.3 %). Gate: bit-identical.
+- **v08d** `asr/text_decoder.rs (1630)` [asr]: the token MLP's GELU uses the vector form that exists.
+  Evidence: 6,144 elements a token x about 40 Ir = 0.25 M.
+  Estimate: about 2.5 M (0.2 %). Gate: float-close + tests/oracle_decoder.rs token identity.
+
+### V09 Reductions
+
+- **v09a** `asr/vad.rs:frame_energies (93)` [vad]: eight frames in lanes, each summed in its own order.
+  Evidence: 46.2 K frames x 400 x about 2.5 Ir = 45 M.
+  Estimate: about 30 M (55 %). Gate: bit-identical.
+- **v09b** `asr/audio_encoder.rs:Block::forward (178) and final norm` [asr, asr30]: layer norm over 8 rows in lanes; the tensor library sums each row one element at a time.
+  Evidence: 1.7 M / 5.2 M elements x about 9 Ir.
+  Estimate: about 12 M / 36 M (1.2 / 0.7 %); align about 12 M (0.4 %). Gate: bit-identical.
+- **v09c** `asr/diarize.rs:cluster distance matrix` [cluster]: one row against eight others in lanes, each dot in its own order.
+  Evidence: 28,680 x 192 x about 2.5 Ir = 14 M.
+  Estimate: about 11 M (30 %). Gate: bit-identical.
+- **v09d** `tts/vits.rs:rel_attention (530-548)` [tts]: form a row of scores by adding q[d] x K[d][..] over d; no horizontal sum.
+  Evidence: 8.9 M MAC x about 3.5 Ir = 31 M.
+  Estimate: about 20 M (1 %). Gate: bit-identical.
+
+### V10 Transcendentals and float library calls
+
+- **v10a** `tts/decoder_kernels.rs:leaky_inplace (976), leaky_into (1264)` [tts]: vector twin; outside a featured function mul_add is a library call per sample.
+  Evidence: about 12 M calls x 10-12 Ir = 130-150 M.
+  Estimate: about 120 M (5 %). Gate: bit-identical.
+- **v10b** `asr/text_decoder.rs:gelu_scalar (361)` [asr, asr30]: vector twin with the same fused steps.
+  Evidence: 3.65 M / 11 M elements x about 25 Ir.
+  Estimate: about 75 M / 230 M (6 / 4 %). Gate: bit-identical.
+- **v10c** `tts/decoder_kernels.rs:gelu_erf_flat (1541), erf_as (1556)` [tts]: 8-lane form; five fused library calls and a library exponential per element today.
+  Evidence: 405 K elements x about 100 Ir = 40 M.
+  Estimate: about 35 M (1.6 %). Gate: float-close + examples/vits_oracle.rs (w_ceil margin); fused steps alone are bit-identical.
+- **v10d** `asr/decoder.rs:logsumexp_with_max (1051)` [asr]: exponentials in lanes into a small block, then the same ordered sum.
+  Evidence: up to 1,501 entries a token on the timestamp rule and the whole vocabulary for the token's log probability, x about 25 Ir.
+  Estimate: about 1 M a token, 12 M (1 %). Gate: bit-identical.
+- **v10e** `asr/mel.rs:compute_padded (log_pass)` [mel]: log10 in lanes, peak as a lane maximum.
+  Evidence: 240 K x about 28 Ir = 6.7 M.
+  Estimate: about 5 M (15 %). Gate: bit-identical (else tests/oracle_mel.rs).
+- **v10f** `asr/wav2vec2.rs:Attention::forward (266)` [align]: the crate's own softmax instead of the library exponential per element.
+  Evidence: 12 x 12 x 94 x 94 = 1.27 M x about 22 Ir.
+  Estimate: about 24 M (0.8 %). Gate: float-close + word-time anchors.
+- **v10g** `tts/vits.rs:GaussRng::gauss (1363)` [tts]: logarithm, root, sine and cosine for a block of pairs.
+  Evidence: about 18 K pairs x about 250 Ir = 4.5 M.
+  Estimate: about 3 M (0.14 %). Gate: float-close + vits_oracle; changes the noise in the last bits.
+
+### V11 Number conversions
+
+- **v11a** `asr/text_decoder.rs:forward_cross (1123-1124)` [asr, asr30]: convert the cross-attention cache to half precision 8 at a time; today a feature test and a one-lane conversion per element.
+  Evidence: T x 384 x 2 x 4 layers = 1.5 M / 4.6 M elements x 12-20 Ir.
+  Estimate: about 17-28 M / 50-85 M (1.5-2 / 1-1.6 %). Gate: bit-identical.
+- **v11b** `tts/lexicon.rs:Lexicon::load (114)` [lex]: keep the bytes; widen only the few entries that are not ASCII, not every byte to a char pushed into a String.
+  Evidence: 3.6 M bytes x 10-12 Ir = 40 M.
+  Estimate: about 35 M (10 %). Gate: bit-identical.
+- **v11c** `tts/onnx.rs:parse_tensor (raw_data decode)` [voice]: bulk copy of little-endian floats, with the element loop kept for big-endian targets.
+  Evidence: 15.8 M floats x about 1 Ir; the loop may already be vector code, read its assembly first.
+  Estimate: up to 8-10 M (10-15 %); once, at load. Gate: bit-identical.
+- **v11d** `tts/vits.rs:rel_attention (484)` [tts]: scale q in one precision instead of through f64 and back.
+  Evidence: 101 K elements x about 6 Ir = 0.6 M.
+  Estimate: about 0.4 M (0.02 %): below the line, listed for honesty. Gate: float-close.
+
+### V12 Zero hero (zeros, ones, padding, masked entries)
+
+- **v12a** `asr/mel.rs:compute_padded, filterbank product` [mel]: at most two filters touch a bin: sum the support only.
+  Evidence: 80 x 201 x 3000 = 48 M MAC for about 1.2 M that are not zero, about 7.5 M Ir.
+  Estimate: about 6 M (18 %). Gate: float-close + tests/oracle_mel.rs.
+- **v12b** `asr/mel.rs:compute_padded, transform input` [mel]: the imaginary half is always zero: two real frames in one complex transform.
+  Evidence: 3000 transforms x about 3 K Ir = 9 M.
+  Estimate: 2-4 M (6-12 %). Gate: float-close + tests/oracle_mel.rs.
+- **v12c** `asr/decoder.rs:logsumexp_with_max (1051)` [asr]: skip the text half when the filter has just set it to -inf.
+  Evidence: about 3 of 12 tokens x 50,363 x about 24 Ir = 3.6 M.
+  Estimate: about 3.5 M (0.3 %); about 0.06 % after v10d, so only one of the two counts here. Gate: token identity; -inf adds 2^-125 today, not zero.
+
+### V13 Phantom work (computed or stored, never read)
+
+- **v13a** `asr/vocab_int8.rs:project (231), asr/decoder.rs:decode_once (664)` [asr, asr30]: after a closing timestamp the next token must be a timestamp or the end: do not compute the 50,256 text scores that are then set to -inf.
+  Evidence: 97 % of the rows for about one token per segment, about 9 M each.
+  Estimate: about 9 M / 30 M (0.8 / 0.5 %), a quarter of that after v14b. Gate: bit-identical on tokens and log probabilities; first step excluded (no-speech score is read).
+- **v13b** `tts/phonemize.rs:phonemize (61), starts_with_vowel_sound (197)` [phon]: the next word is looked up for its first sound and looked up again when its turn comes: keep the result.
+  Evidence: about 1600 words x one extra lookup of about 150 Ir.
+  Estimate: about 0.25 M (3 %). Gate: bit-identical.
+- **v13c** `tts/decoder_kernels.rs:FlatConv::new (525)` [voice]: hold the unpacked decoder weights only for the rows the packed kernel does not cover.
+  Evidence: the scaling pass and the copy walk both sets, about 1-2 M floats x about 1 Ir.
+  Estimate: about 1 M (1.5 %); once, at load. Gate: bit-identical.
+
+### V14 Loads, tiles and layout
+
+- **v14a** `tts/decoder_kernels.rs:conv_quad_avx2 (834)` [tts]: 4 x 24 tile: the 4 x 32 tile needs 21 registers and has 16.
+  Evidence: 3.7 G MAC, about 1 G Ir with spills.
+  Estimate: about 200 M (9 %). Gate: bit-identical.
+- **v14b** `asr/vocab_int8.rs:dot_i8_blocked_x2 (483)` [asr, asr30]: store the blocks of 8 rows together and reduce across rows.
+  Evidence: 51.9 K rows x about 175 Ir today against about 43.
+  Estimate: about 2.5-6 M a token, 30-70 M asr (3-6 %). Gate: bit-identical.
+- **v14c** `asr/flash_attn.rs:scores_tile (961), accum_pv (1045)` [asr30, asr]: 6 x 16 tile instead of 4 x 16.
+  Evidence: 17 Ir per 64 MAC against 23 per 96; 3.46 G MAC x 2.
+  Estimate: about 200 M asr30 (3.5 %), 20 M asr (2 %). Gate: bit-identical.
+- **v14d** `asr/f16_gemv.rs:dot_f16 (224)` [asr]: 32 weights a turn, same two accumulators.
+  Evidence: 8.26 M weights a token at 7 Ir per 16.
+  Estimate: about 0.75 M a token, 9 M (0.8 %). Gate: bit-identical.
+- **v14e** `tts/decoder_kernels.rs:layer_norm_flat (1472)` [tts]: four columns in f64 lanes along the rows instead of a strided walk, three times, per column.
+  Evidence: 36 calls x 192 x 88 = 608 K x about 30 Ir = 18 M.
+  Estimate: about 13 M (0.6 %). Gate: bit-identical.
+- **v14f** `tts/decoder_kernels.rs:conv_transpose1d_flat (487)` [tts]: hold the phase accumulators in registers across channels and taps.
+  Evidence: after v08b about 300 M is left, half of it loads and stores.
+  Estimate: about 140 M (6 %). Gate: bit-identical.
+- **v14g** `asr/flash_attn.rs:xattn_head_f16 (878)` [asr30]: four keys rows added per pass over the scores.
+  Evidence: about 72 K Ir a head x 24 heads a token x 45 %.
+  Estimate: about 0.8 M a token, 35 M (0.6 %); asr 3 M (0.3 %). Gate: bit-identical.
+
+### V15 Control plane
+
+- **v15a** `tts/phonemize.rs:from_manifest maps (33, 36); tts/lexicon.rs:lookup (141)` [phon]: sorted static table or a cheap hash instead of the keyed default hash.
+  Evidence: about 1600 words x 4-5 lookups x about 70 Ir.
+  Estimate: about 0.4 M (5 %). Gate: bit-identical.
+- **v15b** `tts/phonemize.rs:arpa_to_espeak (323)` [phon]: match on the symbol index, not on its string.
+  Evidence: about 5.6 K phones x about 100-150 Ir.
+  Estimate: about 0.5 M (6 %). Gate: bit-identical.
+- **v15c** `tts/phonemize.rs:espeak_lexical_exceptions (580)` [phon]: reject on length and first letter before the string match.
+  Evidence: about 800 words x about 200 Ir.
+  Estimate: about 0.13 M (1.6 %). Gate: bit-identical.
+- **v15d** `asr/decoder.rs:apply_logit_filters, suppress_range (929)` [asr]: fill a slice instead of a checked write per token id.
+  Evidence: up to 50,363 x about 4 Ir = 0.2 M when it fires, about 3 of 12 tokens.
+  Estimate: about 0.55 M (0.05 %): below the line alone. Gate: bit-identical.
+- **v15e** `asr/diarizer.rs:content_key (470)` [diarize]: hash 8-byte words, not one sample at a time.
+  Evidence: about 6 windows x 24 K samples x about 15 Ir.
+  Estimate: about 2 M (0.07 %): below the line. Gate: bit-identical.
+
+## Where the map is thin
+
+- **V01**: earlier work removed most of it. The large buffers may already come
+  from fresh pages at no cost; only the census can say.
+- **V03**: in the neural modes the tensor glue is small beside the products. The
+  front ends carry this vein.
+- **V07**: four sites, all calls into featured functions from a baseline caller,
+  plus a counter.
+- **V11**: two good sites (half-precision cache, dictionary text), one doubtful,
+  one below the line.
+- **V12**: all three are in mel or overlap v10d.
+- **V15**: only the text front end; the two recogniser sites are below 0.1 %.
+
+## Overlaps, so a saving is not counted twice
+
+- v06c, v07a, v13a and v14b share the vocabulary projection. v06c and v07a first,
+  then v14b, then v13a on what is left.
+- v04b, v02f, v08b and v14f share the transposed convolution. v14f replaces v02f.
+- v12a removes the need for v01b. v05c leaves little of v06e.
+- v10d and v12c share one loop.
+
+## Already credited, not to be counted again
+
+Flat self-attention cache; logits into the caller's buffer and one shared
+maximum; bias fused into the half-precision product; mel zero frames, held
+filter tensor and one padding allocation; GELU, softmax, im2col and merged
+attention without a zero pass; quad kernel direct stores and edge-only tile
+clears; flow and depthwise operands read in place; int8 four-block reduction and
+two rows per load; environment knobs read once; convolution and norm name caches;
+cluster distance matrix and norms; top-k; fbank support dot; one-sweep spans;
+percentile by selection; relative attention maximum, unzeroed buffers and
+in-band term. The ledger holds the full list of 45.
+
+## Refuted or measured before
+
+Query-tiled attention of the tensor library, int8 on every decoder projection
+(word errors), int8 MLP (noise), hoisted decoder scratch buffers, parallel
+spline, flat feed-forward scratch, Pade tanh in the flow gates, reciprocal layer
+norm in f32 (quality), shortened encoder context, half-precision and q8_0 aligner,
+padded products on decoder projections, batched windows, threads across
+cross-attention heads, the `-en` phoneme rule.
+
+## Stale comments and dead code seen on the way
+
+- `tts/decoder_kernels.rs` 227-232 says the tile and its merge pass are gone;
+  402-409 still merge. 938-942 claims 2e-7 for the exponential whose own docs say
+  4.2e-6. 1580 `im2col_k3_into` has no caller.
+- `tts/vits.rs` 967-973 says the flat flow is off by default; it is on.
+- `tts/piper_candle.rs` module docs name a converter the loader no longer needs.
+- `asr/decoder.rs` 1042 says suppressed entries are skipped; each adds 2^-125.
+  `decode_once` has an `else if` whose two arms are the same.
+- `asr/diarizer.rs` 384-386: the docs of `embed_windows` sit on `sample_rate`.
+- `asr/align.rs` 131-141 builds a list and drops it.
+- `asr/text_decoder.rs` near 1133 says the kernel declines a half-precision cache;
+  it serves one.
+- `ffai-core` `fastmath::exp` documents a clamp to [-87, 88]; the code clamps at
+  about 86.6 on both sides.
