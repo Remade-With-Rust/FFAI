@@ -231,8 +231,11 @@ fn calibrate_bands(full: &OcrOutput, frame_h: usize) -> Vec<Band> {
         .collect()
 }
 
-/// 2x2-decimated grayscale plane for the change gate (see `push_frame`).
+/// 2x2-decimated grayscale plane for the change gate (see `push_frame`). The
+/// first thing done with a frame, so it is what refuses one whose buffer is
+/// shorter than its size claims.
 fn decimated_gray(img: &ImageBuffer) -> Result<Vec<f32>> {
+    crate::image::checked_pixels(img)?;
     let (w, h) = (img.width as usize, img.height as usize);
     let bpp = img.format.bytes_per_pixel();
     let (ws, hs) = (w.div_ceil(2), h.div_ceil(2));
@@ -543,6 +546,24 @@ mod tests {
     use super::*;
     use ffai_core::engine::{EngineInfo, EngineStatus, Task};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A frame whose buffer is too short is an error, and the session goes on
+    /// with the next one.
+    #[test]
+    fn a_short_frame_is_an_error() {
+        let mut frame = ImageBuffer {
+            width: 8,
+            height: 6,
+            format: ffai_core::types::PixelFormat::Rgb8,
+            data: vec![7; 8 * 6 * 3],
+        };
+        let engine = std::sync::Arc::new(CountingEngine(AtomicUsize::new(0)));
+        let mut session = LiveSession::new(engine, OcrOptions::default(), LiveConfig::default());
+        frame.data.truncate(100);
+        assert!(session.push_frame(&frame, 0.0).is_err());
+        frame.data.resize(8 * 6 * 3, 7);
+        assert!(session.push_frame(&frame, 0.1).is_ok());
+    }
 
     /// The change gate's plane, against the sample-by-sample index it replaced:
     /// every format, odd and even sizes down to one pixel.
