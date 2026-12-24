@@ -98,6 +98,84 @@ fn batch_norm_1d(size: usize, vb: VarBuilder) -> Result<BatchNorm> {
     .map_err(|e| model_err("batch_norm", e))
 }
 
+/// `conv.forward(x)` for the convolutions this network is made of (batch 1,
+/// stride 1, one group), as one matrix product over channel-major rows.
+///
+/// candle gathers every window into a `(time, channels * kernel)` matrix one
+/// element at a time, then copies the `(time, out)` product back to
+/// channel-major. Written as `W . X` with `X` the `(channels * kernel, time)`
+/// matrix, neither pass exists: each row of `X` is a channel shifted by its
+/// tap, a slice copy, and with a kernel of one `X` is the input itself. Every
+/// output element is the same products summed in the same order.
+///
+/// Anything else, and inputs of a few frames (where the matrix product takes
+/// other paths), goes to candle.
+fn conv1d_rows(conv: &Conv1d, x: &Tensor) -> CandleResult<Tensor> {
+    /// Below this many frames the shapes reach the product's small-size paths,
+    /// whose order of summation depends on the orientation.
+    const MIN_FRAMES: usize = 8;
+    let cfg = conv.config();
+    let w = conv.weight();
+    let (c_out, c_in, k) = w.dims3()?;
+    let (batch, channels, t) = x.dims3()?;
+    let span = cfg.dilation * (k - 1);
+    if batch != 1
+        || cfg.stride != 1
+        || cfg.groups != 1
+        || channels != c_in
+        || t < MIN_FRAMES
+        || t + 2 * cfg.padding < span + MIN_FRAMES
+        || x.dtype() != DType::F32
+        || !x.is_contiguous()
+        || !matches!(x.device(), Device::Cpu)
+    {
+        return conv.forward(x);
+    }
+    let t_out = t + 2 * cfg.padding - span;
+    let col = if k == 1 && cfg.padding == 0 {
+        x.reshape((c_in, t))?
+    } else {
+        let rows = crate::buf::with_f32(x, |xv| {
+            crate::buf::filled_f32(c_in * k * t_out, |col| {
+                im2col_rows(xv, (c_in, t), k, cfg.dilation, cfg.padding, col);
+            })
+        })?;
+        Tensor::from_vec(rows, (c_in * k, t_out), x.device())?
+    };
+    let y = w.reshape((c_out, c_in * k))?.matmul(&col)?;
+    let y = match conv.bias() {
+        Some(b) => y.broadcast_add(&b.reshape((c_out, 1))?)?,
+        None => y,
+    };
+    y.reshape((1, c_out, t_out))
+}
+
+/// Row `c * k + j` of `col` is channel `c` read at `time + j * dilation -
+/// padding`, zero outside the signal. Writes every element of `col`.
+fn im2col_rows(
+    x: &[f32],
+    (c_in, t): (usize, usize),
+    k: usize,
+    dilation: usize,
+    padding: usize,
+    col: &mut [f32],
+) {
+    let t_out = col.len() / (c_in * k);
+    for (r, row) in col.chunks_exact_mut(t_out).enumerate() {
+        let (c, j) = (r / k, r % k);
+        let src = &x[c * t..(c + 1) * t];
+        let tap = j * dilation;
+        // Output times whose tap falls inside `0..t`.
+        let lo = padding.saturating_sub(tap).min(t_out);
+        let hi = (t + padding).saturating_sub(tap).min(t_out).max(lo);
+        row[..lo].fill(0.0);
+        if hi > lo {
+            row[lo..hi].copy_from_slice(&src[lo + tap - padding..hi + tap - padding]);
+        }
+        row[hi..].fill(0.0);
+    }
+}
+
 /// Conv1d → `ReLU` → `BatchNorm`. The unit the whole network is built from.
 struct TdnnBlock {
     conv: Conv1d,
@@ -136,7 +214,8 @@ impl TdnnBlock {
     }
 
     fn forward(&self, x: &Tensor) -> CandleResult<Tensor> {
-        self.norm.forward_t(&self.conv.forward(x)?.relu()?, false)
+        self.norm
+            .forward_t(&conv1d_rows(&self.conv, x)?.relu()?, false)
     }
 }
 
@@ -324,9 +403,10 @@ impl AttentiveStatsPooling {
         let std_b = std.expand((x.dim(0)?, x.dim(1)?, t))?;
         let ctx = Tensor::cat(&[x, &mean_b, &std_b], 1)?;
 
-        let attn = self
-            .conv
-            .forward(&ffai_core::fastops::tanh(&self.tdnn.forward(&ctx)?)?)?;
+        let attn = conv1d_rows(
+            &self.conv,
+            &ffai_core::fastops::tanh(&self.tdnn.forward(&ctx)?)?,
+        )?;
         // Softmax over TIME, not channels: the weights answer "which frames
         // matter", and normalising the wrong axis produces a plausible tensor
         // with no meaning.
@@ -492,6 +572,54 @@ mod tests {
             let l_in = 100;
             let l_out = (l_in + 2 * pad - d * (k - 1) - 1) + 1;
             assert_eq!(l_out, l_in, "kernel {k} dilation {d} changed length");
+        }
+    }
+
+    #[test]
+    fn conv1d_rows_matches_candle() {
+        let dev = Device::Cpu;
+        // (in, out, kernel, dilation, padding, frames): the shapes of the real
+        // network, then no padding, an even kernel, and short inputs.
+        for (c_in, c_out, k, dil, pad, t) in [
+            (80usize, 256usize, 5usize, 1usize, 2usize, 151usize),
+            (128, 128, 3, 2, 2, 151),
+            (128, 128, 3, 3, 3, 150),
+            (128, 128, 3, 4, 4, 97),
+            (256, 256, 1, 1, 0, 151),
+            (1500, 128, 1, 1, 0, 150),
+            (128, 1500, 1, 1, 0, 150),
+            (16, 24, 3, 2, 0, 40),
+            (16, 24, 4, 1, 1, 40),
+            (16, 24, 3, 4, 4, 9),
+            (16, 24, 3, 1, 1, 3),
+        ] {
+            let x = Tensor::randn(0f32, 1.0, (1, c_in, t), &dev).expect("x");
+            let w = Tensor::randn(0f32, 0.1, (c_out, c_in, k), &dev).expect("w");
+            let b = Tensor::randn(0f32, 0.1, c_out, &dev).expect("b");
+            let cfg = Conv1dConfig {
+                padding: pad,
+                dilation: dil,
+                ..Default::default()
+            };
+            for bias in [Some(b), None] {
+                let conv = Conv1d::new(w.clone(), bias, cfg);
+                let want = conv.forward(&x).expect("candle");
+                let got = conv1d_rows(&conv, &x).expect("rows");
+                assert_eq!(got.dims(), want.dims());
+                let flat = |t: Tensor| -> Vec<f32> {
+                    t.flatten_all().expect("flat").to_vec1().expect("vec")
+                };
+                let (got, want) = (flat(got), flat(want));
+                // The products and their order are the same; how the product
+                // blocks its tiles is the library's business, so this allows
+                // rounding and the embedding hash checks the bits.
+                let worst = got
+                    .iter()
+                    .zip(&want)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f32, f32::max);
+                assert!(worst < 2e-5, "k{k} d{dil} p{pad} t{t}: off by {worst:e}");
+            }
         }
     }
 
