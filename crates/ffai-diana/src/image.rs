@@ -441,12 +441,16 @@ mod tests {
                     .collect();
                 let img = ImageBuffer { width: w as u32, height: h as u32, format, data };
                 for geometry in [Geometry::Square, Geometry::Rect] {
-                    let (t, lb) = letterbox_with(&img, size, geometry, &Device::Cpu).unwrap();
-                    let (_, _, sh, sw) = t.dims4().unwrap();
-                    let got = t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
-                    let want = letterbox_per_pixel(&img, &lb, (sw, sh));
-                    for (i, (a, b)) in got.iter().zip(&want).enumerate() {
-                        assert_eq!(a.to_bits(), b.to_bits(), "{w}x{h}x{channels} at {size} {geometry:?}, element {i}: {a} vs {b}");
+                    // Rows shared out over the pool, and in order on this
+                    // thread: the second is what a batch and wasm32 run.
+                    let run = || letterbox_with(&img, size, geometry, &Device::Cpu).unwrap();
+                    for (arm, (t, lb)) in [("shared", run()), ("serial", crate::parallel::serial_scope(run))] {
+                        let (_, _, sh, sw) = t.dims4().unwrap();
+                        let got = t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                        let want = letterbox_per_pixel(&img, &lb, (sw, sh));
+                        for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                            assert_eq!(a.to_bits(), b.to_bits(), "{arm} {w}x{h}x{channels} at {size} {geometry:?}, element {i}: {a} vs {b}");
+                        }
                     }
                 }
             }
