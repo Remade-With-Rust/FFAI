@@ -95,7 +95,10 @@ fn one_row(src: &[f32], dst: &mut [f32], alpha: &[f32], beta: &[f32], eps: f32) 
     }
     let n = src.len() as f32;
     let mean = sum / n;
-    let var = sum2 / n - mean * mean;
+    // E[x^2] - E[x]^2. The square has a name because clippy takes `mean * mean`
+    // beside `sum2 / n` for a slip.
+    let mean_squared = mean * mean;
+    let var = sum2 / n - mean_squared;
     write_row(src, dst, alpha, beta, mean, (var + eps).sqrt().recip());
 }
 

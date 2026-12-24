@@ -78,7 +78,7 @@ impl Phone {
 
     /// ARPABET vowels are exactly the symbols that carry stress digits.
     #[must_use]
-    pub fn is_vowel(&self) -> bool {
+    pub const fn is_vowel(&self) -> bool {
         matches!(
             self.sym,
             arpa::AA
@@ -212,6 +212,7 @@ impl Lexicon {
         })
     }
 
+    #[must_use]
     pub fn lookup(&self, word: &str) -> Option<&[Phone]> {
         let at = self.entries.get(word)?;
         self.phones.get(at.clone())

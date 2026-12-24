@@ -1063,7 +1063,7 @@ fn leaky_inplace(x: &mut [f32], slope: f32) {
 /// One element of the leaky relu. `mul_add` is one fused operation whether it
 /// is an instruction or a library call, so every caller gets the same bits.
 #[inline(always)]
-fn leaky_one(v: f32, slope: f32) -> f32 {
+const fn leaky_one(v: f32, slope: f32) -> f32 {
     slope.mul_add(v.min(0.0), v.max(0.0))
 }
 
