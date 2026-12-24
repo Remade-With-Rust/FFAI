@@ -937,10 +937,14 @@ pub fn mobiledet_input(
 
     let bpp = img.format.bytes_per_pixel();
     let mut chw = vec![0f32; 3 * cw * ch];
+    let mut resized = Vec::new();
     for c in 0..3 {
-        // Tensor channel 0 is blue; a grey source replicates its single plane.
-        let src_c = if bpp == 1 { 0 } else { 2 - c };
-        let resized = resize_bilinear_u8(&img.data, bpp, src_c, w, h, cw, ch);
+        // Tensor channel 0 is blue. A grey source has one plane for all three,
+        // so it is resized once and only the normalisation differs.
+        if bpp != 1 || c == 0 {
+            let src_c = if bpp == 1 { 0 } else { 2 - c };
+            resized = resize_bilinear_u8(&img.data, bpp, src_c, w, h, cw, ch);
+        }
         let (mean, std) = (MEAN[c], STD[c]);
         let dst = &mut chw[c * cw * ch..(c + 1) * cw * ch];
         for (d, &s) in dst.iter_mut().zip(&resized) {
@@ -977,6 +981,26 @@ mod tests {
             let img = ImageBuffer { width: 3, height: 1, format, data: vec![7; 12] };
             assert!(to_gray_f32(&img).is_ok(), "3x1 {format:?}");
         }
+    }
+
+    /// A grey page reaches the detector exactly as the same page stored as RGB
+    /// does, though its plane is resized once and not three times.
+    #[test]
+    fn a_grey_page_is_the_rgb_page_with_equal_channels() {
+        let (w, h) = (61u32, 47u32);
+        let gray: Vec<u8> = (0..w * h).map(|i| ((i * 73 + i / 7) % 253) as u8).collect();
+        let rgb: Vec<u8> = gray.iter().flat_map(|&p| [p; 3]).collect();
+        let input = |format, data| {
+            let img = ImageBuffer { width: w, height: h, format, data };
+            let (t, sx, sy) = mobiledet_input(&img, 96, &Device::Cpu).unwrap();
+            let v = t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            (t.dims().to_vec(), sx, sy, v.iter().map(|v| v.to_bits()).collect::<Vec<_>>())
+        };
+        let (a, b) = (input(PixelFormat::Gray8, gray), input(PixelFormat::Rgb8, rgb));
+        assert!(a == b);
+        // The three channels differ by their normalisation, so none is missing.
+        let n = a.3.len() / 3;
+        assert!(a.3[..n] != a.3[n..2 * n] && a.3[n..2 * n] != a.3[2 * n..]);
     }
 
     /// `resize_bilinear_u8` must be BIT-identical to materialising the plane
