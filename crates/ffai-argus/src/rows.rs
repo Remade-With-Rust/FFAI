@@ -248,6 +248,121 @@ impl Exp {
     }
 }
 
+/// [`crate::text::rms_row`] with AVX2 and FMA: `o = i / sqrt(mean(i^2) + eps) * w`.
+///
+/// Four sums of squares, a fused step each, where the scalar row keeps one of
+/// eight lanes and multiplies and adds apart. The sums associate differently, so
+/// this is float-close to the scalar row and not bit-identical. aarch64 and
+/// wasm32 keep the scalar row, whose lanes their compilers widen.
+///
+/// # Safety
+/// AVX2 and FMA; three slices of one length.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(unsafe_code)]
+pub(crate) unsafe fn rms(o: &mut [f32], i: &[f32], w: &[f32], eps: f64) {
+    use std::arch::x86_64::{_mm256_fmadd_ps, _mm256_loadu_ps};
+    let n = i.len();
+    assert!(o.len() == n && w.len() == n, "rows of different lengths");
+    let mut acc = [std::arch::x86_64::_mm256_setzero_ps(); 4];
+    for b in 0..n / 32 {
+        for (l, acc) in acc.iter_mut().enumerate() {
+            // SAFETY: `32 * b + 32 <= n`.
+            let x = unsafe { _mm256_loadu_ps(i.as_ptr().add(32 * b + 8 * l)) };
+            *acc = _mm256_fmadd_ps(x, x, *acc);
+        }
+    }
+    let tail: f32 = i[n / 32 * 32..].iter().map(|x| x * x).sum();
+    let scale = rms_scale(add_up(acc) + tail, n, eps);
+    // SAFETY: the lengths are equal.
+    unsafe {
+        scale_row(o, i, w, scale);
+    }
+}
+
+/// `s = x + y` and `o = rms(s)`, the squares added up as the sums are written.
+///
+/// # Safety
+/// AVX2 and FMA; five slices of one length.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(unsafe_code)]
+pub(crate) unsafe fn add_rms(s: &mut [f32], o: &mut [f32], x: &[f32], y: &[f32], w: &[f32], eps: f64) {
+    use std::arch::x86_64::{_mm256_add_ps, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_storeu_ps};
+    let n = s.len();
+    assert!(o.len() == n && x.len() == n && y.len() == n && w.len() == n, "rows of different lengths");
+    let mut acc = [std::arch::x86_64::_mm256_setzero_ps(); 4];
+    for b in 0..n / 32 {
+        for (l, acc) in acc.iter_mut().enumerate() {
+            let at = 32 * b + 8 * l;
+            // SAFETY: `32 * b + 32 <= n`.
+            unsafe {
+                let v = _mm256_add_ps(_mm256_loadu_ps(x.as_ptr().add(at)), _mm256_loadu_ps(y.as_ptr().add(at)));
+                _mm256_storeu_ps(s.as_mut_ptr().add(at), v);
+                *acc = _mm256_fmadd_ps(v, v, *acc);
+            }
+        }
+    }
+    let mut tail = 0f32;
+    for i in n / 32 * 32..n {
+        s[i] = x[i] + y[i];
+        tail += s[i] * s[i];
+    }
+    let scale = rms_scale(add_up(acc) + tail, n, eps);
+    // SAFETY: the lengths are equal.
+    unsafe {
+        scale_row(o, s, w, scale);
+    }
+}
+
+/// `1 / sqrt(sum / n + eps)`, the way the scalar row works it out.
+#[cfg(target_arch = "x86_64")]
+fn rms_scale(sum: f32, n: usize, eps: f64) -> f32 {
+    (1.0 / (f64::from(sum) / n as f64 + eps).sqrt()) as f32
+}
+
+/// The sum of 32 lanes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+fn add_up(acc: [Vector; 4]) -> f32 {
+    use std::arch::x86_64::{
+        _mm_add_ps, _mm_add_ss, _mm_cvtss_f32, _mm_movehdup_ps, _mm_movehl_ps, _mm256_add_ps, _mm256_castps256_ps128,
+        _mm256_extractf128_ps,
+    };
+    let v = _mm256_add_ps(_mm256_add_ps(acc[0], acc[1]), _mm256_add_ps(acc[2], acc[3]));
+    let h = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
+    let h = _mm_add_ps(h, _mm_movehl_ps(h, h));
+    _mm_cvtss_f32(_mm_add_ss(h, _mm_movehdup_ps(h)))
+}
+
+/// `o = i * scale * w`.
+///
+/// # Safety
+/// AVX2; three slices of one length.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+#[allow(unsafe_code)]
+unsafe fn scale_row(o: &mut [f32], i: &[f32], w: &[f32], scale: f32) {
+    use std::arch::x86_64::{_mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_storeu_ps};
+    let n = o.len();
+    let by = _mm256_set1_ps(scale);
+    for b in 0..n / 32 {
+        for l in 0..4 {
+            let at = 32 * b + 8 * l;
+            // SAFETY: `32 * b + 32 <= n`, the length of all three.
+            unsafe {
+                let v = _mm256_mul_ps(_mm256_loadu_ps(i.as_ptr().add(at)), by);
+                _mm256_storeu_ps(o.as_mut_ptr().add(at), _mm256_mul_ps(v, _mm256_loadu_ps(w.as_ptr().add(at))));
+            }
+        }
+    }
+    for j in n / 32 * 32..n {
+        o[j] = i[j] * scale * w[j];
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,6 +404,39 @@ mod tests {
                 // The scores go to 40, whose last bit is 4e-6.
                 assert!((a - b).abs() <= 2e-5 * b, "{n} long, element {i}: {a} for {b}");
             }
+        }
+    }
+
+    #[test]
+    fn rms_rows_match_the_scalar_ones() {
+        if !crate::kern::have_fma() {
+            return;
+        }
+        for n in [1, 8, 31, 32, 33, 576, 581] {
+            let (x, y, w) = (activations(n), activations(n + 5), activations(n + 9));
+            let (y, w) = (&y[5..], &w[9..]);
+            let close = |got: &[f32], want: &[f32], what: &str| {
+                for (i, (a, b)) in got.iter().zip(want).enumerate() {
+                    assert!((a - b).abs() <= 2e-6 * b.abs(), "{what}, {n} long, element {i}: {a} for {b}");
+                }
+            };
+            let (mut got, mut want) = (vec![9f32; n], vec![0f32; n]);
+            crate::text::rms_row(&mut want, &x, w, 1e-5);
+            // SAFETY: AVX2 and FMA were asked for above; the lengths are equal.
+            #[allow(unsafe_code)]
+            unsafe {
+                rms(&mut got, &x, w, 1e-5);
+            }
+            close(&got, &want, "rms");
+            let (mut s, mut plain) = (vec![9f32; n], vec![0f32; n]);
+            crate::text::add_rms_row(&mut plain, &mut want, &x, y, w, 1e-5);
+            // SAFETY: as above.
+            #[allow(unsafe_code)]
+            unsafe {
+                add_rms(&mut s, &mut got, &x, y, w, 1e-5);
+            }
+            assert_eq!(s, plain, "{n} long: the sum itself is exact");
+            close(&got, &want, "add_rms");
         }
     }
 

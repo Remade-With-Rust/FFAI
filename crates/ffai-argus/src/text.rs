@@ -256,14 +256,11 @@ impl candle_core::CustomOp2 for RmsNorm {
             #[allow(unsafe_code)]
             let dst: &mut [f32] =
                 unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<f32>(), n) };
-            let avx2 = crate::siglip::avx2_only();
-            // Consumed only by the x86_64 arm below.
-            #[cfg(not(target_arch = "x86_64"))]
-            let _ = avx2;
+            let fma = crate::kern::have_fma();
             if n < SERIAL_BELOW {
-                dst.chunks_mut(h).zip(x.chunks(h)).for_each(|(o, i)| rms_row_dispatch(avx2, o, i, w, eps));
+                dst.chunks_mut(h).zip(x.chunks(h)).for_each(|(o, i)| rms_row_dispatch(fma, o, i, w, eps));
             } else {
-                dst.par_chunks_mut(h).zip(x.par_chunks(h)).for_each(|(o, i)| rms_row_dispatch(avx2, o, i, w, eps));
+                dst.par_chunks_mut(h).zip(x.par_chunks(h)).for_each(|(o, i)| rms_row_dispatch(fma, o, i, w, eps));
             }
             crate::cost::elementwise(n as u64, 2, 1);
         }
@@ -286,7 +283,7 @@ impl candle_core::CustomOp2 for RmsNorm {
 /// accumulates in a single `f32` too — `candle-nn/src/ops.rs:480`; the f64
 /// here is only the final scale, as before.) Float-close, token-gated.
 #[inline(always)]
-fn rms_row(o: &mut [f32], i: &[f32], w: &[f32], eps: f64) {
+pub(crate) fn rms_row(o: &mut [f32], i: &[f32], w: &[f32], eps: f64) {
     const L: usize = 8;
     let mut acc = [0f32; L];
     let mut it = i.chunks_exact(L);
@@ -305,30 +302,20 @@ fn rms_row(o: &mut [f32], i: &[f32], w: &[f32], eps: f64) {
     }
 }
 
-/// [`rms_row`] compiled for AVX2 (no `fma`): byte-identical, eight lanes.
-///
-/// # Safety
-/// The caller must have verified AVX2.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[allow(unsafe_code)]
-unsafe fn rms_row_avx2(o: &mut [f32], i: &[f32], w: &[f32], eps: f64) {
-    rms_row(o, i, w, eps);
-}
-
-/// [`rms_row`] through its AVX2 twin when `avx2` (from `avx2_only`) says so.
+/// [`rms_row`], or its AVX2 and FMA twin where `fma` (from
+/// [`crate::kern::have_fma`]) says so.
 #[inline(always)]
-fn rms_row_dispatch(avx2: bool, o: &mut [f32], i: &[f32], w: &[f32], eps: f64) {
+fn rms_row_dispatch(fma: bool, o: &mut [f32], i: &[f32], w: &[f32], eps: f64) {
     #[cfg(target_arch = "x86_64")]
-    if avx2 {
-        // SAFETY: `avx2` came from `crate::siglip::avx2_only()`.
+    if fma {
+        // SAFETY: probed by the caller; the kernel checks the lengths.
         #[allow(unsafe_code)]
         unsafe {
-            rms_row_avx2(o, i, w, eps);
+            crate::rows::rms(o, i, w, eps);
         }
         return;
     }
-    let _ = avx2;
+    let _ = fma;
     rms_row(o, i, w, eps);
 }
 
@@ -595,7 +582,7 @@ impl candle_core::InplaceOp1 for CausalExpInplace {
 /// follows read the whole of it straight back. Here each row of the sum is
 /// formed and normalised while it is still in L1. Output is one `2 n` buffer
 /// shaped `(2, ..shape)`: index 0 the sum, index 1 its normalised rows.
-/// Byte-identical: the sum is the in-place add's `y + x`, the norm is [`rms_row`].
+/// The sum is the in-place add's `y + x` to the bit, the norm is [`rms_row`]'s.
 struct AddRmsOp {
     w: std::sync::Arc<[f32]>,
     eps: f64,
@@ -627,10 +614,10 @@ impl candle_core::CustomOp2 for AddRmsOp {
         }
         let n = a.len();
         let (w, eps) = (&self.w[..], self.eps);
-        let avx2 = crate::siglip::avx2_only();
+        let fma = crate::kern::have_fma();
         // Consumed only by the x86_64 arm below.
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = avx2;
+        let _ = fma;
         let mut out: Vec<f32> = Vec::with_capacity(2 * n);
         {
             let spare = out.spare_capacity_mut();
@@ -643,11 +630,11 @@ impl candle_core::CustomOp2 for AddRmsOp {
             let (sum, normed) = dst.split_at_mut(n);
             let row = |(((s, o), x), y): crate::siglip::RowPair<'_>| {
                 #[cfg(target_arch = "x86_64")]
-                if avx2 {
-                    // SAFETY: `avx2` came from `crate::siglip::avx2_only()`.
+                if fma {
+                    // SAFETY: probed above; the kernel checks the lengths.
                     #[allow(unsafe_code)]
                     unsafe {
-                        add_rms_row_avx2(s, o, x, y, w, eps);
+                        crate::rows::add_rms(s, o, x, y, w, eps);
                     }
                     return;
                 }
@@ -1046,25 +1033,11 @@ impl candle_core::CustomOp3 for DecodeAttn {
 
 /// One row of [`AddRmsOp`]: `s = x + y`, then `o = rms_norm(s)`.
 #[inline(always)]
-fn add_rms_row(s: &mut [f32], o: &mut [f32], x: &[f32], y: &[f32], w: &[f32], eps: f64) {
+pub(crate) fn add_rms_row(s: &mut [f32], o: &mut [f32], x: &[f32], y: &[f32], w: &[f32], eps: f64) {
     for ((s, &x), &y) in s.iter_mut().zip(x).zip(y) {
         *s = x + y;
     }
     rms_row(o, s, w, eps);
-}
-
-/// [`add_rms_row`] compiled for AVX2 (no `fma`): byte-identical. Counted
-/// (vein 8, brick 8c): with only the norm half behind the twin, the fused op
-/// cost 0.35 M per call MORE than the in-place add + `rms_norm`; the add has to be
-/// inside the twin too.
-///
-/// # Safety
-/// The caller must have verified AVX2.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[allow(unsafe_code)]
-unsafe fn add_rms_row_avx2(s: &mut [f32], o: &mut [f32], x: &[f32], y: &[f32], w: &[f32], eps: f64) {
-    add_rms_row(s, o, x, y, w, eps);
 }
 
 /// `silu(gate) * up`, fused into one pass.
