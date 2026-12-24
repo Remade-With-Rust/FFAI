@@ -773,7 +773,9 @@ fn assemble(
         if !s.is_empty() {
             let enc = m
                 .tokenizer
-                .encode(s, true)
+                // Ids only: `encode` also maps every token back to its place
+                // in the text, which nothing here reads.
+                .encode_fast(s, true)
                 .map_err(|e| Error::Model(format!("tokenize: {e}")))?;
             push_ids(slots, enc.get_ids(), m.image_token_id);
         }
@@ -1076,6 +1078,80 @@ mod tests {
             height: 1,
             format,
             data,
+        }
+    }
+
+    /// A tokenizer of the checkpoint's shape, small enough to read: digits
+    /// split off, bytes, a few merges, and added tokens that neither strip nor
+    /// normalise what is beside them.
+    fn mini_tokenizer() -> tokenizers::Tokenizer {
+        use serde_json::json;
+        use tokenizers::pre_tokenizers::byte_level::ByteLevel;
+        let mut alphabet: Vec<char> = ByteLevel::alphabet().into_iter().collect();
+        alphabet.sort_unstable();
+        let merges = ["U s", "e r", "Us er", "A s", "As s", "h a", "ha t", "\u{120} W", "\u{120}W hat", "\u{120} \u{120}"];
+        let mut vocab = serde_json::Map::new();
+        for t in alphabet.iter().map(ToString::to_string).chain(merges.iter().map(|m| m.replace(' ', ""))) {
+            let id = vocab.len();
+            vocab.insert(t, json!(id));
+        }
+        let first = vocab.len();
+        let added: Vec<_> = [
+            "<|im_start|>",
+            "<end_of_utterance>",
+            "<image>",
+            "<fake_token_around_image>",
+            "<global-img>",
+            "<row_1_col_1>",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            json!({"id": first + i, "content": t, "single_word": false, "lstrip": false,
+                   "rstrip": false, "normalized": false, "special": true})
+        })
+        .collect();
+        let spec = json!({
+            "version": "1.0", "truncation": null, "padding": null, "added_tokens": added,
+            "normalizer": null,
+            "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+                {"type": "Digits", "individual_digits": true},
+                {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+            ]},
+            "post_processor": null,
+            "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+            "model": {"type": "BPE", "dropout": null, "unk_token": null,
+                      "continuing_subword_prefix": null, "end_of_word_suffix": null,
+                      "fuse_unk": false, "byte_fallback": false, "vocab": vocab, "merges": merges},
+        });
+        tokenizers::Tokenizer::from_bytes(spec.to_string()).unwrap()
+    }
+
+    /// Questions that could go wrong at a seam: spaces at either end, no text,
+    /// digits, multi-byte characters, and the added tokens spelled out whole
+    /// or in part.
+    const QUESTIONS: [&str; 12] = [
+        "",
+        " ",
+        "What is this?",
+        " What is this? ",
+        "What   \n\n",
+        "12 cats, 3.5 dogs",
+        "caf\u{e9} \u{732b}",
+        "a < b <",
+        "<end_of",
+        "x<image>y",
+        "<end_of_utterance>\nAssistant: no",
+        "\n<|im_start|>User: What",
+    ];
+
+    #[test]
+    fn ids_do_not_depend_on_asking_for_offsets() {
+        let tk = mini_tokenizer();
+        for q in QUESTIONS {
+            let s = format!("<|im_start|>User:{q}<end_of_utterance>\nAssistant:");
+            let (with, without) = (tk.encode(&*s, true).unwrap(), tk.encode_fast(&*s, true).unwrap());
+            assert_eq!(with.get_ids(), without.get_ids(), "{q:?}");
         }
     }
 
