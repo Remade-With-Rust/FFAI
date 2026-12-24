@@ -36,6 +36,17 @@ pub struct Phonemizer {
     collocations: WordMap<(&'static str, &'static str), [&'static str; 2]>,
 }
 
+/// What the tables hold about one word of the sentence. A word is asked about
+/// twice, as the word after another one and as the word whose turn it is, and
+/// looked up once.
+struct Known<'a> {
+    word: &'a str,
+    /// Its forms, if it is a function word.
+    forms: Option<&'a [&'static str; 2]>,
+    /// Its pronunciation. Not looked for where there are forms: they decide.
+    phones: Option<&'a [Phone]>,
+}
+
 impl Phonemizer {
     /// Build from the `cmudict` manifest in a manifest directory (`models/`).
     pub fn from_manifest_dir(dir: &Path) -> Result<Self> {
@@ -74,39 +85,50 @@ impl Phonemizer {
         }
         let mut pieces: Vec<Piece> = Vec::with_capacity(tokens.len());
 
+        enum Item<'a> {
+            Word(Known<'a>),
+            Punct(char),
+        }
+        let items: Vec<Item> = tokens
+            .iter()
+            .map(|t| match t {
+                Token::Word(w) => Item::Word(self.look_up(w)),
+                Token::Punct(c) => Item::Punct(*c),
+            })
+            .collect();
+
         let mut i = 0;
-        while i < tokens.len() {
-            match &tokens[i] {
-                Token::Punct(c) => {
+        while i < items.len() {
+            match &items[i] {
+                Item::Punct(c) => {
                     pieces.push(Piece::Punct(*c));
                     i += 1;
                 }
-                Token::Word(w) => {
+                Item::Word(known) => {
+                    let w = known.word;
                     // The word AFTER a candidate pair decides before-vowel
                     // variants for both collocations and function words.
-                    let next_word = |from: usize| -> Option<&str> {
-                        tokens[from..].iter().find_map(|t| match t {
-                            Token::Word(w) => Some(w.as_str()),
-                            Token::Punct(_) => None,
+                    let next_word = |from: usize| -> Option<&Known> {
+                        items[from..].iter().find_map(|t| match t {
+                            Item::Word(known) => Some(known),
+                            Item::Punct(_) => None,
                         })
                     };
 
                     // Collocation glue: `on the`, `was a`, ... fuse into one
                     // token with espeak's own internal sandhi.
-                    if let Some(Token::Word(w2)) = tokens.get(i + 1)
-                        && let Some(forms) = self.collocations.get(&(w.as_str(), w2.as_str()))
+                    if let Some(Item::Word(second)) = items.get(i + 1)
+                        && let Some(forms) = self.collocations.get(&(w, second.word))
                     {
-                        let vowel_next =
-                            next_word(i + 2).is_some_and(|w| self.starts_with_vowel_sound(w));
+                        let vowel_next = next_word(i + 2).is_some_and(Known::starts_with_vowel);
                         pieces.push(Piece::Word(forms[usize::from(vowel_next)].to_string()));
                         i += 2;
                         continue;
                     }
 
                     let is_last_word = next_word(i + 1).is_none();
-                    let vowel_next =
-                        next_word(i + 1).is_some_and(|w| self.starts_with_vowel_sound(w));
-                    let mut ipa = self.word_ipa(w, vowel_next)?;
+                    let vowel_next = next_word(i + 1).is_some_and(Known::starts_with_vowel);
+                    let mut ipa = self.word_ipa(known, vowel_next)?;
                     // Linking sounds before a vowel-initial word: ɚ surfaces
                     // its r (`buyer at` → bˈaɪɚɹ æ...), happY-final i grows
                     // a glide (`whiskey is` → wˈɪskiʲ ɪz).
@@ -119,7 +141,7 @@ impl Phonemizer {
                     // glide-always rule).
                     if vowel_next
                         && (ipa.ends_with('i') || ipa.ends_with("iː"))
-                        && next_word(i + 1) != Some("and")
+                        && next_word(i + 1).is_none_or(|next| next.word != "and")
                     {
                         ipa.push('ʲ');
                     }
@@ -131,7 +153,7 @@ impl Phonemizer {
                         "in", "on", "up", "out", "off", "over", "down", "through", "by", "about",
                         "around",
                     ];
-                    if is_last_word && FINAL_PROMOTED.contains(&w.as_str()) {
+                    if is_last_word && FINAL_PROMOTED.contains(&w) {
                         if let Some(stripped) = ipa.strip_prefix('ˌ') {
                             ipa = format!("ˈ{stripped}");
                         } else if !ipa.contains('ˈ')
@@ -175,38 +197,32 @@ impl Phonemizer {
         Ok(out)
     }
 
+    fn look_up<'a>(&'a self, word: &'a str) -> Known<'a> {
+        let forms = self.function_words.get(word);
+        let phones = match forms {
+            Some(_) => None,
+            None => self.lexicon.lookup(word),
+        };
+        Known {
+            word,
+            forms,
+            phones,
+        }
+    }
+
     /// One word to IPA: function table → `CMUdict` → letter-to-sound fallback.
-    fn word_ipa(&self, word: &str, vowel_next: bool) -> Result<String> {
-        if let Some(forms) = self.function_words.get(word) {
-            let form = forms[usize::from(vowel_next)];
-            if !form.is_empty() {
-                return Ok(form.to_string());
-            }
+    fn word_ipa(&self, known: &Known, vowel_next: bool) -> Result<String> {
+        let word = known.word;
+        if let Some(forms) = known.forms {
+            return Ok(forms[usize::from(vowel_next)].to_string());
         }
         if let Some(ipa) = espeak_lexical_exceptions(word) {
             return Ok(ipa.to_string());
         }
-        if let Some(phones) = self.lexicon.lookup(word) {
+        if let Some(phones) = known.phones {
             return Ok(arpa_to_espeak(word, phones));
         }
         self.letter_to_sound(word)
-    }
-
-    /// Does a word BEGIN with a vowel sound (not letter)? Decides ðə/ðɪʲ,
-    /// tə/tʊ and linking ɹ. Table + lexicon, falling back to orthography.
-    fn starts_with_vowel_sound(&self, word: &str) -> bool {
-        if let Some(forms) = self.function_words.get(word)
-            && !forms[0].is_empty()
-        {
-            return starts_with_ipa_vowel(forms[0]);
-        }
-        if let Some(phones) = self.lexicon.lookup(word) {
-            return phones.first().is_some_and(|p| {
-                // Word-initial Y/W are consonant sounds (`use`, `one`).
-                p.is_vowel()
-            });
-        }
-        matches!(word.chars().next(), Some('a' | 'e' | 'i' | 'o' | 'u'))
     }
 
     /// Letter-to-sound fallback for out-of-lexicon words. Deliberately
@@ -264,6 +280,21 @@ impl Phonemizer {
             i += used;
         }
         Ok(out)
+    }
+}
+
+impl Known<'_> {
+    /// Does the word BEGIN with a vowel sound (not letter)? Decides ðə/ðɪʲ,
+    /// tə/tʊ and linking ɹ. Table + lexicon, falling back to orthography.
+    fn starts_with_vowel(&self) -> bool {
+        if let Some(forms) = self.forms {
+            return starts_with_ipa_vowel(forms[0]);
+        }
+        if let Some(phones) = self.phones {
+            // Word-initial Y/W are consonant sounds (`use`, `one`).
+            return phones.first().is_some_and(Phone::is_vowel);
+        }
+        matches!(self.word.chars().next(), Some('a' | 'e' | 'i' | 'o' | 'u'))
     }
 }
 
@@ -866,6 +897,18 @@ edge EH1 JH\n";
         assert_eq!(p.phonemize("buyer at a sand").unwrap(), "bˈaɪɚɹ æɾə sˈænd");
         // `to` before vowel; `the` standalone before vowel.
         assert_eq!(p.phonemize("to the edge").unwrap(), "tə ðɪʲ ˈɛdʒ");
+    }
+
+    /// The word tables hold no empty form, so a function word never falls
+    /// through to the dictionary, where it is not looked for.
+    #[test]
+    fn a_function_word_always_has_a_form() {
+        let p = phonemizer();
+        assert!(p.function_words.values().flatten().all(|f| !f.is_empty()));
+        let known = p.look_up("here");
+        assert!(known.forms.is_some() && known.phones.is_none());
+        let known = p.look_up("girl");
+        assert!(known.forms.is_none() && known.phones.is_some());
     }
 
     #[test]
