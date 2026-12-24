@@ -132,7 +132,7 @@ pub fn assign_gated_by(
     gate_at: impl Fn(usize, usize) -> f32,
     max_cost: f32,
 ) -> Vec<(usize, usize)> {
-    solve(rank_cost.n, rank_cost.m, |i, j| rank_cost.at(i, j), gate_at, max_cost)
+    solve(rank_cost, gate_at, max_cost)
 }
 
 /// `1 - IoU`, the cost the assignment minimises.
@@ -232,16 +232,30 @@ pub fn assign_gated(
     assign_gated_flat(&CostMat::from_rows(rank_cost), &CostMat::from_rows(gate_cost), max_cost)
 }
 
-/// Jonker-Volgenant on `rows x cols`, reading costs through closures so the
-/// flat matrix, its transpose (when `rows > cols`) and the gate matrix all
-/// share one solver with no copies.
-fn solve(
-    rows: usize,
-    cols: usize,
-    rank_at: impl Fn(usize, usize) -> f32,
-    gate_at: impl Fn(usize, usize) -> f32,
-    max_cost: f32,
-) -> Vec<(usize, usize)> {
+/// The first step of one row's search: the reduced cost `cost - v` of every
+/// column into `minv`, and the smallest with its column (the first on a tie).
+/// `(INFINITY, 0)` when no column has a finite cost. All three run over the
+/// columns; slot 0 of the solver's arrays is not passed.
+#[inline]
+fn first_scan(costs: impl Iterator<Item = f32>, v: &[f32], minv: &mut [f32]) -> (f32, usize) {
+    let (mut delta, mut best) = (f32::INFINITY, 0);
+    for (j, ((c, v), m)) in costs.zip(v).zip(minv).enumerate() {
+        let cur = c - v;
+        // A NaN counts as unreachable, as it does for `cur < minv[j]` below.
+        *m = if cur < f32::INFINITY { cur } else { f32::INFINITY };
+        if *m < delta {
+            delta = *m;
+            best = j + 1;
+        }
+    }
+    (delta, best)
+}
+
+/// Jonker-Volgenant on the flat matrix or, when it has more rows than
+/// columns, on its transpose; the gate is read through a closure. One solver
+/// and no copies.
+fn solve(rank_cost: &CostMat, gate_at: impl Fn(usize, usize) -> f32, max_cost: f32) -> Vec<(usize, usize)> {
+    let (rows, cols) = (rank_cost.n, rank_cost.m);
     if rows == 0 || cols == 0 {
         return Vec::new();
     }
@@ -250,7 +264,7 @@ fn solve(
     // swapping the indices, swap the pairs back.
     let swapped = rows > cols;
     let (n, m) = if swapped { (cols, rows) } else { (rows, cols) };
-    let rank = |i: usize, j: usize| if swapped { rank_at(j, i) } else { rank_at(i, j) };
+    let rank = |i: usize, j: usize| if swapped { rank_cost.at(j, i) } else { rank_cost.at(i, j) };
     let gate = |i: usize, j: usize| if swapped { gate_at(j, i) } else { gate_at(i, j) };
     const INF: f32 = f32::INFINITY;
 
@@ -269,10 +283,32 @@ fn solve(
     let mut used = vec![false; m + 1];
 
     for i in 1..=n {
+        // The first step of a row starts from nothing: no column is used, no
+        // `minv` is set and `u[i]` is still zero, so it is a plain scan. When
+        // it lands on a free column, which is the usual case for boxes that
+        // do not compete, the row is done and no scratch is touched.
+        let (delta, j1) = if swapped {
+            first_scan(rank_cost.d[i - 1..].iter().step_by(cols).copied(), &v[1..], &mut minv[1..])
+        } else {
+            first_scan(rank_cost.d[(i - 1) * cols..i * cols].iter().copied(), &v[1..], &mut minv[1..])
+        };
+        if !delta.is_finite() {
+            continue;
+        }
+        u[i] += delta;
+        if p[j1] == 0 {
+            p[j1] = i;
+            continue;
+        }
+        // The column is taken: go on from the state that step leaves.
         p[0] = i;
-        let mut j0 = 0usize;
-        minv.fill(INF);
+        way.fill(0);
         used.fill(false);
+        used[0] = true;
+        for c in &mut minv[1..] {
+            *c -= delta;
+        }
+        let mut j0 = j1;
         loop {
             used[j0] = true;
             let i0 = p[j0];
@@ -394,6 +430,124 @@ mod tests {
             forbid_cross_class_flat(&mut gate, &tc, &dc);
             let cell = |i: usize, j: usize| if tc[i] == dc[j] { 1.0 - iou(t[i], d[j]) } else { FORBIDDEN };
             assert_eq!(assign_gated_by(&rank, cell, 0.8), assign_gated_flat(&rank, &gate, 0.8), "{t:?} {d:?}");
+        }
+    }
+
+    /// `solve` with every row's search written as one loop: the form the first
+    /// step was taken out of, kept as its oracle.
+    fn solve_in_one_loop(
+        rows: usize,
+        cols: usize,
+        rank_at: impl Fn(usize, usize) -> f32,
+        gate_at: impl Fn(usize, usize) -> f32,
+        max_cost: f32,
+    ) -> Vec<(usize, usize)> {
+        if rows == 0 || cols == 0 {
+            return Vec::new();
+        }
+        // The formulation below REQUIRES rows <= cols (see the module doc and
+        // `rectangular_more_tracks_than_detections`): solve the transpose by
+        // swapping the indices, swap the pairs back.
+        let swapped = rows > cols;
+        let (n, m) = if swapped { (cols, rows) } else { (rows, cols) };
+        let rank = |i: usize, j: usize| if swapped { rank_at(j, i) } else { rank_at(i, j) };
+        let gate = |i: usize, j: usize| if swapped { gate_at(j, i) } else { gate_at(i, j) };
+        const INF: f32 = f32::INFINITY;
+
+        // u/v are dual potentials, p maps column -> assigned row (1-indexed via the
+        // usual sentinel-row trick), way is the augmenting path predecessor.
+        let mut u = vec![0.0f32; n + 1];
+        let mut v = vec![0.0f32; m + 1];
+        let mut p = vec![0usize; m + 1];
+        let mut way = vec![0usize; m + 1];
+        let mut minv = vec![INF; m + 1];
+        let mut used = vec![false; m + 1];
+
+        for i in 1..=n {
+            p[0] = i;
+            let mut j0 = 0usize;
+            minv.fill(INF);
+            used.fill(false);
+            loop {
+                used[j0] = true;
+                let i0 = p[j0];
+                let mut delta = INF;
+                let mut j1 = 0usize;
+                for j in 1..=m {
+                    if used[j] {
+                        continue;
+                    }
+                    let cur = rank(i0 - 1, j - 1) - u[i0] - v[j];
+                    if cur < minv[j] {
+                        minv[j] = cur;
+                        way[j] = j0;
+                    }
+                    if minv[j] < delta {
+                        delta = minv[j];
+                        j1 = j;
+                    }
+                }
+                if !delta.is_finite() {
+                    break;
+                }
+                for j in 0..=m {
+                    if used[j] {
+                        u[p[j]] += delta;
+                        v[j] -= delta;
+                    } else {
+                        minv[j] -= delta;
+                    }
+                }
+                j0 = j1;
+                if p[j0] == 0 {
+                    break;
+                }
+            }
+            // Walk the augmenting path back, flipping assignments.
+            loop {
+                let j1 = way[j0];
+                p[j0] = p[j1];
+                j0 = j1;
+                if j0 == 0 {
+                    break;
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        for j in 1..=m {
+            let i = p[j];
+            if i >= 1 && i <= n && gate(i - 1, j - 1) <= max_cost {
+                out.push(if swapped { (j - 1, i - 1) } else { (i - 1, j - 1) });
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// Free columns, contested ones, ties, forbidden and non-finite costs, on
+    /// either side of the transpose: the same pairs as the one-loop form.
+    #[test]
+    fn first_step_taken_out_matches_the_one_loop_form() {
+        let mut r = Lcg(11);
+        for round in 0..4000u32 {
+            let (n, m) = (r.below(10) as usize, r.below(10) as usize);
+            let d: Vec<f32> = (0..n * m)
+                .map(|_| match r.below(24) {
+                    0 | 1 => FORBIDDEN,
+                    2 if round % 4 == 1 => f32::INFINITY,
+                    3 if round % 4 == 1 => f32::NAN,
+                    4 if round % 8 == 1 => f32::NEG_INFINITY,
+                    // Few distinct values, so ties and contested columns.
+                    _ if round % 2 == 0 => r.below(5) as f32 / 4.0,
+                    _ => r.below(1 << 20) as f32 / (1 << 20) as f32,
+                })
+                .collect();
+            let cost = CostMat { n, m, d };
+            for max_cost in [0.8, f32::INFINITY] {
+                let at = |i: usize, j: usize| cost.at(i, j);
+                assert_eq!(solve(&cost, at, max_cost), solve_in_one_loop(n, m, at, at, max_cost), "{cost:?}");
+            }
         }
     }
 
