@@ -2048,3 +2048,62 @@ pub(super) unsafe fn rope_avx2(x: &mut [f32], cos: &[f32], sin: &[f32]) {
         hi[i] = x0 * sin[i] + x1 * cos[i];
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// The head's `int8` copy.
+
+/// The whole eights of [`super::row_codes`]; returns how many elements that is.
+///
+/// Where the product is exact in `f64` it is fused with its add, which then rounds once, as the
+/// oracle's does: `s k` has 24 + 7 bits, `v²` 48 and `k²` 14. `e²` may not be exact, so it is
+/// multiplied, then added.
+///
+/// # Safety
+/// AVX2 + FMA; `q.len() == w.len()`.
+#[target_feature(enable = "avx2,fma")]
+pub(super) unsafe fn row_codes_avx2(
+    w: &[f32],
+    s: f32,
+    q: &mut [i8],
+    sums: &mut [[f64; 8]; 3],
+) -> usize {
+    let (sv, sd) = (_mm256_set1_ps(s), _mm256_set1_pd(f64::from(s)));
+    let round = _mm256_set1_ps(num::ROUND);
+    // Each 32-bit lane's low byte to the front of its half, then the two halves' together.
+    let bytes = _mm256_set1_epi32(0x0c08_0400);
+    let halves = _mm256_setr_epi32(0, 4, 0, 4, 0, 4, 0, 4);
+    let zero = _mm256_setzero_pd();
+    let (mut e2, mut w2, mut q2) = ([zero; 2], [zero; 2], [zero; 2]);
+    let n = w.len() / 8;
+    for i in 0..n {
+        // SAFETY: elements `8i..8i + 8` of both slices, `i < n`.
+        let v = unsafe { _mm256_loadu_ps(w.as_ptr().add(8 * i)) };
+        let m = _mm256_add_ps(_mm256_div_ps(v, sv), round);
+        let k = _mm256_sub_ps(m, round);
+        let c = _mm256_shuffle_epi8(_mm256_castps_si256(m), bytes);
+        let c = _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(c, halves));
+        // SAFETY: as above, 8 bytes.
+        unsafe { _mm_storel_epi64(q.as_mut_ptr().add(8 * i).cast(), c) };
+        let wide = |x| {
+            [
+                _mm256_cvtps_pd(_mm256_castps256_ps128(x)),
+                _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(x)),
+            ]
+        };
+        let (v, k) = (wide(v), wide(k));
+        for h in 0..2 {
+            let e = _mm256_fnmadd_pd(sd, k[h], v[h]);
+            e2[h] = _mm256_add_pd(e2[h], _mm256_mul_pd(e, e));
+            w2[h] = _mm256_fmadd_pd(v[h], v[h], w2[h]);
+            q2[h] = _mm256_fmadd_pd(k[h], k[h], q2[h]);
+        }
+    }
+    for (out, v) in sums.iter_mut().zip([e2, w2, q2]) {
+        // SAFETY: `out` is 64 writable bytes, four `f64` for each half.
+        unsafe {
+            _mm256_storeu_pd(out.as_mut_ptr(), v[0]);
+            _mm256_storeu_pd(out.as_mut_ptr().add(4), v[1]);
+        }
+    }
+    8 * n
+}

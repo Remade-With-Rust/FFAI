@@ -787,3 +787,50 @@ fn an_unsupported_tier_cannot_be_named() {
     #[cfg(not(target_arch = "x86_64"))]
     assert_eq!(Isa::named("avx2"), None);
 }
+
+#[test]
+fn row_codes_match_the_oracle() {
+    let mut rng = Rng(47);
+    for n in (0..=40).chain([255, 256, 2560]) {
+        for case in 0..4 {
+            // Weights as a head's: widened halves, the largest of which gives the scale.
+            let mut w: Vec<f32> = match case {
+                0 => (0..n)
+                    .map(|_| half::f16::from_f32(rng.f32(1.5)).to_f32())
+                    .collect(),
+                // Every half there is, subnormals and signed zeros too.
+                1 => rng
+                    .halves(n)
+                    .iter()
+                    .map(|&h| half::f16::from_bits(h).to_f32())
+                    .collect(),
+                // Ties of the rounding, and the ends.
+                2 => (0..n)
+                    .map(|i| ((i * 37) % 255) as f32 * 0.5 - 63.5)
+                    .collect(),
+                _ => (0..n).map(|_| rng.f32(3.0)).collect(),
+            };
+            if case == 2 && n > 0 {
+                w[n / 2] = -127.0;
+            }
+            let most = w.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let s = if most > 0.0 { most / 127.0 } else { 1.0 };
+            let mut want = (vec![9i8; n], [[0f64; 8]; 3]);
+            row_codes_scalar(&w, s, &mut want.0, &mut want.1);
+            for (&c, &v) in want.0.iter().zip(&w) {
+                assert_eq!(f32::from(c), (v / s).round_ties_even());
+            }
+            for isa in simd_tiers() {
+                let mut q = vec![9i8; n];
+                let sums = row_codes(isa, &w, s, &mut q);
+                assert_eq!(q, want.0, "{} {n} case {case}", isa.name());
+                assert_eq!(
+                    sums.map(|l| l.map(f64::to_bits)),
+                    want.1.map(|l| l.map(f64::to_bits)),
+                    "{} {n} case {case}",
+                    isa.name()
+                );
+            }
+        }
+    }
+}

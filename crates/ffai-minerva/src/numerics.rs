@@ -30,6 +30,10 @@ pub const LANES: usize = 16;
 /// Lanes in the canonical `f64` sum.
 pub const F64_LANES: usize = 4;
 
+/// `1.5 * 2^23`: adding then subtracting it rounds an `f32` below `2^22` to an integer, ties even
+/// (`round_ties_even` is a libm call on a target without SSE4.1).
+pub(crate) const ROUND: f32 = 12_582_912.0;
+
 /// Every `f16` bit pattern's `f32` value (exact): one 256 KB table, built once.
 #[must_use]
 pub fn f16_table() -> &'static [f32] {

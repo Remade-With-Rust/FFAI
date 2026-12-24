@@ -13,6 +13,7 @@
 //! | [`rms_norm`] | [`num::rms_norm`] | bits |
 //! | [`softmax`] | [`num::softmax`] | bits |
 //! | [`f16_bytes_to_f32`], [`f32_to_f16`], [`round_f16_slice`] | `half` | bits (exhaustive) |
+//! | [`row_codes`] (the head's `int8` copy) | [`row_codes_scalar`] | bits |
 //! | [`finish_tokens`] (prefill) | `rusty_ternary::kernel::finish` | bits |
 //! | [`finish_rows`], [`relu2_mul`], [`add_assign`], [`rope_neox`] | [`num`]'s elementwise fns | bits |
 //!
@@ -1025,6 +1026,53 @@ pub fn finish_rows(isa: Isa, sum: &[i32], act_scale: f32, weight_scale: f32, out
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         Tier::Simd128 => unsafe { wasm::finish(sum, act_scale, weight_scale, out) },
         _ => num::finish_rows(sum, act_scale, weight_scale, out),
+    }
+}
+
+/// The `int8` codes `q[i] = round(w[i] / s)` of a row, and in eight lanes (element `i` in lane
+/// `i % 8`) the sums of `(w - s q)²`, `w²` and `q²`. The codes are `round`'s low byte: right for
+/// `|w[i] / s| < 127.5`.
+///
+/// # Panics
+/// When `q` is not as long as `w`.
+pub fn row_codes(isa: Isa, w: &[f32], s: f32, q: &mut [i8]) -> [[f64; 8]; 3] {
+    assert_eq!(w.len(), q.len());
+    census::add(Kernel::Elementwise, isa, w.len());
+    let mut sums = [[0f64; 8]; 3];
+    let done = match isa.0 {
+        // SAFETY: tier detected (it includes FMA); the lengths are asserted equal.
+        #[cfg(target_arch = "x86_64")]
+        Tier::Avx2 | Tier::Avx2Vnni => unsafe { x86::row_codes_avx2(w, s, q, &mut sums) },
+        _ => 0,
+    };
+    row_codes_scalar(&w[done..], s, &mut q[done..], &mut sums);
+    sums
+}
+
+/// The oracle of [`row_codes`], adding to `sums`. In fixed lanes, so it vectorises on every target
+/// (a strict-order fold cannot).
+pub fn row_codes_scalar(w: &[f32], s: f32, q: &mut [i8], sums: &mut [[f64; 8]; 3]) {
+    let [e8, w8, q8] = sums;
+    let mut lane = |q: &mut i8, v: f32, l: usize| {
+        let m = v / s + num::ROUND;
+        // The low byte of the rounded sum's mantissa is the code.
+        *q = m.to_bits().to_le_bytes()[0].cast_signed();
+        let k = f64::from(m - num::ROUND);
+        let v = f64::from(v);
+        let e = v - f64::from(s) * k;
+        e8[l] += e * e;
+        w8[l] += v * v;
+        q8[l] += k * k;
+    };
+    let (wc, wt) = w.as_chunks::<8>();
+    let (qc, qt) = q.as_chunks_mut::<8>();
+    for (q, c) in qc.iter_mut().zip(wc) {
+        for (l, (q, &v)) in q.iter_mut().zip(c).enumerate() {
+            lane(q, v, l);
+        }
+    }
+    for (l, (q, &v)) in qt.iter_mut().zip(wt).enumerate() {
+        lane(q, v, l);
     }
 }
 

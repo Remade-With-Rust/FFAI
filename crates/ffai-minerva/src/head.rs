@@ -50,11 +50,8 @@ use crate::simd::{self, Isa};
 /// Vocabulary rows a thread screens at a time.
 const CHUNK: usize = 256;
 
-/// Lanes of the quantiser's folds.
+/// Lanes of a chunk's maximum.
 const W: usize = 8;
-
-/// `1.5 * 2^23`: adding then subtracting it rounds an `f32` below `2^22` to an integer, ties even.
-const MAGIC: f32 = 12_582_912.0;
 
 /// `x` (non-negative) as the smallest `f32` not below it.
 fn round_up(x: f64) -> f32 {
@@ -352,37 +349,9 @@ fn quantise_row(isa: Isa, bytes: &[u8], w: &mut [f32], qr: &mut [i8]) -> (f32, f
         return (0.0, 0.0, 0.0);
     }
     simd::f16_bytes_to_f32(isa, bytes, w);
-    // Fixed-width lanes, so the folds vectorise on every target (a strict-order fold cannot). The
-    // norms' summation order is not part of the bound: its 1e-4 slack covers any.
-    let (wc, wt) = w.as_chunks::<W>();
-    let (mut e8, mut w8, mut q8) = ([0f64; W], [0f64; W], [0f64; W]);
-    let mut lane = |q: &mut i8, v: f32, l: usize| {
-        // Round to nearest, ties to even, by the magic number (`round_ties_even` is a libm call
-        // on a target without SSE4.1); `|v / sc| <= 127.00001`.
-        // Its low mantissa byte is the code.
-        let m = v / sc + MAGIC;
-        *q = m.to_bits().to_le_bytes()[0].cast_signed();
-        let k = f64::from(m - MAGIC);
-        let v = f64::from(v);
-        let e = v - f64::from(sc) * k;
-        e8[l] += e * e;
-        w8[l] += v * v;
-        q8[l] += k * k;
-    };
-    let (qc, qt) = qr.as_chunks_mut::<W>();
-    for (q, c) in qc.iter_mut().zip(wc) {
-        for (l, (q, &v)) in q.iter_mut().zip(c).enumerate() {
-            lane(q, v, l);
-        }
-    }
-    for (l, (q, &v)) in qt.iter_mut().zip(wt).enumerate() {
-        lane(q, v, l);
-    }
-    let (e2, w2, q2) = (
-        e8.iter().sum::<f64>(),
-        w8.iter().sum::<f64>(),
-        q8.iter().sum::<f64>(),
-    );
+    // `|v / sc| <= 127.00001`. The norms' summation order is not part of the bound: its 1e-4
+    // slack covers any.
+    let [e2, w2, q2] = simd::row_codes(isa, w, sc, qr).map(|lanes| lanes.iter().sum::<f64>());
     let sq = f64::from(sc) * q2.sqrt();
     (
         sc,
