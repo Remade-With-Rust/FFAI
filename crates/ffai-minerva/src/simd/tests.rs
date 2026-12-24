@@ -664,6 +664,35 @@ fn elementwise_twins_match_the_oracles() {
 }
 
 #[test]
+fn codes_valid_finds_a_3_wherever_it_lies() {
+    let mut rng = Rng(83);
+    // Every byte of codes 0, 1 and 2.
+    let good: Vec<u8> = (0u8..=255)
+        .filter(|b| (0..4).all(|s| b >> (2 * s) & 3 != 3))
+        .collect();
+    assert_eq!(good.len(), 81);
+    for len in [0usize, 1, 7, 8, 31, 32, 127, 128, 129, 300, 640] {
+        let mut c: Vec<u8> = (0..len)
+            .map(|_| good[rng.next() as usize % good.len()])
+            .collect();
+        let twos = vec![0b1010_1010u8; len];
+        for isa in simd_tiers() {
+            assert!(codes_valid(isa, &c), "{} len {len}", isa.name());
+            assert!(codes_valid(isa, &twos), "{} twos {len}", isa.name());
+            for i in 0..len {
+                for s in 0..4 {
+                    let was = c[i];
+                    c[i] = was | 3 << (2 * s);
+                    assert!(!codes_valid(isa, &c), "{} {len}: {i}.{s}", isa.name());
+                    assert!(rusty_ternary::i2s::check_codes(&c).is_err());
+                    c[i] = was;
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn the_census_counts_the_tier_that_ran() {
     census::enable(true);
     census::reset();

@@ -4,6 +4,7 @@
 //! |---|---|---|
 //! | [`ternary_gemv`] | `rusty_ternary::kernel::gemv_codes` | `assert_eq!` (integers) |
 //! | [`ternary_gemm`] (prefill) | `rusty_ternary::kernel::gemm_codes` | `assert_eq!` |
+//! | [`codes_valid`] (at load) | `rusty_ternary::i2s::check_codes` | `assert_eq!` |
 //! | [`i8f_matvec`] (the float head screen) | [`i8f_matvec_scalar`] | bits |
 //! | [`i8i16_matvec`] (head screen) | [`i8i16_matvec_scalar`] | `assert_eq!` |
 //! | [`f16_matvec_bytes`], [`f16_matvec_strided`] | [`num::dot16_f16_bytes`], [`num::dot16_f16`] | bits |
@@ -340,6 +341,19 @@ pub fn ternary_gemv(isa: Isa, codes: &[u8], a: &[i8], a_sum: i32, y: &mut [i32])
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         Tier::Simd128 => unsafe { wasm::gemv(codes, a, a_sum, y) },
         _ => rusty_ternary::kernel::gemv_codes(codes, cols, a, y).expect("shapes asserted"),
+    }
+}
+
+/// Whether every 2-bit code in `codes` is a weight (0, 1 or 2): what the loader asks of each
+/// ternary matrix once, so that every kernel may take it as given. Tiers without a twin (SSSE3,
+/// NEON, wasm) run the oracle's word-at-a-time fold.
+#[must_use]
+pub fn codes_valid(isa: Isa, codes: &[u8]) -> bool {
+    match isa.0 {
+        // SAFETY: tier detected; any length is good.
+        #[cfg(target_arch = "x86_64")]
+        Tier::Avx2 | Tier::Avx2Vnni => unsafe { x86::codes_valid_avx2(codes) },
+        _ => rusty_ternary::i2s::check_codes(codes).is_ok(),
     }
 }
 

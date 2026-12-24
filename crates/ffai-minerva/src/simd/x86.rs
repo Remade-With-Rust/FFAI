@@ -1560,6 +1560,32 @@ pub(super) unsafe fn h2f_ssse3(src: &[u8], dst: &mut [f32]) {
     }
 }
 
+/// Whether no 2-bit code in `codes` is 3 (both its bits set): `c & c >> 1` leaves that at each
+/// code's low bit; the shift's strays from the byte above land on high bits, masked off once at
+/// the end. Four vectors a trip, no exit inside: a loaded model's codes are nearly always good.
+///
+/// # Safety
+/// AVX2.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn codes_valid_avx2(codes: &[u8]) -> bool {
+    let (chunks, tail) = codes.as_chunks::<128>();
+    let mut bad = _mm256_setzero_si256();
+    for c in chunks {
+        let pairs = |i: usize| {
+            // SAFETY: bytes `32i..32i+32` of a 128-byte chunk, `i < 4`.
+            let v = unsafe { _mm256_loadu_si256(c.as_ptr().add(32 * i).cast()) };
+            _mm256_and_si256(v, _mm256_srli_epi16::<1>(v))
+        };
+        let (a, b) = (
+            _mm256_or_si256(pairs(0), pairs(1)),
+            _mm256_or_si256(pairs(2), pairs(3)),
+        );
+        bad = _mm256_or_si256(bad, _mm256_or_si256(a, b));
+    }
+    _mm256_testz_si256(bad, _mm256_set1_epi8(0x55)) == 1
+        && rusty_ternary::i2s::check_codes(tail).is_ok()
+}
+
 /// # Safety
 /// AVX2 + F16C; `src.len() == 2 * dst.len()`.
 #[target_feature(enable = "avx2,f16c")]

@@ -411,6 +411,7 @@ impl Model {
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect())
         };
+        let isa = crate::simd::Isa::from_env();
         let ternary = |name: &str, rows: usize, cols: usize| -> Result<Ternary, LoadError> {
             let t = tensor(name)?;
             if t.ty != TYPE_I2_S
@@ -435,11 +436,11 @@ impl Model {
             }
             // Code 3 is not a weight (no writer emits it). Refused here, once, so every kernel
             // may take `code <= 2` as given, and a corrupt file fails instead of reading 2a.
-            i2s::check_codes(&b[..rows * cols / 4]).map_err(|_| {
-                bad(format!(
+            if !crate::simd::codes_valid(isa, &b[..rows * cols / 4]) {
+                return Err(bad(format!(
                     "`{name}`: holds code 3, which is not an I2_S weight"
-                ))
-            })?;
+                )));
+            }
             Ok(Ternary {
                 codes: offset_in(bytes, b),
                 rows,
