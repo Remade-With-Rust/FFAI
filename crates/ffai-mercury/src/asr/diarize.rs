@@ -369,7 +369,8 @@ fn merge_closest(
                 let (nd, nb) = nearest[x];
                 if nb == i || nb == j {
                     nearest[x] = nearest_in(&avg, x, later);
-                } else if d < nd || (d == nd && i < nb) {
+                } else if d < nd || (d <= nd && i < nb) {
+                    // The second arm is a tie: the earlier cluster wins it.
                     nearest[x] = (d, i);
                 }
             } else if x == i {
