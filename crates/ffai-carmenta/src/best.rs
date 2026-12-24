@@ -42,6 +42,32 @@ pub fn of_row(row: &[f32]) -> (usize, f32) {
     of_row_scalar(row)
 }
 
+/// Whether `top`, the largest value of `row`, is there once and everything
+/// else is at least `margin` below it. False when the row holds a NaN, or when
+/// `top` is infinite.
+pub fn stands_clear(row: &[f32], top: f32, margin: f32) -> bool {
+    /// How many are NOT at or below the floor: counted that way round, a NaN
+    /// is one of them.
+    #[inline(always)]
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    fn above(row: &[f32], floor: f32) -> u32 {
+        row.iter().fold(0, |n, x| n + u32::from(!(*x <= floor)))
+    }
+    /// The same loop compiled for eight lanes.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn above_avx2(row: &[f32], floor: f32) -> u32 {
+        above(row, floor)
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was just detected.
+        #[allow(unsafe_code)]
+        return unsafe { above_avx2(row, top - margin) } == 1;
+    }
+    above(row, top - margin) == 1
+}
+
 /// Candle's two folds in one, and the oracle of the lanes. aarch64 and wasm32
 /// run it.
 fn of_row_scalar(row: &[f32]) -> (usize, f32) {
@@ -121,6 +147,25 @@ mod tests {
             (0..n).map(|i| if i % 2 == 0 { -0.0 } else { 0.0 }).collect(),
             vec![f32::NEG_INFINITY; n],
         ]
+    }
+
+    #[test]
+    fn a_top_that_stands_clear() {
+        for n in [1usize, 7, 8, 40, 1001] {
+            let mut row: Vec<f32> = (0..n).map(|i| -(i as f32) - 1.0).collect();
+            let at = n / 2;
+            row[at] = 3.0;
+            assert!(stands_clear(&row, 3.0, 1e-3), "{n}");
+            for (other, clear) in [(3.0, false), (2.9995, false), (2.99, true), (f32::NAN, false)] {
+                if n > 1 {
+                    let mut row = row.clone();
+                    row[(at + 1) % n] = other;
+                    assert_eq!(stands_clear(&row, 3.0, 1e-3), clear, "{n}, {other}");
+                }
+            }
+            row[at] = f32::INFINITY;
+            assert!(!stands_clear(&row, f32::INFINITY, 1e-3), "{n}");
+        }
     }
 
     #[test]

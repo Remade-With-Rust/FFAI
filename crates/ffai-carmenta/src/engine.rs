@@ -1208,10 +1208,12 @@ impl OcrEngine for CraftCrnn {
                             Ok(c) => c,
                             Err(_) => return Ok(None),
                         };
-                        let probs = crate::profile::timed(|p| &p.rec_fwd, || svtr.forward(&crop))
+                        // Logits, not probabilities: the decoder takes the
+                        // softmax of the steps it keeps.
+                        let logits = crate::profile::timed(|p| &p.rec_fwd, || svtr.logits(&crop))
                             .map_err(image::candle_err)?;
                         let (mut text, conf, emits, steps) = crate::profile::timed(|p| &p.decode, || {
-                            crate::svtr::ctc_greedy_emits(&probs, charset, mask.as_deref())
+                            crate::svtr::ctc_greedy_logits(&logits, charset, mask.as_deref())
                         })
                         .map_err(image::candle_err)?;
                         // SVTR's multilingual charset can put a full-width

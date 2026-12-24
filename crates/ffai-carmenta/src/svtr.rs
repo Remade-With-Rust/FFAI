@@ -206,14 +206,18 @@ impl candle_core::InplaceOp1 for SoftmaxRows {
         let n = l.shape().dims().last().copied().unwrap_or(1).max(1);
         let kernels = ffai_core::fastmath::row_kernels();
         for row in data[o0..o1].chunks_exact_mut(n) {
-            let max = (kernels.max)(row);
-            // `max` is the row's own, which is this kernel's precondition.
-            let sum = (kernels.exp_sub_rowmax_sum)(row, max);
-            for v in row {
-                *v /= sum;
-            }
+            softmax_row(row, &kernels);
         }
         Ok(())
+    }
+}
+
+fn softmax_row(row: &mut [f32], kernels: &ffai_core::fastmath::RowKernels) {
+    let max = (kernels.max)(row);
+    // `max` is the row's own, which is this kernel's precondition.
+    let sum = (kernels.exp_sub_rowmax_sum)(row, max);
+    for v in row {
+        *v /= sum;
     }
 }
 
@@ -674,6 +678,15 @@ impl Svtr {
 
     /// (1, 3, 48, W) normalised to [-1, 1] -> (1, T, n_class) probabilities.
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let y = self.logits(x)?;
+        // `logits` ends in a broadcast add, which allocates: nobody else can
+        // see what this overwrites.
+        crate::profile::timed(|p| &p.rec_head, || softmax_rows(y))
+    }
+
+    /// [`Self::forward`] without its softmax, for [`ctc_greedy_logits`], which
+    /// needs the probabilities of a few steps only.
+    pub fn logits(&self, x: &Tensor) -> Result<Tensor> {
         let g = self.graph()?;
         // Three stages on the profile's `rec_*` rows, so `FFAI_PROFILE=1`
         // says WHERE a recognizer forward goes rather than one opaque number.
@@ -734,11 +747,8 @@ impl Svtr {
         let hd = swish(&Self::conv_bn(&hd, &g.head[1])?)?;
         let hd = swish(&Self::conv_bn(&hd, &g.head[2])?)?;
         let x = hd.squeeze(2)?.transpose(1, 2)?.contiguous()?;
-        let y = Self::linear(&x, &g.classes)?;
         let _ = self.n_class;
-        // `linear` ends in a broadcast add, which allocates: nobody else can
-        // see the logits this overwrites.
-        softmax_rows(y)
+        Self::linear(&x, &g.classes)
     }
 }
 
@@ -956,22 +966,102 @@ pub fn ctc_greedy_emits(
                 .unzip()
         }
     };
+    let (text, conf, emits) = collapse(&best, &conf, charset);
+    Ok((text, conf, emits, t))
+}
+
+/// [`ctc_greedy_emits`] straight from [`Svtr::logits`], to the same answer.
+///
+/// The decoder reads a step's probability only where the step emits: a blank
+/// and a repeat of the step before are dropped, and they are most of a line.
+/// The softmax does not reorder a row, so those two are recognised from the
+/// logits, and the row of 18,385 exponentials is computed for the steps that
+/// emit.
+///
+/// "Does not reorder" is exact for the function and not for floats: classes
+/// that nearly tie can round into another order. A step is therefore only
+/// dropped early when its largest logit stands clear of all others by
+/// [`CLEAR`]; any other step, and any with a NaN or an infinity at the top,
+/// goes through the softmax and is decided there. With a mask, or with
+/// `FFAI_SVTR_FUSED=0`, every step does.
+pub fn ctc_greedy_logits(
+    logits: &Tensor,
+    charset: &[String],
+    mask: Option<&[bool]>,
+) -> Result<(String, Option<f32>, Vec<crate::words::Emit>, usize)> {
+    let (_, t, n) = logits.dims3()?;
+    let picked = {
+        let (storage, layout) = logits.storage_and_layout();
+        match (&*storage, layout.contiguous_offsets()) {
+            (candle_core::Storage::Cpu(candle_core::CpuStorage::F32(data)), Some((start, end)))
+                if fused() && mask.is_none() && n > 0 =>
+            {
+                Some(pick_steps(&data[start..end], n))
+            }
+            _ => None,
+        }
+    };
+    let Some((best, conf)) = picked else {
+        // A copy, because `softmax_rows` works in place and the caller's
+        // tensor may be shared.
+        return ctc_greedy_emits(&softmax_rows(logits.copy()?)?, charset, mask);
+    };
+    let (text, conf, emits) = collapse(&best, &conf, charset);
+    Ok((text, conf, emits, t))
+}
+
+/// How far, in logits, the largest class must stand from the others for a step
+/// to be decided without its softmax. The next one's probability is then below
+/// 0.9991 of the largest; the row kernel is good to about 1e-5 of a value.
+const CLEAR: f32 = 1e-3;
+
+/// The class of every step and, for the steps that emit, its probability. A
+/// step that is blank or repeats the one before may carry a NaN there: nothing
+/// reads it.
+fn pick_steps(logits: &[f32], n: usize) -> (Vec<usize>, Vec<f32>) {
+    let kernels = ffai_core::fastmath::row_kernels();
+    let mut scratch: Vec<f32> = Vec::with_capacity(n);
+    let mut prev = usize::MAX;
+    logits
+        .chunks_exact(n)
+        .map(|row| {
+            let (k, top) = crate::best::of_row(row);
+            let step = if (k == 0 || k == prev) && crate::best::stands_clear(row, top, CLEAR) {
+                (k, f32::NAN)
+            } else {
+                scratch.clear();
+                scratch.extend_from_slice(row);
+                softmax_row(&mut scratch, &kernels);
+                crate::best::of_row(&scratch)
+            };
+            prev = step.0;
+            step
+        })
+        .unzip()
+}
+
+/// The CTC collapse: the text, its confidence and the emissions, from each
+/// step's class and its probability. `conf` is read only where a step emits.
+fn collapse(
+    best: &[usize],
+    conf: &[f32],
+    charset: &[String],
+) -> (String, Option<f32>, Vec<crate::words::Emit>) {
     let mut out = String::new();
     let mut kept = Vec::new();
     let mut emits: Vec<crate::words::Emit> = Vec::new();
     let mut prev = usize::MAX;
     // Whether the run `prev` belongs to was pushed as an emission.
     let mut open = false;
-    for i in 0..t {
-        let k = best[i];
+    for (i, (&k, &p)) in best.iter().zip(conf).enumerate() {
         if k != 0 && k != prev {
             open = false;
             if let Some(s) = charset.get(k - 1) {
                 out.push_str(s);
-                emits.push(crate::words::Emit { text: s.clone(), t0: i, t1: i, p: conf[i] });
+                emits.push(crate::words::Emit { text: s.clone(), t0: i, t1: i, p });
                 open = true;
             }
-            kept.push(conf[i]);
+            kept.push(p);
         } else if k != 0
             && open
             && let Some(e) = emits.last_mut()
@@ -980,7 +1070,7 @@ pub fn ctc_greedy_emits(
         }
         prev = k;
     }
-    Ok((out, crate::crnn::line_confidence(&kept), emits, t))
+    (out, crate::crnn::line_confidence(&kept), emits)
 }
 
 /// One emitted run of characters, with WHERE ON THE LINE it came from.
@@ -1137,6 +1227,45 @@ mod tests {
                 let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
                 assert_eq!(bits(&wide), bits(&plain), "{n} elements, {p:?}");
             }
+        }
+    }
+
+    /// Decoding from logits against decoding from the probabilities of every
+    /// step: the same text, the same confidence and emissions to the bit, with
+    /// repeats, blanks, exact ties, near ties on both sides of the margin, and
+    /// a step that is not a number.
+    #[test]
+    fn logits_decode_as_their_probabilities_do() {
+        let n = 101usize;
+        let charset: Vec<String> = (1..n - 1).map(|i| format!("<{i}>")).collect();
+        for seed in 0..40usize {
+            let t = 23;
+            let mut rows: Vec<f32> =
+                (0..t * n).map(|i| ((i * 7919 + seed * 104_729 + i * i % 811) % 997) as f32 / 180.0).collect();
+            for (step, row) in rows.chunks_exact_mut(n).enumerate() {
+                // Blank, repeat and new class in turn, a peak or none.
+                let k = [0, 0, 7, 7, 7, (seed * 13 + step) % n][(step + seed) % 6];
+                row[k] = 6.0 + (step % 3) as f32;
+                let near = [0.0, 1e-7, 5e-4, 2e-3][(step + seed / 6) % 4];
+                if step % 4 == 1 {
+                    row[(k + 40) % n] = row[k] - near;
+                }
+                if step == seed {
+                    row[n / 2] = [f32::NAN, f32::INFINITY][seed % 2];
+                }
+            }
+            let logits = Tensor::from_vec(rows, (1, t, n), &Device::Cpu).unwrap();
+            // A deep copy: the softmax below works in place.
+            let probs = softmax_rows(logits.copy().unwrap()).unwrap();
+            let want = super::ctc_greedy_emits(&probs, &charset, None).unwrap();
+            let got = super::ctc_greedy_logits(&logits, &charset, None).unwrap();
+            assert_eq!(got.0, want.0, "seed {seed}");
+            assert_eq!(got.1.map(f32::to_bits), want.1.map(f32::to_bits), "seed {seed}");
+            assert_eq!(got.3, want.3);
+            let flat = |e: &[crate::words::Emit]| {
+                e.iter().map(|e| (e.text.clone(), e.t0, e.t1, e.p.to_bits())).collect::<Vec<_>>()
+            };
+            assert_eq!(flat(&got.2), flat(&want.2), "seed {seed}");
         }
     }
 
