@@ -339,3 +339,45 @@ cross-attention heads, the `-en` phoneme rule.
   it serves one.
 - `ffai-core` `fastmath::exp` documents a clamp to [-87, 88]; the code clamps at
   about 86.6 on both sides.
+
+## Built, first batch
+
+Status: **queued, not counted**. No instruction count and no test run stands
+behind any line below yet; the changes are type-checked. One commit each, in this
+order, on top of the instrument. Where the bits should hold, the anchors of every
+mode must stay as they are; the one exception is marked.
+
+| Id | Vein | What changed | Mode | Bits | Test |
+|---|---|---|---|---|---|
+| v08a | V08 | exact GELU of the aligner in eight lanes | align | same | `gelu_erf_into_matches_scalar`, `gelu_erf_wide_matches_scalar` (both in `ffai-core`) |
+| v10a | V10 | leaky relu of the voice decoder compiled with FMA, no library call | tts | same | `leaky_twins_match_scalar` |
+| v10b | V10 | Whisper's GELU span compiled with FMA, no library call | asr, asr30 | same | `gelu_span_matches_scalar` |
+| v02a | V02 | speaker convolutions as one product over channel rows | diarize | same | `conv1d_rows_matches_candle` |
+| v06c | V06 | vocabulary kernel takes its block length as a constant | asr, asr30 | same | `grouped_and_paired_kernels_match_legacy_bitwise` |
+| v07a | V07 | vocabulary row loop compiled with its kernel's features | asr, asr30 | same | `grouped_and_paired_kernels_match_legacy_bitwise` |
+| v14b | V14 | vocabulary weights stored eight rows to a tile | asr, asr30 | same | `grouped_rows_match_legacy_rows_bitwise` |
+| v04a | V04 | pooling context: the statistics go through the net once | diarize | **float-close** | `context_split_matches_the_concatenation`, 2e-5 of the largest output |
+| v09b | V09 | layer norm sums eight rows in lanes | asr, asr30, align | same | `lanes_match_candle_bitwise` |
+| v11a | V11 | cross-attention cache narrowed to half precision in lanes | asr, asr30 | same | `to_f16_matches_scalar` |
+| v13d | V13 | no packed weights for the convolutions that never read them | voice | same | `the_packed_copy_belongs_to_plain_convs_only` |
+| v05c | V05 | clustering keeps averages and nearest neighbours a merge does not touch | cluster | same labels | `merge_closest_matches_the_reference_loop` |
+| v12a | V12 | mel filters multiply only where they have weight | mel, asr, asr30 | same with FMA | `projection_over_the_support_matches_scalar`, 2e-6 relative; `tests/oracle_mel.rs` |
+| v03c | V03 | phoneme ids from a table by codepoint | phon, tts | same | `table_matches_the_string_map` |
+| v15b | V15 | pronunciation rules match on symbol numbers, not strings | phon, tts | same | `symbol_indices_match_their_names`, `a_consonant_without_a_rule_is_its_own_letter` |
+| v01e | V01 | text encoder's column matrix written once, input read in place | tts | same | `im2col_k3_writes_every_element`, `conv1d_k3_gemm_matches_candle` |
+
+To look at when the counts are in:
+
+- v04a moves the `embed` checksum of `diarize`. The speaker turns must not move.
+- v05c pays for the time with memory: half a matrix more while it clusters.
+- v12a on a CPU without FMA adds products that are rounded first, as the matrix
+  product did there; the last bit may differ.
+- v06c, v07a and v14b touch one kernel. A loss in one may be repaid by the next, so
+  read the three together before dropping any.
+
+Fixed after the wins, each in its own commit: `fast_gelu` read a strided tensor as
+if it were dense and now refuses it; the stale comments and dead statements listed
+above, all but the one in `ffai-core`, whose file other crates share.
+
+Not built, next in order: v08b, v04c, v02g, v09a, v14c, v11b, v13a, v05a, v03b,
+v12b.
