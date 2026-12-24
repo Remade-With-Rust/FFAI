@@ -144,6 +144,12 @@ struct Block {
 ///
 /// `pos + seq <= cap` is checked here before anything is written, and the
 /// destination rows for distinct heads are disjoint by construction.
+///
+/// # The source may be a narrowed cache
+///
+/// Growing the cache copies the live prefix of the old buffer, `cap` rows a
+/// head of which only `kv_len` are taken. Each head is one unbroken run, but
+/// the heads do not touch, so the source is read by its own stride.
 struct KvAppend {
     /// First position to write.
     pos: usize,
@@ -167,9 +173,8 @@ impl candle_core::InplaceOp2 for KvAppend {
         let candle_core::CpuStorage::F32(src) = src else {
             candle_core::bail!("ffai-kv-append expects f32")
         };
-        let (Some((dof, _)), Some((sof, sen))) = (dl.contiguous_offsets(), sl.contiguous_offsets())
-        else {
-            candle_core::bail!("ffai-kv-append expects contiguous buffers")
+        let Some((dof, _)) = dl.contiguous_offsets() else {
+            candle_core::bail!("ffai-kv-append expects a contiguous cache")
         };
         let (_b, heads, cap, hd) = dl.shape().dims4()?;
         let (_sb, sheads, seq, shd) = sl.shape().dims4()?;
@@ -179,10 +184,15 @@ impl candle_core::InplaceOp2 for KvAppend {
         if self.pos + seq > cap {
             candle_core::bail!("ffai-kv-append: pos {} + seq {seq} exceeds cap {cap}", self.pos);
         }
-        let src = &src[sof..sen];
+        let &[_, head, row, 1] = sl.stride() else {
+            candle_core::bail!("ffai-kv-append expects each row of the source in one piece")
+        };
+        if row != hd {
+            candle_core::bail!("ffai-kv-append expects each head of the source in one piece");
+        }
         for h in 0..heads {
             let d0 = dof + h * cap * hd + self.pos * hd;
-            let s0 = h * seq * hd;
+            let s0 = sl.start_offset() + h * head;
             dst[d0..d0 + seq * hd].copy_from_slice(&src[s0..s0 + seq * hd]);
         }
         crate::cost::copy((heads * seq * hd) as u64);
@@ -2200,6 +2210,29 @@ mod tests {
         put(format!("{m}.norm.weight"), &[32]);
         put("lm_head.weight".into(), &[vocab, 32]);
         TextTower::load(&VarBuilder::from_tensors(weights, DType::F32, &d), cfg, &d)
+    }
+
+    /// The cache is made 256 positions longer than the prompt. A generation that
+    /// outlives that must carry everything it has seen into the larger one.
+    #[test]
+    fn a_generation_longer_than_the_first_cache_keeps_its_history() {
+        let mut t = tiny_tower(50).expect("load");
+        let ids: Vec<u32> = (0..600u32).map(|i| (i * 7 + i / 5) % 50).collect();
+        let ids = Tensor::new(ids, &Device::Cpu).expect("ids");
+        let x = t.embed(&ids).expect("embed");
+        // Two regrowths: at 259 positions, then at 516.
+        let mut step = t.forward(&x.narrow(1, 0, 3).expect("prompt"), 0).expect("prefill");
+        for pos in 3..600 {
+            let one = x.narrow(1, pos, 1).expect("row").contiguous().expect("row");
+            step = t.forward(&one, pos).unwrap_or_else(|e| panic!("position {pos}: {e}"));
+        }
+        // The same 600 positions in one pass, which never grows a cache.
+        t.reset();
+        let whole = t.forward(&x, 0).expect("whole");
+        let v = |t: &Tensor| t.flatten_all().and_then(|t| t.to_vec1::<f32>()).expect("logits");
+        for (a, b) in v(&step).iter().zip(v(&whole)) {
+            assert!((a - b).abs() < 1e-3, "{a} step by step, {b} in one pass");
+        }
     }
 
     #[test]
