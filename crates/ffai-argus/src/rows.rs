@@ -81,8 +81,8 @@ unsafe fn silu_mul_avx2(o: &mut [f32], gate: &[f32], up: &[f32]) {
 /// their constants held for a whole block of rows.
 ///
 /// `fastmath::row_kernels` hands both out as functions: two calls a row, each
-/// with a dozen constants to load and eight lanes to add up through memory. For
-/// a decode step's row of a couple of hundred keys that is a good part of it.
+/// with a dozen constants to load, eight lanes to add up through memory, and the
+/// row's last few elements one at a time.
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy)]
 pub(crate) struct Exp {
@@ -117,60 +117,87 @@ impl Exp {
         }
     }
 
-    /// `exp(x - max(row))` in place; returns the sum. The same bits as the two
-    /// functions of `row_kernels`.
+    /// `exp(x - max)` in place for the first `live` floats of `row`, `max` their
+    /// maximum; returns the sum. `row` is whole vectors: what the last one holds
+    /// past `live` becomes zero.
+    ///
+    /// `(x - max) * log2(e)` is one fused step, and its whole part reaches the
+    /// exponent from the low bits of `t + magic`: no conversion, no bias, no
+    /// second multiply. Adding `n << 23` to the bits of the polynomial is the
+    /// multiply by `2^n`, whose result is in range: the polynomial is over 0.7
+    /// and `n` at least -125.
     #[target_feature(enable = "avx2,fma")]
     #[inline]
     #[allow(unsafe_code)]
-    pub(crate) fn softmax_row(&self, row: &mut [f32]) -> f32 {
+    pub(crate) fn softmax_row(&self, row: &mut [f32], live: usize) -> f32 {
         use std::arch::x86_64::{
-            _mm256_add_epi32, _mm256_add_ps, _mm256_castps256_ps128, _mm256_castsi256_ps, _mm256_cvtps_epi32,
-            _mm256_extractf128_ps, _mm256_loadu_ps, _mm256_max_ps, _mm256_mul_ps, _mm256_set1_epi32,
-            _mm256_set1_ps, _mm256_setzero_ps, _mm256_slli_epi32, _mm256_storeu_ps, _mm256_sub_ps, _mm_add_ss,
-            _mm_cvtss_f32, _mm_hadd_ps, _mm_max_ps, _mm_max_ss, _mm_movehdup_ps, _mm_movehl_ps,
+            _mm256_add_epi32, _mm256_add_ps, _mm256_and_ps, _mm256_blendv_ps, _mm256_castps_si256,
+            _mm256_castps256_ps128, _mm256_castsi256_ps, _mm256_extractf128_ps, _mm256_fmsub_ps, _mm256_loadu_ps,
+            _mm256_loadu_si256, _mm256_max_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_setzero_ps, _mm256_slli_epi32,
+            _mm256_storeu_ps, _mm256_sub_ps, _mm_add_ss, _mm_cvtss_f32, _mm_hadd_ps, _mm_max_ps, _mm_max_ss,
+            _mm_movehdup_ps, _mm_movehl_ps,
         };
-        let (n, p) = (row.len(), row.as_mut_ptr());
-        let whole = n / 8;
-        let mut top = _mm256_set1_ps(f32::NEG_INFINITY);
+        const LANES: [i32; 16] = [-1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(row.len() == live.next_multiple_of(8), "a row of {live} in {}", row.len());
+        let p = row.as_mut_ptr();
+        let (whole, left) = (live / 8, live % 8);
+        // SAFETY: eight lanes from `8 - left` on, below 16.
+        let lanes = unsafe { _mm256_castsi256_ps(_mm256_loadu_si256(LANES.as_ptr().add(8 - left).cast())) };
+        let floor = _mm256_set1_ps(f32::NEG_INFINITY);
+        let mut top = floor;
         for i in 0..whole {
-            // SAFETY: `8 * i + 8 <= n`.
+            // SAFETY: `8 * i + 8 <= live`.
             top = unsafe { _mm256_max_ps(top, _mm256_loadu_ps(p.add(8 * i))) };
+        }
+        if left > 0 {
+            // SAFETY: the last vector of `row`.
+            top = unsafe { _mm256_max_ps(top, _mm256_blendv_ps(floor, _mm256_loadu_ps(p.add(8 * whole)), lanes)) };
         }
         let m = _mm_max_ps(_mm256_castps256_ps128(top), _mm256_extractf128_ps::<1>(top));
         let m = _mm_max_ps(m, _mm_movehl_ps(m, m));
-        let mut max = _mm_cvtss_f32(_mm_max_ss(m, _mm_movehdup_ps(m)));
-        for x in &row[8 * whole..] {
-            max = max.max(*x);
-        }
+        let max = _mm256_set1_ps(_mm_cvtss_f32(_mm_max_ss(m, _mm_movehdup_ps(m))));
 
-        let vmax = _mm256_set1_ps(max);
-        let bias = _mm256_set1_epi32(127);
+        // Rounded once for the whole row: a factor common to it, which the
+        // division by the sum takes out again.
+        let max = _mm256_mul_ps(max, self.log2e);
+        let exp = |x: Vector| {
+            // Only a lower clamp: no element is over the maximum.
+            let t = _mm256_max_ps(_mm256_fmsub_ps(x, self.log2e, max), self.lo);
+            let whole = _mm256_add_ps(t, self.magic);
+            let y = self.poly(_mm256_sub_ps(t, _mm256_sub_ps(whole, self.magic)));
+            let n = _mm256_slli_epi32::<23>(_mm256_castps_si256(whole));
+            _mm256_castsi256_ps(_mm256_add_epi32(_mm256_castps_si256(y), n))
+        };
         let mut acc = _mm256_setzero_ps();
-        for i in 0..whole {
-            // SAFETY: as above.
-            unsafe {
-                let x = _mm256_loadu_ps(p.add(8 * i));
-                // Only a lower clamp: no element is over the maximum.
-                let t = _mm256_max_ps(_mm256_mul_ps(_mm256_sub_ps(x, vmax), self.log2e), self.lo);
-                let r = _mm256_sub_ps(_mm256_add_ps(t, self.magic), self.magic);
-                let f = _mm256_sub_ps(t, r);
-                let y = self.poly(f);
-                let e = _mm256_slli_epi32::<23>(_mm256_add_epi32(_mm256_cvtps_epi32(r), bias));
-                let y = _mm256_mul_ps(y, _mm256_castsi256_ps(e));
-                _mm256_storeu_ps(p.add(8 * i), y);
+        macro_rules! vector {
+            ($i:expr) => {
+                let at = p.add(8 * $i);
+                let y = exp(_mm256_loadu_ps(at));
+                _mm256_storeu_ps(at, y);
+                acc = _mm256_add_ps(acc, y);
+            };
+        }
+        // SAFETY: vectors `[0, whole)`, and the last one of `row`.
+        unsafe {
+            for i in 0..whole / 4 {
+                vector!(4 * i);
+                vector!(4 * i + 1);
+                vector!(4 * i + 2);
+                vector!(4 * i + 3);
+            }
+            for i in whole / 4 * 4..whole {
+                vector!(i);
+            }
+            if left > 0 {
+                let at = p.add(8 * whole);
+                let y = _mm256_and_ps(exp(_mm256_loadu_ps(at)), lanes);
+                _mm256_storeu_ps(at, y);
                 acc = _mm256_add_ps(acc, y);
             }
         }
-        // Neighbours, then pairs, then halves: the order the lanes were added
-        // up in before.
         let h = _mm_hadd_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps::<1>(acc));
         let h = _mm_hadd_ps(h, h);
-        let mut sum = _mm_cvtss_f32(_mm_add_ss(h, _mm_movehdup_ps(h)));
-        for x in &mut row[8 * whole..] {
-            *x = fastmath::exp(*x - max);
-            sum += *x;
-        }
-        sum
+        _mm_cvtss_f32(_mm_add_ss(h, _mm_movehdup_ps(h)))
     }
 
     /// `2^f` for `f` in `[-0.5, 0.5]`.
@@ -198,7 +225,9 @@ impl Exp {
         Self(fastmath::row_kernels())
     }
 
-    pub(crate) fn softmax_row(&self, row: &mut [f32]) -> f32 {
+    pub(crate) fn softmax_row(&self, row: &mut [f32], live: usize) -> f32 {
+        let (row, past) = row.split_at_mut(live);
+        past.fill(0.0);
         let max = (self.0.max)(row);
         (self.0.exp_sub_rowmax_sum)(row, max)
     }
@@ -223,20 +252,27 @@ mod tests {
     }
 
     #[test]
-    fn softmax_rows_are_the_shared_ones() {
+    fn softmax_rows_match_the_scalar_ones() {
         if !crate::kern::have_fma() {
             return;
         }
-        let rk = fastmath::row_kernels();
         for n in (1..70).chain([255, 1024, 1143]) {
-            let (mut got, mut want) = (scores(n), scores(n));
+            let x = scores(n);
+            let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let want: Vec<f32> = x.iter().map(|x| fastmath::exp(x - max)).collect();
+            // Past the row, a score that would be the largest.
+            let mut got = x;
+            got.resize(n.next_multiple_of(8), 1e3);
             // SAFETY: AVX2 and FMA were asked for above.
             #[allow(unsafe_code)]
-            let sum = unsafe { Exp::new().softmax_row(&mut got) };
-            let max = (rk.max)(&want);
-            assert_eq!(sum.to_bits(), (rk.exp_sub_rowmax_sum)(&mut want, max).to_bits(), "{n}: the sum");
-            for (i, (a, b)) in got.iter().zip(&want).enumerate() {
-                assert_eq!(a.to_bits(), b.to_bits(), "{n} long, element {i}: {a} for {b}");
+            let sum = unsafe { Exp::new().softmax_row(&mut got, n) };
+            assert!(got[n..].iter().all(|&x| x == 0.0), "{n}: zeros after the row");
+            // As the caller uses them: divided by the row's sum.
+            let total: f64 = want.iter().map(|&x| f64::from(x)).sum();
+            for (i, (&a, &b)) in got.iter().zip(&want).enumerate() {
+                let (a, b) = (f64::from(a) / f64::from(sum), f64::from(b) / total);
+                // The scores go to 40, whose last bit is 4e-6.
+                assert!((a - b).abs() <= 2e-5 * b, "{n} long, element {i}: {a} for {b}");
             }
         }
     }

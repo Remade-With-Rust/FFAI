@@ -112,9 +112,10 @@ unsafe fn attend_block(
     let exp = Exp::new();
     let mut sums = [0f32; MOST_ROWS];
     for (r, sum) in sums[..m].iter_mut().enumerate() {
-        // SAFETY: the keys row `r` sees, whose scores were written just above.
-        let live = unsafe { std::slice::from_raw_parts_mut(at.add(r * wide), seen.by(r)) };
-        *sum = exp.softmax_row(live);
+        // SAFETY: the keys row `r` sees and the rest of a vector, in the panels
+        // whose scores for this row were written just above.
+        let row = unsafe { std::slice::from_raw_parts_mut(at.add(r * wide), seen.by(r).next_multiple_of(8)) };
+        *sum = exp.softmax_row(row, seen.by(r));
         // The rows of a register tile are multiplied as far as its last one sees.
         for past in seen.by(r)..seen.by((r / TILE * TILE + TILE).min(m) - 1) {
             // SAFETY: below `keys`, inside row `r`.
