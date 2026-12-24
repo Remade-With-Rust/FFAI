@@ -135,6 +135,19 @@ pub fn letterbox_with(
         })
         .collect();
 
+    // `Some((first, step))` when no column needs interpolating: every weight
+    // is zero and the columns are evenly spaced. That is the common case, not
+    // a lucky one: any image already `size` wide (scale 1), and any exact odd
+    // reduction, such as 1920 to 640. `a * 1 + b * 0` is `a` to the bit for
+    // samples that are finite and never negative, so such a row is READ, and
+    // where the row weight is zero too it is read straight into the canvas.
+    let even_columns: Option<(usize, usize)> = {
+        let first = xs[0].0;
+        let step = xs.get(1).map_or(1, |s| s.0 - first);
+        let even = xs.iter().enumerate().all(|(x, &(x0, _, fx))| fx == 0.0 && x0 == first + x * step);
+        even.then_some((first, step))
+    };
+
     // Nearest-neighbour would be cheaper and visibly worse; bilinear is
     // what the reference resize does.
     //
@@ -179,7 +192,12 @@ pub fn letterbox_with(
     let mut pos = vec![usize::MAX; h0];
     let mut rows_needed: Vec<usize> = Vec::with_capacity(nh + 1);
     for &(y0, y1, fy) in &vert {
-        let used = if fy == 0.0 { 1 } else { 2 };
+        let used = match (fy == 0.0, even_columns) {
+            // Read straight from the source by the vertical pass.
+            (true, Some(_)) => 0,
+            (true, None) => 1,
+            (false, _) => 2,
+        };
         for &yy in &[y0, y1][..used] {
             if pos[yy] == usize::MAX {
                 pos[yy] = rows_needed.len();
@@ -196,7 +214,26 @@ pub fn letterbox_with(
     let xoff: Vec<(u32, u32, f32)> =
         xs.iter().map(|&(x0, x1, fx)| ((x0 * channels) as u32, (x1 * channels) as u32, fx)).collect();
     let row_bytes = w0 * channels;
+    // Channel `c` of source row `yy` at evenly spaced columns.
+    let read_row = |c: usize, yy: usize, (first, step): (usize, usize), dst: &mut [f32]| {
+        let src_c = if channels == 1 { 0 } else { c };
+        let line = &image.data[yy * row_bytes..(yy + 1) * row_bytes];
+        let (mut at, stride) = (first * channels + src_c, step * channels);
+        assert!(at + dst.len().saturating_sub(1) * stride < line.len(), "letterbox: columns outside the row");
+        for d in dst.iter_mut() {
+            // SAFETY: `at` runs from its first value in steps of `stride`, one
+            // per element of `dst`; the last one was checked just above.
+            #[allow(unsafe_code)]
+            let v = unsafe { *line.get_unchecked(at) };
+            *d = lut[v as usize];
+            at += stride;
+        }
+    };
     let hfill = |c: usize, yy: usize, dst: &mut [f32]| {
+        if let Some(columns) = even_columns {
+            read_row(c, yy, columns, dst);
+            return;
+        }
         // Gray8 broadcasts its single channel; Rgba8 drops alpha.
         let src_c = if channels == 1 { 0 } else { c };
         let line = &image.data[yy * row_bytes..(yy + 1) * row_bytes];
@@ -220,10 +257,14 @@ pub fn letterbox_with(
     };
     // Pass 2: one output row from two horizontal rows.
     let plane = size_h * size_w;
-    let vfill = |y: usize, hb: &[f32], row: &mut [f32]| {
+    let vfill = |c: usize, y: usize, hb: &[f32], row: &mut [f32]| {
         let (y0, y1, fy) = vert[y];
-        let top = &hb[pos[y0] * nw..(pos[y0] + 1) * nw];
         let dst = &mut row[pad_x..pad_x + nw];
+        if let (true, Some(columns)) = (fy == 0.0, even_columns) {
+            read_row(c, y0, columns, dst);
+            return;
+        }
+        let top = &hb[pos[y0] * nw..(pos[y0] + 1) * nw];
         if fy == 0.0 {
             // `t * 1.0 + b * 0.0` is `t` to the bit: both samples are finite
             // and neither is negative. `y1` was not interpolated at all.
@@ -236,7 +277,8 @@ pub fn letterbox_with(
         }
     };
     if crate::parallel::serial_kernels() {
-        for (c, hb) in hbuf.chunks_mut(nrows * nw).enumerate() {
+        // No rows at all when every output row is read from the source.
+        for (c, hb) in hbuf.chunks_mut((nrows * nw).max(1)).enumerate() {
             for (k, dst) in hb.chunks_mut(nw).enumerate() {
                 hfill(c, rows_needed[k], dst);
             }
@@ -244,7 +286,7 @@ pub fn letterbox_with(
         for (c, chan) in out.chunks_mut(plane).enumerate() {
             let hb = &hbuf[c * nrows * nw..(c + 1) * nrows * nw];
             for (y, row) in chan[pad_y * size_w..(pad_y + nh) * size_w].chunks_mut(size_w).enumerate() {
-                vfill(y, hb, row);
+                vfill(c, y, hb, row);
             }
         }
     } else {
@@ -261,7 +303,7 @@ pub fn letterbox_with(
             chan[pad_y * size_w..(pad_y + nh) * size_w]
                 .par_chunks_mut(size_w)
                 .enumerate()
-                .for_each(|(y, row)| vfill(y, hb, row));
+                .for_each(|(y, row)| vfill(c, y, hb, row));
         });
     }
 
