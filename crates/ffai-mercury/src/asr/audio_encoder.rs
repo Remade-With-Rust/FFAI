@@ -180,14 +180,15 @@ impl Block {
         // position sees every other, and each call is a fresh full-sequence
         // pass over one 30 s window.
         let p = super::profile::profile();
-        let ln = self.attn_ln.forward(x)?;
+        let ln = super::layer_norm::forward(&self.attn_ln, x)?;
         let attn = super::profile::timed(&p.enc_attn, || self.attn.forward(&ln))?;
         let x = (x + attn)?;
         let mlp = super::profile::timed(&p.enc_mlp, || {
             // Broken out because the stage carried a ~10 ms residue that only
             // standalone probes had estimated — and on encoder attention those
             // probes were 7x wrong about which op owned the time.
-            let n = super::profile::timed(&p.em_ln, || self.mlp_ln.forward(&x))?;
+            let n =
+                super::profile::timed(&p.em_ln, || super::layer_norm::forward(&self.mlp_ln, &x))?;
             let h = super::profile::timed(&p.em_fc1, || self.mlp1.forward(&n))?;
             let g = super::profile::timed(&p.em_gelu, || fast_gelu(&h))?;
             super::profile::timed(&p.em_fc2, || self.mlp2.forward(&g))
@@ -294,7 +295,7 @@ impl AudioEncoder {
         for block in &self.blocks {
             x = block.forward(&x)?;
         }
-        self.ln_post.forward(&x)
+        super::layer_norm::forward(&self.ln_post, &x)
     }
 }
 

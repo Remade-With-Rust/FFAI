@@ -22,6 +22,7 @@ pub mod f16_gemv;
 pub mod fbank;
 pub mod flash_attn;
 pub mod knobs;
+mod layer_norm;
 pub mod mel;
 pub mod model;
 pub mod profile;

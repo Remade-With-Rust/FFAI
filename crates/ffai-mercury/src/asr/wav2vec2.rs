@@ -30,6 +30,7 @@ use ffai_core::candle::{DType, Device, Result as CandleResult, Tensor};
 use ffai_core::error::{Error, Result};
 
 use super::align::Emissions;
+use super::layer_norm;
 
 fn model_err(what: &str, e: impl std::fmt::Display) -> Error {
     Error::Model(format!("wav2vec2 {what}: {e}"))
@@ -166,7 +167,7 @@ impl ConvLayer {
             (Some(gn), _) => gn.forward(&x)?,
             // The "layer" variant normalises over the channel axis, so the
             // tensor is transposed into (batch, time, channel) and back.
-            (_, Some(ln)) => ln.forward(&x.transpose(1, 2)?)?.transpose(1, 2)?,
+            (_, Some(ln)) => layer_norm::forward(ln, &x.transpose(1, 2)?)?.transpose(1, 2)?,
             _ => x,
         };
         ffai_core::fastops::gelu_erf_wide(&x)
@@ -324,22 +325,26 @@ impl EncoderLayer {
     fn forward(&self, x: &Tensor) -> CandleResult<Tensor> {
         if self.stable {
             // Pre-norm (large): normalise going in, residual stays clean.
-            let h = (x + self.attn.forward(&self.attn_norm.forward(x)?)?)?;
+            let h = (x + self
+                .attn
+                .forward(&layer_norm::forward(&self.attn_norm, x)?)?)?;
             // GELU goes AFTER `ff_in`, not before it. The first version of this
             // migration put it before — a valid-looking rearrangement that
             // changes the network, and the pre-norm test caught it. Unwrapping a
             // method chain into a nested call is exactly where that inverts.
             let ff = self.ff_out.forward(&ffai_core::fastops::gelu_erf_wide(
-                &self.ff_in.forward(&self.final_norm.forward(&h)?)?,
+                &self
+                    .ff_in
+                    .forward(&layer_norm::forward(&self.final_norm, &h)?)?,
             )?)?;
             &h + ff
         } else {
             // Post-norm (base): normalise after each residual.
-            let h = self.attn_norm.forward(&(x + self.attn.forward(x)?)?)?;
-            let ff = self
-                .ff_out
-                .forward(&ffai_core::fastops::gelu_erf_wide(&self.ff_in.forward(&h)?)?)?;
-            self.final_norm.forward(&(&h + ff)?)
+            let h = layer_norm::forward(&self.attn_norm, &(x + self.attn.forward(x)?)?)?;
+            let ff = self.ff_out.forward(&ffai_core::fastops::gelu_erf_wide(
+                &self.ff_in.forward(&h)?,
+            )?)?;
+            layer_norm::forward(&self.final_norm, &(&h + ff)?)
         }
     }
 }
@@ -535,9 +540,7 @@ impl Wav2Vec2Ctc {
             .transpose(1, 2)
             .and_then(|t| t.contiguous())
             .map_err(|e| model_err("transpose", e))?;
-        let h = self
-            .feat_norm
-            .forward(&feats)
+        let h = layer_norm::forward(&self.feat_norm, &feats)
             .and_then(|t| self.feat_proj.forward(&t))
             .map_err(|e| model_err("feature projection", e))?;
 
@@ -547,9 +550,7 @@ impl Wav2Vec2Ctc {
             .map_err(|e| model_err("pos_conv", e))?;
         let mut h = (&h + pos).map_err(|e| model_err("pos_conv residual", e))?;
         if !self.cfg.stable_layer_norm {
-            h = self
-                .encoder_norm
-                .forward(&h)
+            h = layer_norm::forward(&self.encoder_norm, &h)
                 .map_err(|e| model_err("encoder norm", e))?;
         }
         for (i, layer) in self.layers.iter().enumerate() {
@@ -558,9 +559,7 @@ impl Wav2Vec2Ctc {
                 .map_err(|e| model_err(&format!("encoder layer {i}"), e))?;
         }
         if self.cfg.stable_layer_norm {
-            h = self
-                .encoder_norm
-                .forward(&h)
+            h = layer_norm::forward(&self.encoder_norm, &h)
                 .map_err(|e| model_err("encoder norm", e))?;
         }
         self.lm_head
