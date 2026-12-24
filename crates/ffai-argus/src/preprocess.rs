@@ -480,8 +480,17 @@ pub fn resize_lanczos_u8(
 /// where `src_k` is input row `start + k`, `wide` samples long.
 #[inline(always)]
 fn vertical_row(acc: &mut [i32], orow: &mut [u8], mid: &[u8], start: usize, taps: &[i32], wide: usize) {
-    acc.fill(1 << (PRECISION_BITS - 1));
-    for (kk, &w) in taps.iter().enumerate() {
+    let seed = 1 << (PRECISION_BITS - 1);
+    // The first tap starts the sum, so the accumulator is never filled first.
+    if let Some(&w) = taps.first() {
+        let src = &mid[start * wide..(start + 1) * wide];
+        for (a, &s) in acc.iter_mut().zip(src) {
+            *a = seed + i32::from(s) * w;
+        }
+    } else {
+        acc.fill(seed);
+    }
+    for (kk, &w) in taps.iter().enumerate().skip(1) {
         let src = &mid[(start + kk) * wide..(start + kk + 1) * wide];
         for (a, &s) in acc.iter_mut().zip(src) {
             *a += i32::from(s) * w;
