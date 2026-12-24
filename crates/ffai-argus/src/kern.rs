@@ -219,9 +219,10 @@ pub const fn depth(rows: usize, ins: usize) -> usize {
 /// floats after those for the one before.
 ///
 /// # Safety
-/// AVX2 and FMA; `m` rows of `ins` floats every `xs` at `x`; `outs` outputs,
-/// rounded up to whole panels, of `ins * STEP` readable floats at `w`; `m` rows
-/// of `outs` writable floats every `ds` at `dst`, initialised if `add`.
+/// AVX2 and FMA; `m` rows of `ins` floats every `xs` at `x`; for each panel of
+/// `outs`, the last one whole, 32 readable floats every `STEP`, `ins` times, from
+/// `w` plus as many times `panel` on; `m` rows of `outs` writable floats every
+/// `ds` at `dst`, initialised if `add`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(unsafe_code, clippy::too_many_arguments)]
@@ -394,7 +395,9 @@ unsafe fn tile<const R: usize, const STEP: usize>(
         };
     }
     // SAFETY: `depth` inputs are read, four and then one at a time, and the
-    // pointers move on by what was read.
+    // pointers move on by what was read. A panel can start inside a row of
+    // `STEP` floats, and then `w` ends past that row's end, which may be the end
+    // of the allocation: it wraps, and is not read from there.
     unsafe {
         for _ in 0..depth / 4 {
             input!(0);
@@ -402,12 +405,12 @@ unsafe fn tile<const R: usize, const STEP: usize>(
             input!(2);
             input!(3);
             x = x.add(4);
-            w = w.add(4 * STEP);
+            w = w.wrapping_add(4 * STEP);
         }
         for _ in 0..depth % 4 {
             input!(0);
             x = x.add(1);
-            w = w.add(STEP);
+            w = w.wrapping_add(STEP);
         }
     }
     // SAFETY: the `R` rows of 32 floats the caller promised.
@@ -460,7 +463,7 @@ unsafe fn row64<const STEP: usize>(
         }};
     }
     // SAFETY: `depth` inputs are read, eight and then one at a time, and the
-    // pointers move on by what was read.
+    // pointers move on by what was read. `w` and `w2` wrap as in [`tile`].
     unsafe {
         for _ in 0..depth / 8 {
             input!(0);
@@ -471,11 +474,11 @@ unsafe fn row64<const STEP: usize>(
             input!(5);
             input!(6);
             input!(7);
-            (x, w, w2) = (x.add(8), w.add(8 * STEP), w2.add(8 * STEP));
+            (x, w, w2) = (x.add(8), w.wrapping_add(8 * STEP), w2.wrapping_add(8 * STEP));
         }
         for _ in 0..depth % 8 {
             input!(0);
-            (x, w, w2) = (x.add(1), w.add(STEP), w2.add(STEP));
+            (x, w, w2) = (x.add(1), w.wrapping_add(STEP), w2.wrapping_add(STEP));
         }
     }
     // SAFETY: the 64 floats the caller promised.
