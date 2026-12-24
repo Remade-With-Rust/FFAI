@@ -11,9 +11,29 @@ use ffai_core::types::{ImageBuffer, PixelFormat};
 /// Grayscale plane (0..255 f32) from any supported pixel format, ITU-R 601
 /// luma coefficients — the same conversion cv2's BGR2GRAY applies in the
 /// reference pipeline.
+///
+/// An image whose buffer is shorter than its size claims is an error rather
+/// than a panic. The product is taken in 64 bits: a `u32` one wraps for the
+/// largest images, and this then returned a plane too short for its own width
+/// and height.
 pub fn to_gray_f32(img: &ImageBuffer) -> Result<Vec<f32>> {
-    let n = (img.width * img.height) as usize;
     let data = &img.data;
+    let bpp = match img.format {
+        PixelFormat::Gray8 => 1,
+        PixelFormat::Rgb8 => 3,
+        PixelFormat::Rgba8 => 4,
+    };
+    let pixels = u64::from(img.width) * u64::from(img.height);
+    if ((data.len() / bpp) as u64) < pixels {
+        return Err(Error::Other(format!(
+            "a {}x{} {:?} image needs {pixels} pixels and its buffer holds {}",
+            img.width,
+            img.height,
+            img.format,
+            data.len() / bpp
+        )));
+    }
+    let n = pixels as usize;
     Ok(match img.format {
         PixelFormat::Gray8 => data.iter().map(|&p| f32::from(p)).collect(),
         PixelFormat::Rgb8 => (0..n)
@@ -936,6 +956,20 @@ pub fn ok<T>(r: CandleResult<T>) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A size the buffer does not back is an error in every format, also when
+    /// the number of pixels does not fit 32 bits (this one wraps to zero).
+    #[test]
+    fn gray_refuses_a_size_the_buffer_does_not_back() {
+        for format in [PixelFormat::Gray8, PixelFormat::Rgb8, PixelFormat::Rgba8] {
+            for (width, height) in [(1 << 16, 1 << 16), (4, 4)] {
+                let img = ImageBuffer { width, height, format, data: vec![7; 12] };
+                assert!(to_gray_f32(&img).is_err(), "{width}x{height} {format:?}");
+            }
+            let img = ImageBuffer { width: 3, height: 1, format, data: vec![7; 12] };
+            assert!(to_gray_f32(&img).is_ok(), "3x1 {format:?}");
+        }
+    }
 
     /// `resize_bilinear_u8` must be BIT-identical to materialising the plane
     /// and calling `resize_bilinear` — the claim its doc comment makes, and the
