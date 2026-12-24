@@ -48,9 +48,11 @@ fn normalize(o: &mut [f32]) {
 /// Every step is the scalar form's, in its order: separate multiplies and
 /// adds, never a fused one, which would round once where the scalar rounds
 /// twice. The rounding trick leaves the integer in the low mantissa bits of
-/// `z`, so it reaches the exponent field with a shift and an add where the
-/// scalar converts to an integer first; the clamp keeps it in `-125..=125`,
-/// where both give the same field.
+/// `z`, where the scalar converts to an integer first. The rounding constant
+/// carries 126 on top, so one shift makes those bits the exponent field of
+/// `2^(n - 1)`, and the polynomial, its constants doubled, brings the factor
+/// two back; doubling scales every step exactly. The clamp keeps `n` in
+/// `-125..=125`, so the field is valid.
 ///
 /// aarch64 and wasm32 keep the scalar loop, which vectorizes from source.
 ///
@@ -69,7 +71,7 @@ unsafe fn exp_sub_row_avx2(row: &[f32], m: f32, out: &mut [f32]) {
     const L3: f32 = L1 * L1 * L1 / 6.0;
     const L4: f32 = L1 * L1 * L1 * L1 / 24.0;
     const L5: f32 = L1 * L1 * L1 * L1 * L1 / 120.0;
-    const MAGIC: f32 = 12_582_912.0;
+    const MAGIC: f32 = 12_582_912.0 + 126.0;
 
     let n = row.len();
     assert_eq!(n, out.len(), "softmax: row lengths differ");
@@ -87,12 +89,12 @@ unsafe fn exp_sub_row_avx2(row: &[f32], m: f32, out: &mut [f32]) {
         let t = _mm256_min_ps(_mm256_set1_ps(125.0), _mm256_max_ps(_mm256_set1_ps(-125.0), t));
         let z = _mm256_add_ps(t, _mm256_set1_ps(MAGIC));
         let f = _mm256_sub_ps(t, _mm256_sub_ps(z, _mm256_set1_ps(MAGIC)));
-        let mut p = _mm256_add_ps(_mm256_set1_ps(L4), _mm256_mul_ps(f, _mm256_set1_ps(L5)));
-        p = _mm256_add_ps(_mm256_set1_ps(L3), _mm256_mul_ps(f, p));
-        p = _mm256_add_ps(_mm256_set1_ps(L2), _mm256_mul_ps(f, p));
-        p = _mm256_add_ps(_mm256_set1_ps(L1), _mm256_mul_ps(f, p));
-        p = _mm256_add_ps(_mm256_set1_ps(1.0), _mm256_mul_ps(f, p));
-        let scale = _mm256_add_epi32(_mm256_slli_epi32::<23>(_mm256_castps_si256(z)), _mm256_set1_epi32(127 << 23));
+        let mut p = _mm256_add_ps(_mm256_set1_ps(2.0 * L4), _mm256_mul_ps(f, _mm256_set1_ps(2.0 * L5)));
+        p = _mm256_add_ps(_mm256_set1_ps(2.0 * L3), _mm256_mul_ps(f, p));
+        p = _mm256_add_ps(_mm256_set1_ps(2.0 * L2), _mm256_mul_ps(f, p));
+        p = _mm256_add_ps(_mm256_set1_ps(2.0 * L1), _mm256_mul_ps(f, p));
+        p = _mm256_add_ps(_mm256_set1_ps(2.0), _mm256_mul_ps(f, p));
+        let scale = _mm256_slli_epi32::<23>(_mm256_castps_si256(z));
         let y = _mm256_mul_ps(p, _mm256_castsi256_ps(scale));
         // SAFETY: as the load; `out` is borrowed mutably, so apart from `row`.
         unsafe { _mm256_storeu_ps(out.as_mut_ptr().add(i), y) };
@@ -201,6 +203,14 @@ mod tests {
             }
             check(&row, 0.0);
         }
+        // Around the ties of the rounding.
+        let ties: Vec<f32> = (-126..=126)
+            .flat_map(|k| {
+                let x = (k as f32 + 0.5) / std::f32::consts::LOG2_E;
+                (0..17u32).map(move |ulp| f32::from_bits(x.to_bits() - 8 + ulp))
+            })
+            .collect();
+        check(&ties, 0.0);
         // The range softmax sees: differences from the row's maximum.
         for len in (1..=40).chain([300, 1201]) {
             let row: Vec<f32> = (0..len).map(|i| ((i * 7919) % 2003) as f32 * 0.013 - 20.0).collect();
