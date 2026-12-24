@@ -2,8 +2,9 @@
 //!
 //! The `f16` conversions are `fcvtl` / `fcvtn` by inline assembly (stable Rust has no
 //! `float16x4_t`): exact and ties to even, as the oracles. Maxima use `maxnm` (a NaN loses, as
-//! `f32::max`); the ReLU uses compare-and-select (as the oracle's `g > 0 ? g : 0`). No fused
-//! multiply-add anywhere: `vmulq` then `vaddq`.
+//! `f32::max`); the ReLU uses compare-and-select (as the oracle's `g > 0 ? g : 0`). Multiplies
+//! and adds are kept apart (`vmulq` then `vaddq`), or fused only where the product is exact and
+//! the two forms round alike: `fmlal` on `f16` values, squares of `f32` in `f64`.
 
 use std::arch::aarch64::*;
 
