@@ -182,6 +182,21 @@ mod tests {
         vec![DetBox { x0, y0, x1, y1, score: 1.0 }]
     }
 
+    /// Row-order minima against the column-by-column fold they replaced.
+    #[test]
+    fn column_minima_match_a_fold_down_each_column() {
+        let (w, h) = (61usize, 23usize);
+        let plane: Vec<f32> = (0..w * h).map(|i| ((i * 7919 + i / 13) % 311) as f32).collect();
+        let mut got = vec![1.0; 3];
+        for (xs, ys) in [((0, w), (0, h)), ((5, 40), (3, 4)), ((17, 18), (2, 23)), ((9, 9), (0, 5))] {
+            column_minima(&plane, w, xs, ys, &mut got);
+            let want: Vec<f32> = (xs.0..xs.1)
+                .map(|x| (ys.0..ys.1).map(|y| plane[y * w + x]).fold(255.0, f32::min))
+                .collect();
+            assert_eq!(got, want, "{xs:?} {ys:?}");
+        }
+    }
+
     /// A 3-column, 4-row table emitted column by column comes back row by
     /// row; two columns of prose emitted column by column stay as they are.
     #[test]
@@ -1760,6 +1775,27 @@ pub fn split_vertical_columns(boxes: Vec<DetBox>) -> Vec<DetBox> {
     out
 }
 
+/// The smallest value of each column `x0..x1` over the rows `y0..y1` of a
+/// `w`-wide plane, at most 255, into `out`.
+///
+/// Walked by row: a minimum does not care about the order, and a row is
+/// contiguous where a column is one cache line per pixel.
+fn column_minima(
+    plane: &[f32],
+    w: usize,
+    (x0, x1): (usize, usize),
+    (y0, y1): (usize, usize),
+    out: &mut Vec<f32>,
+) {
+    out.clear();
+    out.resize(x1 - x0, 255.0);
+    for row in plane.chunks_exact(w).take(y1).skip(y0) {
+        for (m, &v) in out.iter_mut().zip(&row[x0..x1]) {
+            *m = if v < *m { v } else { *m };
+        }
+    }
+}
+
 pub fn split_at_white_corridor(
     boxes: Vec<DetBox>,
     gray: &[f32],
@@ -1791,6 +1827,7 @@ pub fn split_at_white_corridor(
     // variable is a statistic OVER the proposed cuts, so all must exist before
     // any is acted on.
     let mut proposed: Vec<(usize, usize)> = Vec::new(); // (box index, cut x)
+    let mut darkest: Vec<f32> = Vec::new();
     for (bi, b) in boxes.iter().enumerate() {
         let (x0, x1) = (b.x0.min(w), b.x1.min(w));
         let (y0, y1) = (b.y0.min(h), b.y1.min(h));
@@ -1800,16 +1837,15 @@ pub fn split_at_white_corridor(
         if x1.saturating_sub(x0) < min_run * 3 || y1 <= y0 {
             continue;
         }
+        // Interior only — the margins either side are white by construction.
+        let width = x1 - x0;
+        let (lo, hi) = (width / 10, width * 9 / 10);
         // A column is white when its DARKEST pixel is still light: one glyph
         // stroke anywhere down the box disqualifies it.
-        let white: Vec<bool> = (x0..x1)
-            .map(|x| (y0..y1).map(|y| gray[y * w + x]).fold(255.0, f32::min) > ink)
-            .collect();
-        // Interior only — the margins either side are white by construction.
-        let (lo, hi) = (white.len() / 10, white.len() * 9 / 10);
+        column_minima(gray, w, (x0 + lo, x0 + hi), (y0, y1), &mut darkest);
         let (mut run, mut i) = (0usize, 0usize);
-        while i <= white.len() {
-            if i < white.len() && white[i] && i >= lo && i < hi {
+        while i <= width {
+            if i >= lo && i < hi && darkest[i - lo] > ink {
                 run += 1;
             } else {
                 if run >= min_run {
