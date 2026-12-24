@@ -714,11 +714,7 @@ impl SmolVlm {
         drop(dec);
 
         let t_detok = crate::clock::Instant::now();
-        let decoded = m
-            .tokenizer
-            .decode(&out, true)
-            .map_err(|e| Error::Model(format!("detokenize: {e}")))?;
-        let answer = truncate_at_stop(&decoded, &opts.stop).trim().to_string();
+        let answer = detokenise(m, &out, &opts.stop)?;
         if let Some(tr) = &mut trace {
             tr.prefill_ms = dtrace.prefill_ms;
             tr.step_ms = dtrace.steps_ms;
@@ -726,6 +722,18 @@ impl SmolVlm {
         }
         Ok(answer)
     }
+}
+
+/// Generated ids to the answer: decode, cut at the first stop string, trim.
+///
+/// Factored out of `caption_traced` so `examples/ir_argus text` counts exactly
+/// the code a caption runs.
+fn detokenise(m: &Model, out: &[u32], stops: &[String]) -> Result<String> {
+    let decoded = m
+        .tokenizer
+        .decode(out, true)
+        .map_err(|e| Error::Model(format!("detokenize: {e}")))?;
+    Ok(truncate_at_stop(&decoded, stops).trim().to_string())
 }
 
 /// Chat template, tokenize, embed, splice: the assembled `inputs_embeds`.
@@ -838,6 +846,15 @@ impl SmolVlm {
             .lock()
             .map_err(|_| Error::Other("argus: decoder mutex poisoned".into()))?;
         Ok(assemble(m, &dec, &segs, blocks, planned)?.1)
+    }
+
+    /// The answer a caption would return for these generated ids: for
+    /// `examples/ir_argus text` only.
+    ///
+    /// # Errors
+    /// Whatever detokenising would return inside a caption.
+    pub fn detokenise_for_probe(&self, ids: &[u32], stops: &[String]) -> Result<String> {
+        detokenise(self.model()?, ids, stops)
     }
 }
 

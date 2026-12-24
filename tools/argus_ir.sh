@@ -5,7 +5,7 @@
 #   wsl bash tools/argus_ir.sh count <label> [modes...] [-c CORE]  # count a stashed binary
 #   wsl bash tools/argus_ir.sh run   <label> [modes...]      # build then count
 #
-# Modes: tile prefill decode caption pre assemble (default: all six).
+# Modes: see examples/ir_argus.rs (default: the everyday ones, minutes each).
 #
 # Build and count are split so that brick N can be counted (on its own core)
 # while brick N+1 builds: `count` only ever runs the binary stashed under its
@@ -34,7 +34,7 @@ while [ $# -gt 0 ]; do
         *) MODES+=("$1"); shift ;;
     esac
 done
-[ ${#MODES[@]} -eq 0 ] && MODES=(tile prefill decode caption pre assemble)
+[ ${#MODES[@]} -eq 0 ] && MODES=(pre frame assemble text tile2 prefill160 decode160 decode1142 generate caption_lite)
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -68,13 +68,16 @@ do_count() {
     for mode in "${MODES[@]}"; do
         local out="$OUT/$mode-$LABEL.out"
         local stdout ir threads
+        # `tile2` and `tile` share a region, as do `caption_lite` and `caption`.
+        local region="${mode%%[0-9]*}"
+        region="${region%_lite}"
         stdout="$(taskset -c "$CORE" valgrind --tool=callgrind --quiet \
-            --collect-atstart=no --toggle-collect="*ir_region_${mode}*" \
+            --collect-atstart=no --toggle-collect="*ir_region_${region}*" \
             --callgrind-out-file="$out" "$bin" "$mode" 2>"$OUT/$mode-$LABEL.stderr")" || {
             echo "$mode $LABEL FAILED — see $OUT/$mode-$LABEL.stderr" >&2; tail -5 "$OUT/$mode-$LABEL.stderr" >&2; continue; }
         ir="$(awk '/^summary:/ {print $2}' "$out")"
         threads="$(grep -c '^thread:' "$out" || true)"
-        printf '%-9s %-22s Ir %16s  threads=%s  %s\n' "$mode" "$LABEL" "$(printf "%'d" "$ir")" "${threads:-1}" "$stdout"
+        printf '%-13s %-22s Ir %16s  threads=%s  %s\n' "$mode" "$LABEL" "$(printf "%'d" "$ir")" "${threads:-1}" "$stdout"
         echo "$mode $LABEL $ir $stdout" >> "$OUT/ledger.txt"
     done
 }
