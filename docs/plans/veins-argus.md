@@ -313,5 +313,97 @@ Dropped before building: v01c, v04c (part of v04b), v06b, v07a, v10c, v13c, v15b
 - The vocabulary size was written into the loader; another one silently meant the slower tower. It is the table's own height now.
 - The stale comments in the table above.
 
-Still open: the process-global switch in `run_tower`; the dropped load error in `load_vb`; `tests/video_oracle.rs` passing without a
-model; a caption that reaches the last position of the text tower fails instead of returning what it has.
+Open at the end of batch 1 and fixed in round 2: the process-global switch in `run_tower`; the dropped load error in `load_vb`;
+`tests/video_oracle.rs` passing without a model; a caption that reaches the last position of the text tower.
+
+## Round 2: queued, not counted
+
+Batch 1's chain goes on. Each change is one commit, measured against the commit before it. Everything type-checks on x86-64 with
+the tests, and as a library on aarch64 and wasm32. **No count is in and no test has run yet**: every size below is an estimate from
+the map above, and the shares are of the mode as it stands at that point of the chain, which nobody has seen.
+
+Repairs of batch 1: the trace counts the passes that ran and no longer the tokens (`v13b-fix`); the test of the KV growth fails
+without the change (`fix-kv-growth-fix`).
+
+| label | vein | what | where it should show | gate |
+|---|---|---|---|---|
+| v11a | V11 | a tile's pixels to three float planes, eight at a time | pre, frame | exact |
+| v08a | V08 | the vision tower's linear layers on panels packed once at load, under a 3x32 register tile | tile2, caption_lite | float-close: vision_oracle |
+| v11c | V11 | the alpha channel dropped eight pixels at a time | frame | exact |
+| v05c | V05 | the gated MLP's activation in one walk | text modes | exact |
+| v08b | V08 | the text tower's linear layers on panels, one-row products included | prefill160, decode160, decode1142, generate | float-close: decode_oracle, engine_oracle |
+| v14d | V14 | text attention a block of rows at a time, on a key cache kept in panels | the same | float-close: the same |
+| v01d | V01 | attention's output is not zeroed first | prefill160 | exact |
+| v12c | V12 | nothing past the causal diagonal is computed but a register tile's corner | prefill160 | exact but for the sign of a zero |
+| v14f | V14 | vision attention a block of rows at a time; no 50 MB score matrix | tile2, caption_lite | float-close: vision_oracle |
+| v07c | V07 | the softmax row compiled into its block, constants once a block, no calls through pointers | attention everywhere | exact |
+| v10a | V10 | a shorter exp for the softmax row; the last partial vector under a mask | attention everywhere | float-close: 2e-5 of an element |
+| v09b | V09 | the row maximum on four vectors | attention everywhere | exact |
+| v06d | V06 | the rotary turn of a row vectorises | text modes | exact |
+| v09a | V09 | RMS norm's sums on four vectors | text modes | float-close: 2e-6 of an element |
+| v10b | V10 | SiLU and GELU on the shorter exp | tile2, text modes | float-close: 8e-6 |
+| v13a | V13 | the last layer answers for the last token only | prefill160, generate, caption_lite | float-close: decode_oracle |
+| v15e | V15 | token ids to text by table | text | exact |
+| v03b | V03 | a decode step on slices, with buffers kept between steps | decode160, decode1142, generate | exact |
+
+### Coverage
+
+| vein | on the chain | |
+|---|---|---|
+| V01 | v01a, v01d | v01a's gain lies inside v14c's: together they are one saving on AVX2. v01d shows only if the allocator reuses warm memory |
+| V02 | v02a, v02d | |
+| V03 | v03c, v03b | |
+| V04 | v04b, v04a, v04d | |
+| V05 | v05b, v05c | |
+| V06 | v06a, v06d | |
+| V07 | v07c | one. gemm's driver (v07a) went with gemm in v08a and v08b; v07b is far below the bar |
+| V08 | v08c, v08a, v08b | |
+| V09 | v09b, v09a | v09b was priced just below the bar in the old tower; it stands or falls with the count |
+| V10 | v10a, v10b | the same holds for v10b |
+| V11 | v11b, v11a, v11c | |
+| V12 | v12b, v12c | |
+| V13 | v13d, v13b, v13a | |
+| V14 | v14c, v14d, v14f | |
+| V15 | v15a, v15e | v15a's site is gone where the panels run: it is worth what it is worth where it stands |
+
+### Why the vision attention can be blocked now
+
+Every earlier attempt gave each block to gemm, which packed all the keys again for it. Here the keys are laid out once a layer, in
+the order the kernel reads, and no block packs anything. That removes the reason for those losses on paper; they were losses of
+wall clock, so only a clock can close this one.
+
+### Not built
+
+- v14a and v07a are inside v08a and v08b: the panels are packed at load and there is no driver of gemm's to improve.
+- v02c (gemm's packing threshold): the products it was about no longer go through gemm.
+- v02b, v12a: the chunk-major order and the chunk size belong to an attention that no longer runs where FMA is present.
+- v05a, the thumbnail in one walk: tiny once v11a and v14c are in.
+- v06c: the loop of v09a.
+- The argmax's second pass: ~30 K a step, 0.05 to 0.1 %, at or below the bar.
+- Zero fill of the KV caches: mostly fresh pages; at 1142 positions the old count shows 7.7 M for ~140 MB.
+
+### Defects
+
+Fixed, each with a test that fails without the change (`red2-r2` checks that):
+
+- Two captions at once could leave the kernels serial for good. The switch now belongs to the threads of the towers it is about.
+- Our tower's load error was dropped. `TextDecoder::fallback` and `SmolVlm::text_fallback` say why candle's tower runs, and when
+  neither loads the error has both reasons. This is reachable: a checkpoint whose head is its embedding table has no `lm_head`.
+- A generation that reached the tower's last position returned an error instead of its text. The budget now ends there.
+- `VlmOptions::stop` was only applied to the finished text. It now ends the generation.
+
+`tests/video_oracle.rs` took any error of the engine for a missing checkpoint and passed. It asks for the checkpoint first now. All
+oracle tests share one lookup, and with `FFAI_ARGUS_ORACLE` set to the directory of the dumps anything missing is a failure:
+
+```text
+FFAI_ARGUS_ORACLE=<dumps> FFAI_CACHE=<models> cargo test --release -p ffai-argus -- --test-threads=1
+```
+
+### Before any of this is called a win
+
+- The float-close changes need the vision, decode and engine oracles, run that way (`oracles-r2`; `oracles-base` is the same tests
+  on batch 1's code, so that a failure can be told from an old one). Until now these tests only ever printed SKIP in the runner's
+  checkout.
+- The wall clock, with threads. One-row products share their panels out over the pool, and the tower's threads and the tile
+  loop's workers now meet in other places than gemm's.
+- `ffai-demo` prints the pass count of `v13b-fix` and was not type-checked with it.
