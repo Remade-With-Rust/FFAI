@@ -401,18 +401,20 @@ have been compared.
 
 ### New changes
 
-One commit each, in this order. All claim the same bits.
+One commit each, in this order. All claim the same bits; for v12c that means the same
+bits on every row its test measures, not on every row there could be (see the review
+below). The veins are as they were booked after that review.
 
 | Id | Vein | What changed | Mode | Estimate | Test |
 |---|---|---|---|---|---|
-| v08b | V08 | the transposed convolutions' multiply-add loop in eight lanes | tts | 13 % | `transpose_channel_matches_scalar` |
-| v04b | V04 | the taps of a phase are stepped to, not tested for | tts | 1.6 % | `the_taps_of_a_phase_are_every_stride_th_one` and the tests against the framework |
-| v09a | V09 | frame energies of eight frames, one per lane | vad | 55 % | `square_sums_matches_scalar` |
+| v08b | V08 | the transposed convolutions' multiply-add loop in eight lanes | tts | 13 % | `transpose_channel_matches_every_tap` |
+| v04b | V04 | the taps of a phase are stepped to, not tested for | tts | 1.6 % | `transpose_channel_matches_every_tap` and the tests against the framework |
+| v09a | V09 | frame energies of eight frames, one per lane | vad only | 55 % of vad, 0.02 % of a transcription | `square_sums_matches_scalar` |
 | v04c | V04 | a phone's symbol from two tables by letter, no binary search | lex | 20 % | `parse_matches_the_search` |
 | v03b | V03 | the dictionary's phones in one list, the map sized up front | lex | 10 % | `load_matches_word_by_word` |
-| v11b | V11 | the dictionary's text read in place when it is ASCII | lex | 10 % | `load_matches_word_by_word` (both forms) |
+| v11b | V02 | the dictionary's text read in place when it is ASCII | lex | 10 % | `load_matches_word_by_word` (both forms) |
 | v15a | V15 | a short hash for the word tables, whose keys are the crate's own | lex, phon | 5-10 % | `different_words_hash_apart`, `pairs_keep_their_boundary_and_order` |
-| v13b | V13 | a word of the sentence is looked up once, not twice | phon | 3 % | `a_function_word_always_has_a_form` and the phonemizer's own tests |
+| v13b | V05 | a word of the sentence is looked up once, not twice | phon | 3 % | `a_function_word_always_has_a_form` and the phonemizer's own tests |
 | v14c | V14 | encoder self-attention in tiles of six rows | asr30, asr | 2-3 % | `tiles_match_scalar_bitwise` |
 | v06b | V06 | the mel frame loop walks slices of known length | mel | 8 % | `tests/oracle_mel.rs` |
 | v07b | V07 | the half precision product loops over its rows inside the kernel | asr | 0.2 % | `rows_match_scalar_bitwise` |
@@ -431,19 +433,19 @@ lanes; v09a, v14c and v07b keep the paths they had.
 
 | Vein | Changes on the chain | Weak point |
 |---|---|---|
-| V01 | v01e, v01c | both depend on what the count charges for clearing memory; v01e also takes away a copy, so the census has to say which vein it belongs to |
-| V02 | v02a, v02c | one mechanism (windows gathered element by element) in two networks |
+| V01 | v01e + v01c, one win | **one short**: one remedy in one file and one mode; report the summed delta, and only the part the census shows as clearing memory; the input copy v01e takes away is V02 |
+| V02 | v02a, v02c, v11b | v02a and v02c share the diagnosis (windows gathered element by element), not the remedy |
 | V03 | v03c, v03b | |
 | V04 | v04a, v04b, v04c | v04a is float-close |
-| V05 | v05c, v05a | |
+| V05 | v05c, v05a, v13b | |
 | V06 | v06c, v06b | v06c is overtaken by v14b |
-| V07 | v07a, v07b | v07a is overtaken by v14b; v07b is thin |
+| V07 | v07a + v07b, one win | **one short**: one remedy in one mode; v07a is overtaken by v14b, v07b is thin |
 | V08 | v08a, v08b | |
-| V09 | v09b, v09a | |
-| V10 | v10a, v10b | one mechanism (fused multiply-add as a library call) in two kernels |
-| V11 | v11a, v11b | |
+| V09 | v09b, v09a | v09a counts on `vad` alone |
+| V10 | v10a, v10b | the closest call: one patch (a fused multiply-add as a library call) on two kernels in two modes; a third commit of it would not count |
+| V11 | v11a | **one short** since v11b moved |
 | V12 | v12a, v12c | v12c pays only on tokens where a timestamp is forced |
-| V13 | v13d, v13b | v13d has to be read on the anchors of `voice` and `tts` together |
+| V13 | v13d | **one short** since v13b moved; v13a is a true candidate; v13d has to be read on the anchors of `voice` and `tts` together |
 | V14 | v14b, v14c | |
 | V15 | v15b, v15a | v15b used up v04d |
 
@@ -453,7 +455,50 @@ never add v14b against the first baseline to the other two.
 Fixed after the wins, with a test that fails without it: a typographic apostrophe
 split the word, so the voice read `don’t` as "don" and the letter t; and a sentence
 opening with a typographic quote was not cut from the one before. The three
-tests are queued on a branch with the fix taken back, where they must fail.
+tests are queued on a branch with the fix taken back, where they must fail. The fix
+itself had two faults, repaired below.
 
-Not built, next in order: v02b, v10c, v09c, v10h (the speaker pooling's softmax),
-v13a, v02g, v05b, v06a, v12b.
+Not built, next in order: v13a, and a second change each for V01, V07 and V11, which
+the review left one short; then v02b, v09c, v10h (the speaker pooling's softmax),
+v02g, v05b, v06a, v12b. v10c only as far as it is more than the patch of v10a and
+v10b.
+
+## Review of round 2: rulings and repairs
+
+Every finding was checked against the code; none was refused. Status of the repairs:
+**type-checked and queued, no test has run**.
+
+| Finding | Ruling | Repair |
+|---|---|---|
+| `5’10”` became the one word "five'ten" | right, and an old fault of the ASCII `5'10"` | `quote-fix-a`: in front of a digit the mark is a space, in every spelling. Tests `an_apostrophe_does_not_join_two_numbers`, `a_mark_between_numbers_separates_them` |
+| `canoe’s` lost the dictionary's word | right; 6,292 of 117,493 plain words have a possessive listed | `possessive-fix`: the stem is looked up and the plural sound put behind it. Test `an_unlisted_possessive_keeps_the_word` |
+| v12c: "to a sum of at least 1" | right: the 50,000 smallest values come first. A crafted chain of ties can move the last bits of the log probability, never the token | comments corrected. The commit's "bit for bit" reads: on every measured row, `mass_after_the_timestamp_rule_matches_the_whole_sum` being the oracle |
+| v04b: the test never calls the kernel | right, and the bit test of v08b ran one body on both sides | the loop that asks every tap is the oracle now, by bits, for the dispatched kernel and the plain body: `transpose_channel_matches_every_tap` takes the place of both tests |
+| the `lex` anchor hashed eight words | right | the instrument hashes the phones behind every line of the dictionary, outside the region, in a field of its own |
+| v14c: comments still said 4x16 | right | corrected |
+| v13b is not V13 | right: both lookups were read, one repeats the other | booked under V05 |
+| v11b is not V11 | right: the text was copied, no value changed its representation | booked under V02 |
+| v09a is no win in a transcription | right: about 190 frames, at most 0.2 M of 1.0-1.3 G | credited on `vad` alone |
+
+Same idea or not: v07a and v07b are one win, v01e and v01c are one win. v02a and v02c,
+v10a and v10b, v08b and v04b, v09a and v09b, v06b and v06c are two each. v04c, v03b,
+v11b and v15a are four, each against the commit before it; their shares of the first
+`lex` total do not add up.
+
+To look at when the results are in:
+
+- `phon` and `tts` must keep their anchors through both apostrophe repairs: the 200
+  sentences have no digit, and all three of their possessives are listed.
+- The `lex` line has a new field, so it cannot equal an older one as a whole. The old
+  loader under the new instrument is queued as `lex-old`, the tip as `lex-new`: these
+  two lines must be the same.
+- The branch `red3-r3` takes the first tap, the digit rule and the stem back; the four
+  new tests must fail there, and with them the comparison of the upsamplers with the
+  framework.
+- How sure the possessive rule is: of the 6,352 possessives the dictionary lists
+  beside their stem, 5,900 are the stem's phones and exactly the sound the rule adds.
+  Most of the others give the stem itself other phones, a few another ending.
+
+Seen on the way, not changed: a plural in `-ies` keeps a long vowel (`ladies` is
+lˈeɪdiːz, the reference says lˈeɪdiz), and so does a listed possessive such as
+`city's`; a listed possessive after a sibilant has ɪz or əz where the rule has ᵻz.
