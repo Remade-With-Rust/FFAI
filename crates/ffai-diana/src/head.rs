@@ -267,14 +267,7 @@ impl Head {
         // both sides and compiles to packed compares. Same strict `>`, so
         // the maximum (and its treatment of NaN) is unchanged; the result
         // only records the value, never which class produced it.
-        let mut maxes = vec![f32::NEG_INFINITY; a];
-        for row in s[..nc * a].chunks_exact(a) {
-            for (m, &v) in maxes.iter_mut().zip(row) {
-                if v > *m {
-                    *m = v;
-                }
-            }
-        }
+        let maxes = class_maxima(&s[..nc * a], a);
         let mut best: Vec<(usize, f32)> = maxes.into_iter().enumerate().collect();
         // Partition, do not sort. Stage one only needs the top-k SET — its
         // order is irrelevant because stage two re-ranks the whole block. A
@@ -423,4 +416,138 @@ pub struct DecodedBox {
     pub y1: f32,
     pub class_id: u32,
     pub confidence: f32,
+}
+
+/// The largest of each anchor's class scores; `rows` is one row of `a`
+/// anchors per class. `NEG_INFINITY` where nothing exceeds it, NaN included.
+fn class_maxima(rows: &[f32], a: usize) -> Vec<f32> {
+    let mut maxes = vec![f32::NEG_INFINITY; a];
+    #[cfg(target_arch = "x86_64")]
+    if a >= 8 && crate::silu::avx2_enabled() {
+        // SAFETY: `avx2_enabled()` verified AVX2; `a >= 8`.
+        #[allow(unsafe_code)]
+        unsafe {
+            raise_maxima_avx2(rows, &mut maxes);
+        }
+        return maxes;
+    }
+    raise_maxima(rows, &mut maxes);
+    maxes
+}
+
+/// `m = max(m, v)` down every column of `rows`, `v` only where it is strictly
+/// greater.
+///
+/// A select, not a conditional store: a store the compiler may not invent
+/// keeps the loop scalar, a select is one packed maximum.
+fn raise_maxima(rows: &[f32], maxes: &mut [f32]) {
+    if maxes.is_empty() {
+        return;
+    }
+    for row in rows.chunks_exact(maxes.len()) {
+        for (m, &v) in maxes.iter_mut().zip(row) {
+            *m = if v > *m { v } else { *m };
+        }
+    }
+}
+
+/// [`raise_maxima`] eight anchors at a time and four classes per walk, so the
+/// running maxima are loaded and stored once for four rows.
+///
+/// `_mm256_max_ps(v, m)` is `if v > m { v } else { m }` lane by lane, NaN and
+/// equal zeros included, because it returns its SECOND operand for both. The
+/// anchors past the last whole vector are covered by one that overlaps:
+/// raising a maximum twice by the same value changes nothing.
+///
+/// aarch64 and wasm32 use the portable form: their packed maximum propagates
+/// NaN, and the select compiles to a compare and a blend.
+///
+/// # Safety
+///
+/// The CPU has AVX2 and `maxes.len() >= 8`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+unsafe fn raise_maxima_avx2(rows: &[f32], maxes: &mut [f32]) {
+    use std::arch::x86_64::{_mm256_loadu_ps, _mm256_max_ps, _mm256_storeu_ps};
+
+    /// # Safety
+    ///
+    /// `rows` is valid for `N * a` floats, `m` for `a`, and `a >= 8`.
+    #[target_feature(enable = "avx2")]
+    unsafe fn walk<const N: usize>(rows: *const f32, a: usize, m: *mut f32) {
+        let step = |i: usize| {
+            // SAFETY: every use has `i + 8 <= a`.
+            unsafe {
+                let mut v = _mm256_loadu_ps(m.add(i));
+                for r in 0..N {
+                    v = _mm256_max_ps(_mm256_loadu_ps(rows.add(r * a + i)), v);
+                }
+                _mm256_storeu_ps(m.add(i), v);
+            }
+        };
+        let mut i = 0;
+        while i + 8 <= a {
+            step(i);
+            i += 8;
+        }
+        if i < a {
+            step(a - 8);
+        }
+    }
+
+    let a = maxes.len();
+    let m = maxes.as_mut_ptr();
+    let fours = rows.chunks_exact(4 * a);
+    let rest = fours.remainder();
+    for four in fours {
+        // SAFETY: `four` is `4 * a` floats, `maxes` is `a`, `a >= 8`.
+        unsafe { walk::<4>(four.as_ptr(), a, m) }
+    }
+    for row in rest.chunks_exact(a) {
+        // SAFETY: `row` is `a` floats; the rest as above.
+        unsafe { walk::<1>(row.as_ptr(), a, m) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every number of classes modulo the walk and of anchors modulo a vector,
+    /// with NaN, infinities and both zeros in the rows.
+    #[test]
+    fn class_maxima_match_the_scalar_rule() {
+        let mut s = 9u32;
+        for a in (1..=20usize).chain([63, 100]) {
+            for nc in 0..=9usize {
+                let rows: Vec<f32> = (0..nc * a)
+                    .map(|_| {
+                        s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        match (s >> 8) % 12 {
+                            0 => f32::NAN,
+                            1 => f32::NEG_INFINITY,
+                            2 => 0.0,
+                            3 => -0.0,
+                            4 if a % 5 == 0 => f32::INFINITY,
+                            _ => (s >> 12) as f32 / 65_536.0 - 8.0,
+                        }
+                    })
+                    .collect();
+                let mut want = vec![f32::NEG_INFINITY; a];
+                for row in rows.chunks_exact(a) {
+                    for (m, &v) in want.iter_mut().zip(row) {
+                        if v > *m {
+                            *m = v;
+                        }
+                    }
+                }
+                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&class_maxima(&rows, a)), bits(&want), "a={a} nc={nc}");
+                let mut portable = vec![f32::NEG_INFINITY; a];
+                raise_maxima(&rows, &mut portable);
+                assert_eq!(bits(&portable), bits(&want), "portable a={a} nc={nc}");
+            }
+        }
+    }
 }
