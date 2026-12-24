@@ -348,11 +348,9 @@ pub fn resize_lanczos_u8(
     if sw == dw && sh == dh {
         return src.to_vec();
     }
+    let tx = (sw != dw).then(|| build_fixed_taps(sw, dw));
     // Horizontal: (sh, sw) -> (sh, dw), quantised to u8.
-    let mid: Vec<u8> = if sw == dw {
-        src.to_vec()
-    } else {
-        let t = build_fixed_taps(sw, dw);
+    let mid: Vec<u8> = if let Some(t) = &tx {
         let avx2 = have_avx2();
         // Consumed only by the x86_64 arm below.
         #[cfg(not(target_arch = "x86_64"))]
@@ -370,19 +368,29 @@ pub fn resize_lanczos_u8(
                     // SAFETY: `avx2` was probed by `have_avx2()` above.
                     #[allow(unsafe_code)]
                     unsafe {
-                        horizontal_row_avx2(orow, srow, &t, channels);
+                        horizontal_row_avx2(orow, srow, t, channels);
                     }
                     return;
                 }
-                horizontal_row(orow, srow, &t, channels);
+                horizontal_row(orow, srow, t, channels);
             });
         out
+    } else {
+        src.to_vec()
     };
     if sh == dh {
         return mid;
     }
     // Vertical: (sh, dw) -> (dh, dw), on the u8 intermediate.
-    let t = build_fixed_taps(sh, dh);
+    let own;
+    let t = match &tx {
+        // A square image scales the same way along both axes: one table.
+        Some(tx) if (sw, dw) == (sh, dh) => tx,
+        _ => {
+            own = build_fixed_taps(sh, dh);
+            &own
+        }
+    };
     let wide = dw * channels;
     let avx2 = have_avx2();
     // Consumed only by the x86_64 arm below.
