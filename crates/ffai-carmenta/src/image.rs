@@ -1001,8 +1001,8 @@ pub fn ok<T>(r: CandleResult<T>) -> Result<T> {
 mod tests {
     use super::*;
 
-    /// A size the buffer does not back is an error in every format, also when
-    /// the number of pixels does not fit 32 bits (this one wraps to zero).
+    /// The column table and the padded rows against the resize written out per
+    /// pixel, to the bit.
     #[test]
     fn bicubic_matches_the_per_pixel_form() {
         /// The resize as it was: position and weights worked out per pixel,
@@ -1083,6 +1083,8 @@ mod tests {
         }
     }
 
+    /// A size the buffer does not back is an error in every format, also when
+    /// the number of pixels does not fit 32 bits (this one wraps to zero).
     #[test]
     fn gray_refuses_a_size_the_buffer_does_not_back() {
         for format in [PixelFormat::Gray8, PixelFormat::Rgb8, PixelFormat::Rgba8] {
