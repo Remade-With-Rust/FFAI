@@ -9,7 +9,7 @@ use tokenizers::Tokenizer;
 use tokenizers::decoders::DecoderWrapper;
 
 /// The bytes every token id adds to a text; none, for a special token.
-pub(crate) struct Pieces {
+pub struct Pieces {
     bytes: Vec<u8>,
     /// Where each id's bytes start, and where the last one's end.
     starts: Vec<u32>,

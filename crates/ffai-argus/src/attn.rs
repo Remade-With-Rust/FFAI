@@ -29,7 +29,7 @@ const MOST_ROWS: usize = 63;
 const MOST_SCORES: usize = 48 * 1024;
 
 /// Head widths the kernel has a stride for.
-pub(crate) const fn takes(hd: usize) -> bool {
+pub const fn takes(hd: usize) -> bool {
     hd == 32 || hd == 64
 }
 
@@ -177,7 +177,7 @@ fn block_rows(rows: usize, keys: usize, threads: usize) -> usize {
 
 /// `RoPE`'s cos and sin tables, `hd / 2` floats a position.
 #[derive(Clone, Copy)]
-pub(crate) struct Turns<'a> {
+pub struct Turns<'a> {
     pub cos: &'a [f32],
     pub sin: &'a [f32],
 }
@@ -185,13 +185,13 @@ pub(crate) struct Turns<'a> {
 /// What [`Kv::attend_one`] writes on its way. `scores` stays empty: only its
 /// room is used.
 #[derive(Default)]
-pub(crate) struct Scratch {
+pub struct Scratch {
     q: Vec<f32>,
     scores: Vec<f32>,
 }
 
 /// One layer's KV cache.
-pub(crate) struct Kv {
+pub struct Kv {
     heads: usize,
     hd: usize,
     cap: usize,
@@ -453,7 +453,7 @@ unsafe fn transpose_plus(o: *mut f32, x: *const f32, xs: usize, bias: *const f32
 /// The heads' keys and values go into the kernel's order once an item. Rows of q
 /// are made, scored and used a block at a time, so the `heads * seq * seq` scores
 /// (50 MB for a tile) are never all there.
-pub(crate) fn attend_all(x: &[f32], bias: &[f32], seq: usize, heads: usize, hd: usize, parallel: bool) -> Vec<f32> {
+pub fn attend_all(x: &[f32], bias: &[f32], seq: usize, heads: usize, hd: usize, parallel: bool) -> Vec<f32> {
     let hidden = heads * hd;
     let wide = 3 * hidden;
     assert!(

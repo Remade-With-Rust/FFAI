@@ -11,7 +11,7 @@ use ffai_core::fastmath;
 /// One walk over the three rows, where `fastmath::silu_mul_into` copies the gate
 /// into `o` and then walks `o` again. Without AVX2 and FMA the shared one runs; it
 /// has no NEON form either.
-pub(crate) fn silu_mul(o: &mut [f32], gate: &[f32], up: &[f32]) {
+pub fn silu_mul(o: &mut [f32], gate: &[f32], up: &[f32]) {
     assert!(o.len() == gate.len() && gate.len() == up.len(), "rows of different lengths");
     #[cfg(target_arch = "x86_64")]
     if crate::kern::have_fma() {
@@ -27,7 +27,7 @@ pub(crate) fn silu_mul(o: &mut [f32], gate: &[f32], up: &[f32]) {
 
 /// `o[i] = gelu_tanh(x[i] + bias[i])`, and `fastmath::gelu_tanh_bias_into` without
 /// AVX2 and FMA.
-pub(crate) fn gelu_plus(o: &mut [f32], x: &[f32], bias: &[f32]) {
+pub fn gelu_plus(o: &mut [f32], x: &[f32], bias: &[f32]) {
     assert!(o.len() == x.len() && x.len() == bias.len(), "rows of different lengths");
     #[cfg(target_arch = "x86_64")]
     if crate::kern::have_fma() {
@@ -124,7 +124,7 @@ unsafe fn gelu_plus_avx2(o: &mut [f32], x: &[f32], bias: &[f32]) {
 /// row's last few elements one at a time.
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy)]
-pub(crate) struct Exp {
+pub struct Exp {
     log2e: Vector,
     magic: Vector,
     lo: Vector,
@@ -289,7 +289,7 @@ impl Exp {
 /// The shared kernels, where [`crate::attn`] is built but never entered.
 #[cfg(not(target_arch = "x86_64"))]
 #[derive(Clone, Copy)]
-pub(crate) struct Exp(fastmath::RowKernels);
+pub struct Exp(fastmath::RowKernels);
 
 #[cfg(not(target_arch = "x86_64"))]
 impl Exp {
@@ -317,7 +317,7 @@ impl Exp {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(unsafe_code)]
-pub(crate) unsafe fn rms(o: &mut [f32], i: &[f32], w: &[f32], eps: f64) {
+pub unsafe fn rms(o: &mut [f32], i: &[f32], w: &[f32], eps: f64) {
     use std::arch::x86_64::{_mm256_fmadd_ps, _mm256_loadu_ps};
     let n = i.len();
     assert!(o.len() == n && w.len() == n, "rows of different lengths");
@@ -344,7 +344,7 @@ pub(crate) unsafe fn rms(o: &mut [f32], i: &[f32], w: &[f32], eps: f64) {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(unsafe_code)]
-pub(crate) unsafe fn add_rms(s: &mut [f32], o: &mut [f32], x: &[f32], y: &[f32], w: &[f32], eps: f64) {
+pub unsafe fn add_rms(s: &mut [f32], o: &mut [f32], x: &[f32], y: &[f32], w: &[f32], eps: f64) {
     use std::arch::x86_64::{_mm256_add_ps, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_storeu_ps};
     let n = s.len();
     assert!(o.len() == n && x.len() == n && y.len() == n && w.len() == n, "rows of different lengths");

@@ -18,7 +18,7 @@ use crate::par::prelude::*;
 use std::mem::MaybeUninit;
 
 /// Outputs to a panel: four vectors.
-pub(crate) const WIDE: usize = 32;
+pub const WIDE: usize = 32;
 /// Activation rows to a register tile.
 const ROWS: usize = 3;
 /// Inputs a panel is cut to: 24 KB of weights.
@@ -29,7 +29,7 @@ const SERIAL_BELOW: usize = 1 << 19;
 
 /// Do this machine's vectors run the kernels here? Probed once.
 #[allow(clippy::missing_const_for_fn)]
-pub(crate) fn have_fma() -> bool {
+pub fn have_fma() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         static YES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -44,7 +44,7 @@ pub(crate) fn have_fma() -> bool {
 }
 
 /// Floats that start on a cache line, so no vector load crosses one.
-pub(crate) struct Aligned {
+pub struct Aligned {
     buf: Vec<f32>,
     from: usize,
     len: usize,
@@ -74,7 +74,7 @@ impl std::ops::DerefMut for Aligned {
 /// A `(outs, ins)` weight in the order the kernel reads it: for each 32 outputs
 /// and each input, the 32 weights between them. The last panel is filled up
 /// with zeros.
-pub(crate) struct Panels {
+pub struct Panels {
     ins: usize,
     outs: usize,
     data: Aligned,
@@ -181,7 +181,7 @@ impl Panels {
 }
 
 /// Floats, for a kernel that takes room for them and leaves floats in it.
-pub(crate) fn as_room(floats: &mut [f32]) -> &mut [MaybeUninit<f32>] {
+pub const fn as_room(floats: &mut [f32]) -> &mut [MaybeUninit<f32>] {
     // SAFETY: the same memory under a type that asks less of it. Every kernel of
     // this crate stores nothing but floats there.
     #[allow(unsafe_code)]
@@ -198,7 +198,7 @@ fn task_rows(rows: usize, threads: usize) -> usize {
 
 /// The shape of one product: `outs` outputs from `ins` inputs, a panel of
 /// weights every `panel` floats, `depth` inputs at a time ([`depth`]).
-pub(crate) struct Block {
+pub struct Block {
     pub panel: usize,
     pub ins: usize,
     pub outs: usize,
@@ -211,7 +211,7 @@ pub(crate) struct Block {
 ///
 /// Every sum is added up in an order that this alone decides, so it goes by the
 /// rows of the whole product and never by one task's share of them.
-pub(crate) const fn depth(rows: usize, ins: usize) -> usize {
+pub const fn depth(rows: usize, ins: usize) -> usize {
     if rows <= ROWS { ins } else { DEPTH }
 }
 
@@ -225,7 +225,7 @@ pub(crate) const fn depth(rows: usize, ins: usize) -> usize {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(unsafe_code, clippy::too_many_arguments)]
-pub(crate) unsafe fn product<const STEP: usize>(
+pub unsafe fn product<const STEP: usize>(
     b: &Block,
     m: usize,
     x: *const f32,
@@ -285,7 +285,7 @@ pub(crate) unsafe fn product<const STEP: usize>(
 /// As `product`, but for the features.
 #[cfg(any(test, not(target_arch = "x86_64")))]
 #[allow(unsafe_code, clippy::too_many_arguments)]
-pub(crate) unsafe fn plain_product<const STEP: usize>(
+pub unsafe fn plain_product<const STEP: usize>(
     b: &Block,
     m: usize,
     x: *const f32,
@@ -307,7 +307,7 @@ pub(crate) unsafe fn plain_product<const STEP: usize>(
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-pub(crate) use plain_product as product;
+pub use plain_product as product;
 
 /// One panel under `m` rows, three at a time.
 ///
@@ -488,7 +488,7 @@ unsafe fn row64<const STEP: usize>(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+pub mod tests {
     use super::*;
 
     /// Floats in [-1, 1) that repeat nowhere near a panel.
