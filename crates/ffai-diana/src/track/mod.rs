@@ -434,7 +434,6 @@ impl ByteTrack {
             }
         };
 
-        let mut still_unmatched: Vec<usize> = unmatched_tracks.clone();
         for (ti, di) in &pairs {
             let track_idx = unmatched_tracks[*ti];
             let det = hi[*di];
@@ -443,18 +442,19 @@ impl ByteTrack {
         }
         // Every track aged by one above and `apply` set the matched ones back
         // to zero, so the age says who is still open.
-        still_unmatched.retain(|&i| self.tracks[i].time_since_update != 0);
-        unmatched_tracks = still_unmatched;
+        unmatched_tracks.retain(|&i| self.tracks[i].time_since_update != 0);
 
         // ---- pass 2: LOW-score detections against what is left ----
         //
         // This is the algorithm. A box the detector scored 0.2 is usually a
         // person behind something, and matching it keeps the identity alive
         // instead of ending the track and starting a new one when they emerge.
-        let pass2: Vec<usize> = if self.cfg.pass2_lost {
-            unmatched_tracks.clone()
+        let not_lost: Vec<usize>;
+        let pass2: &[usize] = if self.cfg.pass2_lost {
+            &unmatched_tracks
         } else {
-            unmatched_tracks.iter().copied().filter(|&i| self.tracks[i].state != TrackState::Lost).collect()
+            not_lost = unmatched_tracks.iter().copied().filter(|&i| self.tracks[i].state != TrackState::Lost).collect();
+            &not_lost
         };
         if !pass2.is_empty() && !lo.is_empty() {
             let t_boxes: Vec<[f32; 4]> =
@@ -470,15 +470,13 @@ impl ByteTrack {
                 assign::forbid_cross_class_flat(&mut c2, &tc, &dc);
             }
             let pairs = assign::assign_flat(&c2, 0.5);
-            let mut left = unmatched_tracks.clone();
             for (ti, di) in &pairs {
                 let track_idx = pass2[*ti];
                 let det = lo[*di];
                 self.apply(track_idx, boxes[det], scores[det], classes[det]);
                 matched_dets[det] = true;
             }
-            left.retain(|&i| self.tracks[i].time_since_update != 0);
-            unmatched_tracks = left;
+            unmatched_tracks.retain(|&i| self.tracks[i].time_since_update != 0);
         }
 
         // ---- pass 3: leftovers to the UNCONFIRMED tracks ----
