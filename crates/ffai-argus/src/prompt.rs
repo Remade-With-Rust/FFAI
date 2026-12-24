@@ -312,9 +312,111 @@ pub fn merge_compact(
     Tensor::from_vec(out, (1, input_ids.len(), dim), &device)
 }
 
+/// [`merge_compact`] straight from the tower's blocks, one `(tokens, dim)`
+/// tensor a tile, in tile order.
+///
+/// Stacking the blocks into one tensor first copied every image vector once
+/// more, 2.5 MB for a 17-tile still, only for the merge to copy it again.
+///
+/// # Errors
+/// If the counts disagree with `input_ids`, or a block is not `dim` wide.
+pub(crate) fn merge_blocks(
+    text_rows: &candle_core::Tensor,
+    blocks: &[candle_core::Tensor],
+    input_ids: &[i64],
+    image_token_id: i64,
+) -> candle_core::Result<candle_core::Tensor> {
+    use candle_core::Tensor;
+    let tr = text_rows.flatten_to(text_rows.rank() - 2)?.contiguous()?;
+    let (n_text, dim) = tr.dims2()?;
+    let blocks = blocks.iter().map(Tensor::contiguous).collect::<candle_core::Result<Vec<_>>>()?;
+    let mut n_img = 0;
+    for b in &blocks {
+        let (n, d) = b.dims2()?;
+        if d != dim {
+            candle_core::bail!("image vectors are {d}-dim but text embeds are {dim}-dim");
+        }
+        n_img += n;
+    }
+    let n_img_pos = input_ids.iter().filter(|&&t| t == image_token_id).count();
+    if n_img_pos != n_img || n_text + n_img != input_ids.len() {
+        candle_core::bail!(
+            "merge: {n_text} text rows + {n_img} image vectors for {} ids ({n_img_pos} image positions)",
+            input_ids.len()
+        );
+    }
+    let (ts, tl) = tr.storage_and_layout();
+    let mut text = host_f32(&ts, tl)?.chunks_exact(dim);
+    let held: Vec<_> = blocks.iter().map(Tensor::storage_and_layout).collect();
+    let imgs = held.iter().map(|(s, l)| host_f32(s, l)).collect::<candle_core::Result<Vec<_>>>()?;
+    let mut image = imgs.iter().flat_map(|b| b.chunks_exact(dim));
+    let mut out: Vec<f32> = Vec::with_capacity(input_ids.len() * dim);
+    for &tok in input_ids {
+        let row = if tok == image_token_id { image.next() } else { text.next() };
+        // The counts were checked above, so neither side runs out.
+        out.extend_from_slice(row.unwrap_or_default());
+    }
+    Tensor::from_vec(out, (1, input_ids.len(), dim), text_rows.device())
+}
+
+/// The floats of a contiguous CPU `f32` tensor, where they lie.
+fn host_f32<'a>(
+    storage: &'a candle_core::Storage,
+    layout: &candle_core::Layout,
+) -> candle_core::Result<&'a [f32]> {
+    match (storage, layout.contiguous_offsets()) {
+        (candle_core::Storage::Cpu(candle_core::CpuStorage::F32(v)), Some((o, e))) => Ok(&v[o..e]),
+        _ => candle_core::bail!("merge expects contiguous f32 CPU tensors"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use candle_core::{Device, Tensor};
+
+    /// `blocks` image tiles of `per` vectors between text runs, as (text rows,
+    /// tiles, ids). Every row is distinct, so a shifted copy cannot pass.
+    fn fixture(tiles: usize, per: usize, dim: usize) -> (Tensor, Vec<Tensor>, Vec<i64>) {
+        let d = Device::Cpu;
+        let mut ids = vec![1i64, 2];
+        for t in 0..tiles {
+            ids.push(10 + t as i64);
+            ids.extend(std::iter::repeat_n(99, per));
+        }
+        ids.extend([3, 4, 5]);
+        let n_text = ids.iter().filter(|&&i| i != 99).count();
+        let text = Tensor::arange(0f32, (n_text * dim) as f32, &d).expect("text");
+        let img = Tensor::arange(1e5f32, 1e5 + (tiles * per * dim) as f32, &d).expect("img");
+        let img = img.reshape((tiles, per, dim)).expect("tiles");
+        // Views at an offset into one tensor, as the tower's tiles can be.
+        let blocks = (0..tiles).map(|t| img.get(t).expect("block")).collect();
+        (text.reshape((1, n_text, dim)).expect("rows"), blocks, ids)
+    }
+
+    fn bits(t: &Tensor) -> Vec<u32> {
+        let v = t.flatten_all().expect("flat").to_vec1::<f32>().expect("vec");
+        v.into_iter().map(f32::to_bits).collect()
+    }
+
+    #[test]
+    fn merging_from_the_blocks_matches_merging_from_their_stack() {
+        for (tiles, per, dim) in [(1, 4, 3), (5, 7, 8), (17, 64, 24)] {
+            let (text, blocks, ids) = fixture(tiles, per, dim);
+            let stacked = Tensor::stack(&blocks, 0).expect("stack");
+            let want = merge_compact(&text, &stacked, &ids, 99).expect("stacked");
+            let got = merge_blocks(&text, &blocks, &ids, 99).expect("blocks");
+            assert_eq!(got.dims(), want.dims());
+            assert_eq!(bits(&got), bits(&want), "{tiles} tiles of {per}");
+        }
+    }
+
+    #[test]
+    fn a_missing_block_is_refused() {
+        let (text, blocks, ids) = fixture(3, 4, 6);
+        let e = merge_blocks(&text, &blocks[..2], &ids, 99).expect_err("two tiles for three");
+        assert!(e.to_string().contains("image positions"), "{e}");
+    }
 
     #[test]
     fn geometry_gives_smolvlm_64_tokens_per_tile() {

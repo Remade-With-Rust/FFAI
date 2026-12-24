@@ -821,7 +821,6 @@ fn assemble(
             m.max_positions
         )));
     }
-    let image_hidden = Tensor::stack(blocks, 0)?;
     // Embed only the TEXT positions: every image position's embedding was
     // looked up and then overwritten by the merge.
     let text_ids: Vec<u32> = raw
@@ -833,7 +832,7 @@ fn assemble(
     let n_text = text_ids.len();
     let id_tensor = Tensor::from_vec(text_ids, (1, n_text), &m.device)?;
     let text_embeds = dec.embed(&id_tensor)?;
-    let merged = crate::prompt::merge_compact(&text_embeds, &image_hidden, &ids, m.image_token_id)?;
+    let merged = crate::prompt::merge_blocks(&text_embeds, blocks, &ids, m.image_token_id)?;
     Ok((ids, merged))
 }
 
