@@ -453,7 +453,7 @@ impl Layer {
             let t = prof::now();
             let attn = crate::mm::with_floats(&qkv, |x| {
                 crate::mm::with_floats(bias, |bias| {
-                    crate::attn::attend_all(x, bias, seq, self.heads, self.head_dim, kernels_parallel())
+                    crate::attn::attend_all(x, bias, seq, self.heads, self.head_dim)
                 })
             })??;
             prof::add("attention", t);

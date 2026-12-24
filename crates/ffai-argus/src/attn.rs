@@ -459,7 +459,11 @@ unsafe fn transpose_plus(o: *mut f32, x: *const f32, xs: usize, bias: *const f32
 /// The heads' keys and values go into the kernel's order once an item. Rows of q
 /// are made, scored and used a block at a time, so the `heads * seq * seq` scores
 /// (50 MB for a tile) are never all there.
-pub fn attend_all(x: &[f32], bias: &[f32], seq: usize, heads: usize, hd: usize, parallel: bool) -> Vec<f32> {
+///
+/// Shared out over the pool wherever there is one, as [`crate::kern::Panels`]
+/// shares out the linear layers around it: a tower whose elementwise kernels have
+/// stood down for the tile loop still takes the idle cores for its products.
+pub fn attend_all(x: &[f32], bias: &[f32], seq: usize, heads: usize, hd: usize) -> Vec<f32> {
     let hidden = heads * hd;
     let wide = 3 * hidden;
     assert!(
@@ -467,7 +471,8 @@ pub fn attend_all(x: &[f32], bias: &[f32], seq: usize, heads: usize, hd: usize, 
         "{} floats for items of {seq}x3x{heads}x{hd}",
         x.len()
     );
-    let threads = if parallel { crate::par::current_num_threads() } else { 1 };
+    let threads = crate::par::current_num_threads();
+    let parallel = threads > 1;
     let keys = seq.next_multiple_of(WIDE);
     let m = block_rows(seq, keys, threads);
     let len = x.len() / 3;
@@ -535,7 +540,7 @@ pub fn attend_all(x: &[f32], bias: &[f32], seq: usize, heads: usize, hd: usize, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kern::tests::noise;
+    use crate::kern::tests::{bits, in_pool, noise};
 
     /// The same attention in f64, one score at a time.
     fn plain(q: &[f32], k: &[f32], v: &[f32], hd: usize, keys: usize) -> Vec<f64> {
@@ -558,9 +563,11 @@ mod tests {
             let (heads, hidden) = (3, 3 * hd);
             let x: Vec<f32> = noise(items * seq * 3 * hidden, 5).iter().map(|x| x * 0.5).collect();
             let bias = noise(3 * hidden, 8);
-            let got = attend_all(&x, &bias, seq, heads, hd, true);
-            let serial = attend_all(&x, &bias, seq, heads, hd, false);
-            assert!(got.iter().zip(&serial).all(|(a, b)| a.to_bits() == b.to_bits()), "threads change nothing");
+            let run = || attend_all(&x, &bias, seq, heads, hd);
+            let got = in_pool(1, run);
+            for threads in [3, 8] {
+                assert!(bits(&in_pool(threads, run)) == bits(&got), "{hd}x{seq}: {threads} threads change nothing");
+            }
             assert_eq!(got.len(), items * seq * hidden);
             let sums: Vec<f32> = x.chunks(3 * hidden).flat_map(|r| r.iter().zip(&bias).map(|(a, b)| a + b)).collect();
             for (n, item) in sums.chunks(seq * 3 * hidden).enumerate() {
