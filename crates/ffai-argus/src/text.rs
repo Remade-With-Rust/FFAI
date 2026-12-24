@@ -1585,7 +1585,10 @@ impl TextTower {
             let row = &mut s.wide[..qw + kw];
             qkv.mul_to(&s.normed, row);
             kv.append(row, qw + kw, qw, pos, turns);
-            kv.attend_one(row, c.heads, pos, turns, &mut s.attention, crate::kern::as_room(&mut s.attended));
+            // SAFETY: `attend_one` stores nothing but floats.
+            #[allow(unsafe_code)]
+            let attended = unsafe { crate::kern::as_room(&mut s.attended) };
+            kv.attend_one(row, c.heads, pos, turns, &mut s.attention, attended);
             o.mul_to(&s.attended, &mut s.out);
             add_rms_dispatch(fma, &mut s.sum, &mut s.normed, &s.out, &s.x, &blk.ln2_host, c.eps);
             let row = &mut s.wide[..2 * c.inter];

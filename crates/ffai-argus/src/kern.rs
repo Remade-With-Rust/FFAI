@@ -122,12 +122,18 @@ impl Panels {
 
     /// [`Panels::mul`] over floats that are there already.
     pub(crate) fn mul_to(&self, x: &[f32], dst: &mut [f32]) {
-        self.write(x, 0, self.outs, as_room(dst), false);
+        // SAFETY: `write` stores nothing but floats.
+        #[allow(unsafe_code)]
+        let dst = unsafe { as_room(dst) };
+        self.write(x, 0, self.outs, dst, false);
     }
 
     /// `dst += x @ w^T`.
     pub(crate) fn mul_add(&self, x: &[f32], dst: &mut [f32]) {
-        self.write(x, 0, self.outs, as_room(dst), true);
+        // SAFETY: `write` stores nothing but floats.
+        #[allow(unsafe_code)]
+        let dst = unsafe { as_room(dst) };
+        self.write(x, 0, self.outs, dst, true);
     }
 
     /// Writes every element of `dst`, and reads none unless `add`, for which all
@@ -181,10 +187,14 @@ impl Panels {
 }
 
 /// Floats, for a kernel that takes room for them and leaves floats in it.
-pub const fn as_room(floats: &mut [f32]) -> &mut [MaybeUninit<f32>] {
-    // SAFETY: the same memory under a type that asks less of it. Every kernel of
-    // this crate stores nothing but floats there.
-    #[allow(unsafe_code)]
+///
+/// # Safety
+/// Store nothing there but initialised floats: `floats` holds what was stored
+/// once the borrow is over.
+#[allow(unsafe_code)]
+pub const unsafe fn as_room(floats: &mut [f32]) -> &mut [MaybeUninit<f32>] {
+    // SAFETY: the same memory under a type of the same layout that asks less of
+    // it; what is stored there is the caller's promise.
     unsafe {
         &mut *(std::ptr::from_mut(floats) as *mut [MaybeUninit<f32>])
     }
