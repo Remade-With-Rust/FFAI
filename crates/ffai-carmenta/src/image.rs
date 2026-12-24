@@ -8,15 +8,12 @@ use candle_core::{Device, Result as CandleResult, Tensor};
 use ffai_core::error::{Error, Result};
 use ffai_core::types::{ImageBuffer, PixelFormat};
 
-/// Grayscale plane (0..255 f32) from any supported pixel format, ITU-R 601
-/// luma coefficients — the same conversion cv2's BGR2GRAY applies in the
-/// reference pipeline.
+/// The number of pixels `img` claims, once its buffer is known to hold them.
 ///
-/// An image whose buffer is shorter than its size claims is an error rather
-/// than a panic. The product is taken in 64 bits: a `u32` one wraps for the
-/// largest images, and this then returned a plane too short for its own width
-/// and height.
-pub fn to_gray_f32(img: &ImageBuffer) -> Result<Vec<f32>> {
+/// Every reader below indexes the buffer by width and height, so a buffer that
+/// is too short is refused here, as an error, before one of them panics on it.
+/// The product is taken in 64 bits: a `u32` one wraps for the largest images.
+pub fn checked_pixels(img: &ImageBuffer) -> Result<usize> {
     let data = &img.data;
     let bpp = match img.format {
         PixelFormat::Gray8 => 1,
@@ -33,7 +30,18 @@ pub fn to_gray_f32(img: &ImageBuffer) -> Result<Vec<f32>> {
             data.len() / bpp
         )));
     }
-    let n = pixels as usize;
+    Ok(pixels as usize)
+}
+
+/// Grayscale plane (0..255 f32) from any supported pixel format, ITU-R 601
+/// luma coefficients — the same conversion cv2's BGR2GRAY applies in the
+/// reference pipeline.
+///
+/// An image whose buffer is shorter than its size claims is an error (see
+/// [`checked_pixels`]).
+pub fn to_gray_f32(img: &ImageBuffer) -> Result<Vec<f32>> {
+    let data = &img.data;
+    let n = checked_pixels(img)?;
     Ok(match img.format {
         PixelFormat::Gray8 => data.iter().map(|&p| f32::from(p)).collect(),
         PixelFormat::Rgb8 => (0..n)

@@ -800,6 +800,9 @@ impl OcrEngine for CraftCrnn {
     }
 
     fn recognize(&self, img: &ImageBuffer, opts: &OcrOptions) -> Result<OcrOutput> {
+        // Before anything reads a pixel: rule removal, the content class and
+        // the detector input all index the buffer by the size it claims.
+        image::checked_pixels(img)?;
         // Orientation first: rule removal and everything after it assume the
         // lines run across the image. The inner call reads the upright page;
         // its boxes are mapped back so the caller's coordinates never change
@@ -1532,6 +1535,27 @@ fn dump_crop(gray: &[f32], w: usize, h: usize, dir: &str) {
         if let Ok(mut wr) = enc.write_header() {
             let buf: Vec<u8> = gray.iter().map(|&v| v.clamp(0.0, 255.0) as u8).collect();
             let _ = wr.write_image_data(&buf);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ffai_core::types::PixelFormat;
+
+    /// A buffer too short for the image's size is refused as such by every
+    /// recognizer, before a model is loaded or a pixel is read.
+    #[test]
+    fn a_short_buffer_is_an_error_for_every_engine() {
+        let img = ImageBuffer { width: 4, height: 4, format: PixelFormat::Rgb8, data: vec![7; 12] };
+        for rec in [RecStage::Crnn, RecStage::Svtr, RecStage::Parseq] {
+            let engine = CraftCrnn::offline(rec, DetStage::MobileDet, Path::new("no-weights-here"));
+            for remove_rules in [false, true] {
+                let opts = OcrOptions { remove_rules, ..Default::default() };
+                let e = engine.recognize(&img, &opts).unwrap_err().to_string();
+                assert!(e.contains("needs 16 pixels"), "{e}");
+            }
         }
     }
 }
