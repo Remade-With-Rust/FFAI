@@ -835,12 +835,43 @@ fn row_codes_match_the_oracle() {
     }
 }
 
-/// `x`'s exponential in every lane, alone: beside `e^-700` it is the whole sum.
+/// Each of the four lanes against `libm::exp`, on its own bits: a sum hides a lane that is wrong
+/// in its last ones. The lanes must refuse the four exactly when `libm` leaves its main path for
+/// one of them, so a kernel that refused everything would fail too. Returns whether the tier has
+/// such lanes; the others add up `libm::exp` itself.
+fn same_exps(isa: Isa, four: &[f32; 4], max: f64) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if matches!(isa.0, Tier::Avx2 | Tier::Avx2Vnni) {
+        let x = four.map(|v| f64::from(v) - max);
+        // `libm`'s own test, on the high word of the magnitude.
+        let main = x.iter().all(|x| {
+            let high = (x.abs().to_bits() >> 32) as u32;
+            *x < 0.0 && high > 0x3e30_0000 && high < 0x4086_232b
+        });
+        // SAFETY: tier detected (it includes FMA).
+        let got = unsafe { x86::libm_exp4(four, max) };
+        assert_eq!(got.is_some(), main, "{four:?} - {max:e}");
+        if let Some(got) = got {
+            let want = x.map(libm::exp);
+            assert_eq!(
+                got.map(f64::to_bits),
+                want.map(f64::to_bits),
+                "{four:?} - {max:e}: {got:?}, not {want:?}"
+            );
+        }
+        return true;
+    }
+    let _ = (isa, four, max);
+    false
+}
+
+/// `x`'s exponential in every lane, on its own bits and through the sum.
 fn same_exp_in_every_lane(x: f32) {
     for isa in simd_tiers() {
         for lane in 0..4 {
-            let mut l = [-700f32; 4];
+            let mut l = [-1f32; 4];
             l[lane] = x;
+            same_exps(isa, &l, 0.0);
             let got = sum_exp(isa, &l, 0.0);
             let want = sum_exp_scalar(0.0, &l, 0.0);
             assert_eq!(got.to_bits(), want.to_bits(), "{} {x:e}", isa.name());
@@ -880,6 +911,9 @@ fn sum_exp_is_libms_to_the_bit() {
                 .iter()
                 .fold(0f64, |z, &v| z + libm::exp(f64::from(v) - max));
             for isa in simd_tiers() {
+                for four in l.as_chunks::<4>().0 {
+                    same_exps(isa, four, max);
+                }
                 let got = sum_exp(isa, &l, max);
                 assert!(
                     got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
@@ -898,13 +932,11 @@ fn sum_exp_is_libms_to_the_bit() {
 }
 
 #[test]
-#[ignore = "every f32 down to -720: minutes"]
+#[cfg(target_arch = "x86_64")]
+#[ignore = "every f32 down to -720: minutes, and it needs AVX2"]
 fn sum_exp_is_libms_to_the_bit_everywhere() {
     for b in (0..=720f32.to_bits()).step_by(4) {
         let l = [0, 1, 2, 3].map(|i| -f32::from_bits(b + i));
-        let want = sum_exp_scalar(0.0, &l, 0.0);
-        for isa in simd_tiers() {
-            assert_eq!(sum_exp(isa, &l, 0.0).to_bits(), want.to_bits(), "{l:?}");
-        }
+        assert!(same_exps(Isa::best(), &l, 0.0), "no AVX2: nothing tested");
     }
 }
