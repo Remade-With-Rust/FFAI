@@ -1391,6 +1391,11 @@ impl OcrEngine for CraftCrnn {
         // because `crate::par` makes it serial — see the module docs.
         let serial = std::env::var("FFAI_REC_SERIAL").is_ok();
         let results: Vec<Option<OcrLine>> = if lines.len() >= 3 && !serial {
+            // On the first page every thread would otherwise resolve the
+            // recognizer's graph for itself.
+            if let Some((svtr, _)) = &m.svtr {
+                svtr.prepare().map_err(image::candle_err)?;
+            }
             // Three levels of rayon nest here — ours over lines, candle's over
             // im2col tiles, and `gemm`, which candle hands
             // `Parallelism::Rayon(num_cpus::get())` on EVERY matmul

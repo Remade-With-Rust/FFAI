@@ -121,8 +121,9 @@ pub struct Svtr {
     /// so all of it is done here, once.
     ///
     /// Built on the first forward rather than at load, so an engine that never
-    /// sees a line of text never pays for the copy. Crops are read in
-    /// parallel; if several arrive first, each builds a graph and one is kept.
+    /// sees a line of text never pays for the copy. If several forwards arrive
+    /// first, each builds a graph and one is kept: a caller about to read
+    /// crops in parallel calls [`Svtr::prepare`] before it fans out.
     graph: OnceLock<Graph>,
 }
 
@@ -466,6 +467,16 @@ impl Graph {
 impl Svtr {
     pub fn new(vb: VarBuilder<'static>, n_class: usize) -> Result<Self> {
         Ok(Self { vb, n_class, graph: OnceLock::new() })
+    }
+
+    /// Builds the graph now, unless a forward already has.
+    ///
+    /// The first forward does this by itself. Called before reading crops on
+    /// several threads it keeps them from each copying the whole parameter set
+    /// (16.5 MB) out of the weight file at the same moment, only for all but
+    /// one copy to be thrown away.
+    pub fn prepare(&self) -> Result<()> {
+        self.graph().map(|_| ())
     }
 
     /// The resolved graph, building it if this is the first forward.
@@ -1236,6 +1247,25 @@ mod tests {
         let again = m.forward(&x).unwrap();
         assert_eq!(reads.load(Ordering::Relaxed), map.len(), "no more reads");
         assert_eq!(bits(&first), bits(&again));
+    }
+
+    /// After `prepare`, crops read on several threads at once share one graph:
+    /// no thread goes back to the weights.
+    #[test]
+    fn prepared_graph_serves_parallel_crops() {
+        let (map, reads) = (Arc::new(weights()), Arc::new(AtomicUsize::new(0)));
+        let backend = Box::new(Weights(map.clone(), reads.clone()));
+        let m = Svtr::new(VarBuilder::from_backend(backend, DType::F32, Device::Cpu), CLASSES).unwrap();
+        m.prepare().unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed), map.len(), "every weight, before the first crop");
+        let x = Tensor::randn(0f32, 0.5, (1, 3, 48, 32), &Device::Cpu).unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| m.forward(&x).unwrap());
+            }
+        });
+        m.prepare().unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed), map.len(), "no more reads");
     }
 
     /// Block `k` takes the affine blocks `2k` and `2k + 1`, squeeze-excite
