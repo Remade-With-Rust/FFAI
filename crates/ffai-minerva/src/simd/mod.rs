@@ -23,8 +23,9 @@
 //!
 //! Bit-identity is by construction: each twin performs the oracle's operations, per element, in
 //! the oracle's order — multiplies and adds kept separate, or fused only where the product is
-//! exact in the wider type (squares of `f32` in `f64`, `f16` products in `f32`, the exponential's
-//! range reduction), so that both forms round once and alike — the
+//! exact in the type it is computed in (squares of `f32` in `f64`, `f16` products in `f32`, and in
+//! the exponential's range reduction `n · C1`, whose factors are short), so that both forms round
+//! once and alike — the
 //! 16-lane dot product and 4-lane `f64` sums laid out exactly as [`num::dot16`] and
 //! [`num::sum4_f64`] define them, rounding by round-to-nearest-even. The one exception is a NaN's
 //! payload, which is not specified and never reaches a token decision.
