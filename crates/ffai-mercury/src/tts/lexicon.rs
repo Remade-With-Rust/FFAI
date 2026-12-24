@@ -7,6 +7,8 @@
 //! ~15 MiB resident, which is noise next to any acoustic model.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::ops::Range;
 use std::path::Path;
 
 use ffai_core::error::{Error, Result};
@@ -123,7 +125,10 @@ impl Phone {
 /// form per word. Only the first is kept — variant selection by context is
 /// out of scope until a corpus shows it costing intelligibility.
 pub struct Lexicon {
-    entries: HashMap<String, Vec<Phone>>,
+    /// Where in `phones` each word's pronunciation lies.
+    entries: HashMap<String, Range<usize>>,
+    /// Every pronunciation, one behind the other.
+    phones: Vec<Phone>,
 }
 
 impl Lexicon {
@@ -156,7 +161,11 @@ impl Lexicon {
         // Latin-1: a handful of entries (déjà, café...) are not UTF-8.
         let bytes = std::fs::read(path)?;
         let text: String = bytes.iter().map(|&b| b as char).collect();
-        let mut entries = HashMap::new();
+        // The real file has 28.7 bytes per word and 4.5 per phone. Reserving a
+        // little more than that spares growing (and rehashing) on the way; both
+        // are bounded by the size of the file.
+        let mut entries = HashMap::with_capacity(text.len() / 28);
+        let mut all: Vec<Phone> = Vec::with_capacity(text.len() / 4);
         for line in text.lines() {
             let line = line.split('#').next().unwrap_or("").trim();
             let Some((word, phones)) = line.split_once(' ') else {
@@ -166,11 +175,20 @@ impl Lexicon {
             if word.ends_with(')') {
                 continue;
             }
-            let parsed: Option<Vec<Phone>> = phones.split_whitespace().map(Phone::parse).collect();
-            if let Some(p) = parsed
-                && !p.is_empty()
+            let start = all.len();
+            let known = phones.split_whitespace().all(|token| {
+                let phone = Phone::parse(token);
+                all.extend(phone);
+                phone.is_some()
+            });
+            if known
+                && all.len() > start
+                && let Entry::Vacant(slot) = entries.entry(word.to_ascii_lowercase())
             {
-                entries.entry(word.to_ascii_lowercase()).or_insert(p);
+                slot.insert(start..all.len());
+            } else {
+                // An unknown symbol, no phones at all, or a word listed before.
+                all.truncate(start);
             }
         }
         if entries.is_empty() {
@@ -179,11 +197,15 @@ impl Lexicon {
                 path.display()
             )));
         }
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            phones: all,
+        })
     }
 
     pub fn lookup(&self, word: &str) -> Option<&[Phone]> {
-        self.entries.get(word).map(Vec::as_slice)
+        let at = self.entries.get(word)?;
+        self.phones.get(at.clone())
     }
 
     #[must_use]
@@ -227,6 +249,61 @@ mod tests {
         // First variant wins; `the(2)` must not override.
         assert_eq!(lex.lookup("the").unwrap()[1].symbol(), "AH");
         assert_eq!(lex.lookup("missing"), None);
+    }
+
+    /// The loader written word by word: a `Vec` per pronunciation, every byte
+    /// widened. What `Lexicon::load` has to agree with.
+    fn load_word_by_word(bytes: &[u8]) -> HashMap<String, Vec<Phone>> {
+        let text: String = bytes.iter().map(|&b| b as char).collect();
+        let mut entries = HashMap::new();
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            let Some((word, phones)) = line.split_once(' ') else {
+                continue;
+            };
+            if word.ends_with(')') {
+                continue;
+            }
+            let parsed: Option<Vec<Phone>> = phones.split_whitespace().map(Phone::parse).collect();
+            if let Some(p) = parsed.filter(|p| !p.is_empty()) {
+                entries.entry(word.to_ascii_lowercase()).or_insert(p);
+            }
+        }
+        entries
+    }
+
+    /// Hand-made lines for every way a line can be refused, then a few thousand
+    /// made-up ones: the same words with the same phones, whether the bytes are
+    /// ASCII or not.
+    #[test]
+    fn load_matches_word_by_word() {
+        let mut content = b"canoe K AH0 N UW1\r\n  Birch B ER1 CH  \nthe DH AH0\nthe DH IY0\n\
+            the(2) DH IY0\nTHE DH IY1\nbad K QQ1 T\nbad K AE1 T # second try\nempty  # none\n\
+            alone\n# a comment line\ntab\tK AE1\nspaced  K   AE1\tT\n\nlast L AE1 S T"
+            .to_vec();
+        for i in 0..4000usize {
+            // Some words come up twice, some symbols do not exist.
+            content.extend_from_slice(format!("\nword{}", i % 3100).as_bytes());
+            for j in 0..i % 9 {
+                let sym = SYMBOLS.get((i * 7 + j * 13) % 41).unwrap_or(&"XX");
+                content.extend_from_slice(format!(" {sym}{}", j % 3).as_bytes());
+            }
+        }
+        let mut latin = content.clone();
+        latin.extend_from_slice(b"\nd\xe9j\xe0 D EY1 ZH AA2\n\xa0nbsp K AE1\x85T\nK\xc9 K EY1");
+        for bytes in [content, latin] {
+            let path =
+                std::env::temp_dir().join(format!("ffai_lexicon_{}.dict", std::process::id()));
+            std::fs::write(&path, &bytes).unwrap();
+            let lex = Lexicon::load(&path).unwrap();
+            std::fs::remove_file(&path).ok();
+            let want = load_word_by_word(&bytes);
+            assert!(want.len() > 2000 && want.contains_key("last"));
+            assert_eq!(lex.len(), want.len());
+            for (word, phones) in &want {
+                assert_eq!(lex.lookup(word), Some(phones.as_slice()), "{word:?}");
+            }
+        }
     }
 
     /// The definition `Phone::parse` has to agree with: a binary search in the
