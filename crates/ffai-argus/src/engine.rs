@@ -89,6 +89,9 @@ pub struct CaptionTrace {
     pub prefill_ms: f64,
     /// One entry per generated token.
     pub step_ms: Vec<f64>,
+    /// How many of those steps ran the text tower: the token that used up the
+    /// budget is followed by no pass.
+    pub decode_passes: usize,
     /// Detokenize and trim.
     pub detokenize_ms: f64,
 
@@ -129,14 +132,15 @@ impl CaptionTrace {
             + self.detokenize_ms
     }
 
-    /// Generated tokens per second, prefill excluded — see [`DecodeTrace`].
+    /// Tokens per second of the decode loop, prefill excluded — see
+    /// [`DecodeTrace::tokens_per_sec`].
     #[must_use]
     pub fn tokens_per_sec(&self) -> f64 {
         let ms = self.decode_ms();
         if ms <= 0.0 {
             return 0.0;
         }
-        self.step_ms.len() as f64 / (ms / 1e3)
+        self.decode_passes as f64 / (ms / 1e3)
     }
 }
 
@@ -709,6 +713,7 @@ impl SmolVlm {
         if let Some(tr) = &mut trace {
             tr.prefill_ms = dtrace.prefill_ms;
             tr.step_ms = dtrace.steps_ms;
+            tr.decode_passes = dtrace.passes;
             tr.detokenize_ms = t_detok.elapsed().as_secs_f64() * 1e3;
         }
         Ok(answer)

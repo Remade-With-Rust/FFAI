@@ -2158,25 +2158,28 @@ fn rope_tables(cfg: &Cfg, device: &Device) -> CandleResult<(Tensor, Tensor)> {
     Ok((f.cos()?, f.sin()?))
 }
 
+/// A two-layer checkpoint with every weight made up, small enough to run whole
+/// generations through in a test.
 #[cfg(test)]
-mod tests {
+pub(crate) mod tiny {
     use super::*;
 
-    /// A two-layer tower with every weight made up, small enough to run whole
-    /// generations through in a test.
-    fn tiny_tower(vocab: usize) -> CandleResult<TextTower> {
+    pub(crate) const CFG: Cfg = Cfg {
+        layers: 2,
+        hidden: 32,
+        heads: 4,
+        kv_heads: 2,
+        head_dim: 8,
+        inter: 48,
+        eps: 1e-5,
+        rope_theta: 10_000.0,
+        max_pos: 1024,
+    };
+
+    /// The tensors, and the `config.json` that goes with them.
+    pub(crate) fn checkpoint(vocab: usize) -> (VarBuilder<'static>, String) {
         let d = Device::Cpu;
-        let cfg = Cfg {
-            layers: 2,
-            hidden: 32,
-            heads: 4,
-            kv_heads: 2,
-            head_dim: 8,
-            inter: 48,
-            eps: 1e-5,
-            rope_theta: 10_000.0,
-            max_pos: 1024,
-        };
+        let cfg = CFG;
         let mut weights = std::collections::HashMap::new();
         let mut seed = 0x9E37_79B9_u32;
         let mut put = |name: String, shape: &[usize]| {
@@ -2206,7 +2209,22 @@ mod tests {
         put(format!("{m}.embed_tokens.weight"), &[vocab, 32]);
         put(format!("{m}.norm.weight"), &[32]);
         put("lm_head.weight".into(), &[vocab, 32]);
-        TextTower::load(&VarBuilder::from_tensors(weights, DType::F32, &d), cfg, &d)
+        let config = serde_json::json!({"text_config": {
+            "hidden_size": cfg.hidden, "intermediate_size": cfg.inter, "vocab_size": vocab,
+            "num_hidden_layers": cfg.layers, "num_attention_heads": cfg.heads,
+            "num_key_value_heads": cfg.kv_heads, "rms_norm_eps": cfg.eps,
+            "rope_theta": cfg.rope_theta, "max_position_embeddings": cfg.max_pos,
+        }});
+        (VarBuilder::from_tensors(weights, DType::F32, &d), config.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tiny_tower(vocab: usize) -> CandleResult<TextTower> {
+        TextTower::load(&tiny::checkpoint(vocab).0, tiny::CFG, &Device::Cpu)
     }
 
     /// The cache is made 256 positions longer than the prompt. A generation that

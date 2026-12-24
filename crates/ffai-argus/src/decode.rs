@@ -66,6 +66,9 @@ pub struct DecodeTrace {
     pub prompt_tokens: usize,
     /// One entry per generated token.
     pub steps_ms: Vec<f64>,
+    /// How many of those entries hold a pass through the text tower: all of
+    /// them, or all but the last when the last token used up the budget.
+    pub passes: usize,
 }
 
 impl DecodeTrace {
@@ -75,7 +78,9 @@ impl DecodeTrace {
         self.steps_ms.iter().sum()
     }
 
-    /// Generated tokens per second, prefill EXCLUDED.
+    /// Tokens per second of the decode loop, prefill EXCLUDED: passes over the
+    /// time they took. The token that used up the budget is not counted,
+    /// because no pass was made for it.
     ///
     /// Excluded because including it makes the rate depend on the size of the
     /// picture, which is not what "tokens per second" means to anyone reading
@@ -86,7 +91,7 @@ impl DecodeTrace {
         if ms <= 0.0 {
             return 0.0;
         }
-        self.steps_ms.len() as f64 / (ms / 1e3)
+        self.passes as f64 / (ms / 1e3)
     }
 }
 
@@ -490,6 +495,7 @@ impl TextDecoder {
             }
             if let Some(t) = trace.as_deref_mut() {
                 t.steps_ms.push(t_step.elapsed().as_secs_f64() * 1e3);
+                t.passes += usize::from(!done);
             }
         }
         Ok(out)
@@ -614,4 +620,43 @@ pub fn text_config_from_json(config_json: &str) -> Result<llama::Config, String>
             .unwrap_or(false),
         use_flash_attn: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Greedy generation over a made-up tower, with its trace.
+    fn traced(budget: usize, stop: &[u32]) -> (Vec<u32>, DecodeTrace) {
+        let d = Device::Cpu;
+        let (vb, config) = crate::text::tiny::checkpoint(50);
+        let mut dec = TextDecoder::load_vb(vb, &config, &d).expect("load");
+        let ids = Tensor::new(&[3u32, 1, 4, 1, 5], &d).expect("ids");
+        let x = dec.embed(&ids).expect("embed");
+        let mut trace = DecodeTrace::default();
+        let out = dec
+            .generate_traced(&x, budget, stop, &Decoding::Greedy, None, Some(&mut trace))
+            .expect("generate");
+        (out, trace)
+    }
+
+    #[test]
+    fn the_trace_counts_the_passes_that_ran() {
+        let (all, t) = traced(4, &[]);
+        assert_eq!((all.len(), t.steps_ms.len(), t.passes), (4, 4, 3), "a spent budget");
+        assert!((t.tokens_per_sec() * t.decode_ms() / 1e3 - 3.0).abs() < 1e-9);
+
+        // One token takes no pass at all, so there is no rate to report.
+        let (one, t) = traced(1, &[]);
+        assert_eq!((one.len(), t.steps_ms.len(), t.passes), (1, 1, 0));
+        assert_eq!(t.tokens_per_sec().to_bits(), 0f64.to_bits());
+
+        // A stop token ends the answer before the budget does: every token
+        // returned was followed by a pass.
+        let stop = all[2];
+        let n = all.iter().position(|&x| x == stop).expect("a generated token");
+        let (cut, t) = traced(4, &[stop]);
+        assert_eq!((cut.len(), t.steps_ms.len(), t.passes), (n, n, n), "a stop token");
+        assert_eq!(cut, all[..n]);
+    }
 }

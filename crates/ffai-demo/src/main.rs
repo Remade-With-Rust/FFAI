@@ -1090,7 +1090,7 @@ fn describe_image(body: &[u8], path: &str, seer: &Arc<Mutex<Seer>>) -> String {
         { "name": "vision",      "ms": tr.tower_ms,      "what": format!("SigLIP + connector, {}x", tr.tiles) },
         { "name": "assemble",    "ms": tr.assemble_ms,   "what": "chat template, tokenize, embed, splice" },
         { "name": "prefill",     "ms": tr.prefill_ms,    "what": format!("one pass over {} tokens", tr.prompt_tokens) },
-        { "name": "generate",    "ms": tr.decode_ms(),   "what": format!("{} tokens, one pass each", tr.step_ms.len()) },
+        { "name": "generate",    "ms": tr.decode_ms(),   "what": format!("{} tokens, {} passes", tr.step_ms.len(), tr.decode_passes) },
         { "name": "detokenize",  "ms": tr.detokenize_ms, "what": "ids -> text" },
     ]);
 
