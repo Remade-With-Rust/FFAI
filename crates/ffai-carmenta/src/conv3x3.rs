@@ -93,6 +93,8 @@ fn pad(inp: &[f32], c_in: usize, h: usize, w: usize) -> Vec<f32> {
 }
 
 /// Scalar oracle. Correct on every CPU; the AVX2 twin is checked against it.
+/// A wasm32 build always has its own twin, so only its tests would use this.
+#[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) fn conv3x3_scalar(
     in_p: &[f32],
     w: &[f32],
