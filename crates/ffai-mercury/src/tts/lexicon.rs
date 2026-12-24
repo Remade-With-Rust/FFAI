@@ -46,6 +46,26 @@ arpabet! {
     UW V W Y Z ZH
 }
 
+/// What the tables below hold where no symbol has that spelling.
+const NO_SYMBOL: u8 = u8::MAX;
+
+/// The index of every symbol by its letters: the first table for the names of
+/// one letter, the second for those of two. No name is longer.
+const SYMBOL_BY_LETTERS: ([u8; 26], [[u8; 26]; 26]) = {
+    let mut one = [NO_SYMBOL; 26];
+    let mut two = [[NO_SYMBOL; 26]; 26];
+    let mut i = 0u8;
+    while (i as usize) < SYMBOLS.len() {
+        match *SYMBOLS[i as usize].as_bytes() {
+            [a] => one[(a - b'A') as usize] = i,
+            [a, b] => two[(a - b'A') as usize][(b - b'A') as usize] = i,
+            _ => panic!("a symbol of more than two letters"),
+        }
+        i += 1;
+    }
+    (one, two)
+};
+
 impl Phone {
     #[must_use]
     pub fn symbol(&self) -> &'static str {
@@ -76,19 +96,24 @@ impl Phone {
     }
 
     fn parse(token: &str) -> Option<Self> {
-        let (sym, stress) = match token.as_bytes().last() {
-            Some(d @ b'0'..=b'2') => (&token[..token.len() - 1], d - b'0'),
-            _ => (token, 0),
+        let (name, stress) = match token.as_bytes() {
+            [name @ .., d @ b'0'..=b'2'] => (name, d - b'0'),
+            name => (name, 0),
         };
-        // `i as u8` is bounded by construction: `i` is an index INTO `SYMBOLS`,
-        // a const array of ~39 ARPABET symbols. That same invariant is what
-        // makes `symbol()`'s `SYMBOLS[self.sym as usize]` unreachable-by-panic
+        // Below 'A' wraps to a large number, so anything that is not a capital
+        // letter falls outside the tables.
+        let letter = |c: u8| usize::from(c.wrapping_sub(b'A'));
+        let (one, two) = &SYMBOL_BY_LETTERS;
+        let sym = match *name {
+            [a] => *one.get(letter(a))?,
+            [a, b] => *two.get(letter(a))?.get(letter(b))?,
+            _ => NO_SYMBOL,
+        };
+        // What is left is an index INTO `SYMBOLS`, put in the tables from that
+        // array. That invariant is what makes `symbol()`'s
+        // `SYMBOLS[self.sym as usize]` unreachable-by-panic
         // (docs/panic-audit.md).
-        #[allow(clippy::cast_possible_truncation)]
-        SYMBOLS.binary_search(&sym).ok().map(|i| Self {
-            sym: i as u8,
-            stress,
-        })
+        (sym != NO_SYMBOL).then_some(Self { sym, stress })
     }
 }
 
@@ -204,9 +229,49 @@ mod tests {
         assert_eq!(lex.lookup("missing"), None);
     }
 
+    /// The definition `Phone::parse` has to agree with: a binary search in the
+    /// sorted names.
+    fn parse_by_search(token: &str) -> Option<Phone> {
+        let (sym, stress) = match token.as_bytes().last() {
+            Some(d @ b'0'..=b'2') => (&token[..token.len() - 1], d - b'0'),
+            _ => (token, 0),
+        };
+        SYMBOLS.binary_search(&sym).ok().map(|i| Phone {
+            sym: u8::try_from(i).unwrap(),
+            stress,
+        })
+    }
+
+    /// Every token of up to two ASCII characters, each with and without a
+    /// digit behind it, and longer ones: known names, unknown names, small
+    /// letters and signs on either side of the alphabet.
+    #[test]
+    fn parse_matches_the_search() {
+        let check = |token: &str| {
+            assert_eq!(Phone::parse(token), parse_by_search(token), "{token:?}");
+        };
+        check("");
+        let mut found = 0;
+        for a in (0u8..128).map(char::from) {
+            check(&a.to_string());
+            for b in (0u8..128).map(char::from) {
+                let token = format!("{a}{b}");
+                check(&token);
+                for tail in ["0", "1", "2", "3", "A", "\u{e9}"] {
+                    check(&format!("{token}{tail}"));
+                }
+                found += usize::from(Phone::parse(&format!("{token}1")).is_some());
+            }
+        }
+        // With a digit behind two characters, only the names of two letters.
+        assert_eq!(found, SYMBOLS.iter().filter(|s| s.len() == 2).count());
+        for token in ["\u{e9}", "A\u{e9}", "AHH", "AH01", "NG\u{e9}1"] {
+            check(token);
+        }
+    }
+
     #[test]
     fn symbol_indices_match_their_names() {
-        // `parse` finds a symbol by binary search.
         assert!(SYMBOLS.is_sorted());
         assert_eq!(SYMBOLS.len(), 39);
         for (name, index) in [("AA", arpa::AA), ("NG", arpa::NG), ("ZH", arpa::ZH)] {
