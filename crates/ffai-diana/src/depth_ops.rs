@@ -52,9 +52,14 @@ pub fn bilinear2x_align_corners(x: &Tensor) -> Result<Tensor> {
         })
         .collect();
 
+    // The two source rows an output row mixes, already interpolated along x.
+    // They are neighbours, so their parity tells which slot holds which, and a
+    // row stays there for every output row that reads it.
+    let mut lerped = [vec![0f32; ow], vec![0f32; ow]];
     for plane in 0..n * c {
         let src = &xs[plane * h * w..(plane + 1) * h * w];
         let dst = &mut out[plane * oh * ow..(plane + 1) * oh * ow];
+        let mut held = [usize::MAX; 2];
         for oy in 0..oh {
             let fy = oy as f32 * sy;
             let (y0u, ty) = ffai_core::fastmath::floor_frac_nonneg(fy);
@@ -65,18 +70,22 @@ pub fn bilinear2x_align_corners(x: &Tensor) -> Result<Tensor> {
             // `h - 1` in f32, the old code indexed out of bounds and panicked.
             let y0 = (y0u as usize).min(h - 1);
             let y1 = (y0 + 1).min(h - 1);
-            let row0 = &src[y0 * w..][..w];
-            let row1 = &src[y1 * w..][..w];
+            for y in [y0, y1] {
+                if held[y % 2] != y {
+                    held[y % 2] = y;
+                    let row = &src[y * w..][..w];
+                    for (d, k) in lerped[y % 2].iter_mut().zip(&columns) {
+                        // SAFETY: `x0` and `x1` were limited to `w - 1` when
+                        // the table was built, and the row is `w` long.
+                        #[allow(unsafe_code)]
+                        let (a, b) = unsafe { (*row.get_unchecked(k.x0), *row.get_unchecked(k.x1)) };
+                        *d = a * k.near + b * k.far;
+                    }
+                }
+            }
+            let (top, bot) = (&lerped[y0 % 2], &lerped[y1 % 2]);
             let drow = &mut dst[oy * ow..][..ow];
-            for (d, k) in drow.iter_mut().zip(&columns) {
-                // SAFETY: `x0` and `x1` were limited to `w - 1` when the table
-                // was built, and both rows are `w` long.
-                #[allow(unsafe_code)]
-                let (a, b, c, e) = unsafe {
-                    (*row0.get_unchecked(k.x0), *row0.get_unchecked(k.x1), *row1.get_unchecked(k.x0), *row1.get_unchecked(k.x1))
-                };
-                let top = a * k.near + b * k.far;
-                let bot = c * k.near + e * k.far;
+            for ((d, &top), &bot) in drow.iter_mut().zip(top).zip(bot) {
                 *d = top * (1.0 - ty) + bot * ty;
             }
         }
