@@ -779,6 +779,7 @@ pub fn svtr_input(
     if x1 <= x0 + 1 || y1 <= y0 + 1 {
         return Err(candle_core::Error::Msg("degenerate crop".into()));
     }
+    crate::image::checked_pixels(img).map_err(candle_core::Error::wrap)?;
     let (cw, ch) = (x1 - x0, y1 - y0);
     let w = (((H as f32) * cw as f32 / ch as f32).ceil() as usize).clamp(8, 2048);
     let stride = match img.format {
@@ -1297,6 +1298,16 @@ mod tests {
             assert_eq!(best, [7, 3], "{top}: the softmax no longer rounds these two together");
             assert_eq!(decode_both_ways(&rows, n, &format!("top {top}")), "<7><3>");
         }
+    }
+
+    /// A line's input is an error, not a panic, on a buffer shorter than the
+    /// image's size claims.
+    #[test]
+    fn a_short_buffer_is_an_error() {
+        let format = ffai_core::types::PixelFormat::Rgb8;
+        let img = ffai_core::types::ImageBuffer { width: 4, height: 4, format, data: vec![7; 12] };
+        let e = super::svtr_input(&img, 0, 0, 4, 4, &Device::Cpu).unwrap_err().to_string();
+        assert!(e.contains("needs 16 pixels"), "{e}");
     }
 
     /// The in-place softmax against the exact one: close element by element,

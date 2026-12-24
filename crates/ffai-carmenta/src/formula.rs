@@ -91,6 +91,7 @@ impl FormulaModel {
 
     /// Margin-crop, aspect-fit into 384x384, centred white pad, normalise.
     fn input(&self, img: &ImageBuffer) -> Result<Tensor> {
+        crate::image::checked_pixels(img)?;
         let (w, h) = (img.width as usize, img.height as usize);
         let bpp = img.format.bytes_per_pixel();
         let grey: Vec<f32> = (0..w * h)
@@ -240,5 +241,23 @@ impl FormulaModel {
             eprintln!("  ids {:?} first16 {:?}", out.dims(), &ids[..ids.len().min(16)]);
         }
         Ok(self.detokenize(&ids))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A crop whose buffer is shorter than its size claims is refused before
+    /// a pixel is read. The model is an empty graph: it never gets to run.
+    #[test]
+    fn a_short_buffer_is_an_error() {
+        let arch = serde_json::from_str(r#"{"name": "empty", "nodes": []}"#).unwrap();
+        let graph = crate::onnx_graph::Graph { arch, weights: HashMap::new() };
+        let model = FormulaModel { graph, vocab: Vec::new(), bdec: byte_decoder(), device: Device::Cpu };
+        let format = ffai_core::types::PixelFormat::Rgb8;
+        let img = ImageBuffer { width: 4, height: 4, format, data: vec![7; 12] };
+        let e = model.recognize(&img).unwrap_err().to_string();
+        assert!(e.contains("needs 16 pixels"), "{e}");
     }
 }

@@ -725,6 +725,7 @@ pub fn split_ink_words(
 /// across threshold sweeps — the threshold-insensitivity was the tell).
 /// Same scale/pad/normalize contract as `craft_input`.
 pub fn craft_input_color(img: &ImageBuffer, device: &Device) -> Result<(Tensor, f32)> {
+    checked_pixels(img)?;
     let (w, h) = (img.width as usize, img.height as usize);
     let bpp = img.format.bytes_per_pixel();
     if bpp == 1 {
@@ -935,6 +936,7 @@ pub fn mobiledet_input(
     const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
     const STD: [f32; 3] = [0.229, 0.224, 0.225];
 
+    checked_pixels(img)?;
     let (w, h) = (img.width as usize, img.height as usize);
     let max_side = det_max_side();
 
@@ -1090,6 +1092,16 @@ mod tests {
             }
             let img = ImageBuffer { width: 3, height: 1, format, data: vec![7; 12] };
             assert!(to_gray_f32(&img).is_ok(), "3x1 {format:?}");
+        }
+    }
+
+    /// Both detector inputs refuse a buffer shorter than the size claims.
+    #[test]
+    fn detector_inputs_refuse_a_size_the_buffer_does_not_back() {
+        for format in [PixelFormat::Gray8, PixelFormat::Rgb8, PixelFormat::Rgba8] {
+            let img = ImageBuffer { width: 4, height: 4, format, data: vec![7; 12] };
+            assert!(craft_input_color(&img, &Device::Cpu).is_err(), "{format:?}");
+            assert!(mobiledet_input(&img, 32, &Device::Cpu).is_err(), "{format:?}");
         }
     }
 

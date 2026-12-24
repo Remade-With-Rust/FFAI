@@ -609,6 +609,8 @@ impl CraftCrnn {
     ///
     /// A page with no detected text returns `turns: 0` and `sampled: 0`.
     pub fn detect_orientation(&self, img: &ImageBuffer) -> Result<Orientation> {
+        // Decimation and the crops index the buffer by the size it claims.
+        image::checked_pixels(img)?;
         let m = self.models()?;
         // The axis vote needs box SHAPES, not fine geometry: detect on a
         // decimated page (short side near ORIENT_DET_SHORT) and scale the
@@ -1547,7 +1549,8 @@ mod tests {
     use ffai_core::types::PixelFormat;
 
     /// A buffer too short for the image's size is refused as such by every
-    /// recognizer, before a model is loaded or a pixel is read.
+    /// recognizer and by the orientation vote, before a model is loaded or a
+    /// pixel is read.
     #[test]
     fn a_short_buffer_is_an_error_for_every_engine() {
         let img = ImageBuffer { width: 4, height: 4, format: PixelFormat::Rgb8, data: vec![7; 12] };
@@ -1558,6 +1561,8 @@ mod tests {
                 let e = engine.recognize(&img, &opts).unwrap_err().to_string();
                 assert!(e.contains("needs 16 pixels"), "{e}");
             }
+            let e = engine.detect_orientation(&img).unwrap_err().to_string();
+            assert!(e.contains("needs 16 pixels"), "{e}");
         }
     }
 }
