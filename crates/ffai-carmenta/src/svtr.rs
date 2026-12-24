@@ -106,22 +106,24 @@ const HEAD_DIM: usize = 15;
 pub struct Svtr {
     vb: VarBuilder<'static>,
     n_class: usize,
-    /// Every tensor this graph fetches, materialised once.
+    /// The whole graph with its weights in hand, built by the first forward.
     ///
-    /// # Why a cache and not just a lookup
+    /// # Why not a lookup per forward
     ///
     /// `VarBuilder::get_unchecked` on a mmaped safetensors backend is not a
     /// map lookup. It calls `MmapedSafetensors::load`, which calls candle's
     /// `convert` — and that **allocates a fresh tensor and copies the weight
-    /// out of the mapping**, every call. This graph fetches through
-    /// `conv`/`bn`/`lab`/`ln`/`linear` at twelve sites, and `forward` runs the
-    /// encoder blocks in a loop, so the whole parameter set was being copied
-    /// once per forward, per crop, forever.
+    /// out of the mapping**, every call: the whole parameter set, once per
+    /// crop. Keeping the tensors in a map under their names removed that copy
+    /// and left the rest: two hundred names formatted, hashed and compared,
+    /// every batch norm's scale and shift worked out again, every epilogue's
+    /// parameters copied into fresh vectors. None of it depends on the crop,
+    /// so all of it is done here, once.
     ///
-    /// A `RwLock` rather than a `RefCell` because the recognizer is shared
-    /// across rayon workers; after the first forward every access is a read
-    /// lock over a hit, and `Tensor::clone` is an `Arc` bump.
-    cache: RwLock<HashMap<String, Tensor>>,
+    /// Built on the first forward rather than at load, so an engine that never
+    /// sees a line of text never pays for the copy. Crops are read in
+    /// parallel; if several arrive first, each builds a graph and one is kept.
+    graph: OnceLock<Graph>,
 }
 
 fn hardswish(x: &Tensor) -> Result<Tensor> {
@@ -140,18 +142,38 @@ fn swish(x: &Tensor) -> Result<Tensor> {
 /// and candle's conv for 1x1s, so the fast path stays one variable from its
 /// oracle.
 fn fused() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| std::env::var("FFAI_SVTR_FUSED").as_deref() != Ok("0"))
 }
 
-/// See [`Svtr::block_epilogue`]. Each parameter is per channel, or one value
-/// broadcast to every channel.
+/// `lab(hardswish(lab(conv + bias)))` in ONE pass over the activation. Each
+/// parameter is per channel, or one value broadcast to every channel.
+///
+/// The unfused form ([`Epilogue::chain`]) is eight candle ops — bias add, two
+/// affine blocks of two ops each, and hardswish's add, clamp, multiply and
+/// divide — each a full read, write and allocation of the block's output.
+/// `PdfCraft`'s page profile put those passes at a third of the backbone. The
+/// arithmetic below is candle's own, operation for operation (`+ 3.0` is
+/// `v * 1 + 3`, `clamp` is maximum-then-minimum, `/ 6.0` is `v * (1/6) + 0`),
+/// and Rust never contracts a multiply-add on its own, so the result is
+/// bit-identical to the unfused chain. `FFAI_SVTR_FUSED=0` restores that chain
+/// for an A/B.
 struct Epilogue {
     bias: Vec<f32>,
     s1: Vec<f32>,
     b1: Vec<f32>,
     s2: Vec<f32>,
     b2: Vec<f32>,
+}
+
+impl Epilogue {
+    /// The candle ops the one pass replaces, which stay as its oracle.
+    fn chain(&self, x: &Tensor) -> Result<Tensor> {
+        let p = |v: &[f32]| Tensor::from_slice(v, (1, v.len(), 1, 1), x.device());
+        let y = x.broadcast_add(&p(&self.bias)?)?;
+        let y = y.broadcast_mul(&p(&self.s1)?)?.broadcast_add(&p(&self.b1)?)?;
+        hardswish(&y)?.broadcast_mul(&p(&self.s2)?)?.broadcast_add(&p(&self.b2)?)
+    }
 }
 
 impl candle_core::CustomOp1 for Epilogue {
@@ -205,34 +227,207 @@ impl candle_core::CustomOp1 for Epilogue {
     }
 }
 
+/// A convolution of the recorded graph: weight, stride, padding and groups,
+/// and the bias as `(1, c, 1, 1)` where this layer is the one that adds it.
+struct Conv {
+    w: Tensor,
+    bias: Option<Tensor>,
+    stride: (usize, usize),
+    pad: (usize, usize),
+    groups: usize,
+}
+
+/// A batch norm at inference: one scale and one shift per channel.
+struct Norm {
+    scale: Tensor,
+    shift: Tensor,
+}
+
+struct LayerNorm {
+    w: Tensor,
+    b: Tensor,
+    eps: f64,
+}
+
+struct Linear {
+    w: Tensor,
+    b: Tensor,
+}
+
+enum Step {
+    Block(Conv, Epilogue),
+    Se(Conv, Conv),
+}
+
+/// One SVTR block: norm, attention, norm, MLP.
+struct EncBlock {
+    ln1: LayerNorm,
+    qkv: Linear,
+    proj: Linear,
+    ln2: LayerNorm,
+    fc1: Linear,
+    fc2: Linear,
+}
+
+/// The recorded graph with every weight resolved. See [`Svtr::graph`].
+struct Graph {
+    stem: (Conv, Norm),
+    backbone: Vec<Step>,
+    neck: [(Conv, Norm); 2],
+    blocks: [EncBlock; 2],
+    norm: LayerNorm,
+    head: [(Conv, Norm); 3],
+    classes: Linear,
+}
+
+/// Copies a weight out of the mapping.
+///
+/// Counted so the traffic is a DETERMINISTIC number rather than a wall clock:
+/// `examples/svtr_weight_traffic.rs` reports elements copied on the first
+/// forward against every forward after it.
+fn fetch(vb: &VarBuilder<'static>, name: &str) -> Result<Tensor> {
+    let t = vb.get_unchecked(name)?;
+    ffai_core::cost::copy(t.elem_count() as u64);
+    Ok(t)
+}
+
+/// One value per channel, shaped to broadcast over `(b, c, h, w)`.
+fn per_channel(t: &Tensor) -> Result<Tensor> {
+    t.reshape((1, t.elem_count(), 1, 1))
+}
+
+impl Conv {
+    fn resolve(
+        vb: &VarBuilder<'static>,
+        name: &str,
+        stride: (usize, usize),
+        pad: (usize, usize),
+        groups: usize,
+        bias: bool,
+    ) -> Result<Self> {
+        let w = fetch(vb, &format!("{name}.w_0"))?;
+        let bias = if bias {
+            Some(per_channel(&fetch(vb, &format!("{name}.b_0"))?)?)
+        } else {
+            None
+        };
+        Ok(Self { w, bias, stride, pad, groups })
+    }
+}
+
+impl Norm {
+    fn resolve(vb: &VarBuilder<'static>, name: &str) -> Result<Self> {
+        let mean = fetch(vb, &format!("{name}.w_1"))?;
+        let var = fetch(vb, &format!("{name}.w_2"))?;
+        let gamma = fetch(vb, &format!("{name}.w_0"))?;
+        let beta = fetch(vb, &format!("{name}.b_0"))?;
+        let s = (gamma / (var + BN_EPS)?.sqrt()?)?;
+        let shift = (beta - (mean * &s)?)?;
+        Ok(Self { scale: per_channel(&s)?, shift: per_channel(&shift)? })
+    }
+}
+
+impl LayerNorm {
+    fn resolve(vb: &VarBuilder<'static>, name: &str, eps: f64) -> Result<Self> {
+        let w = fetch(vb, &format!("{name}.w_0"))?;
+        let b = fetch(vb, &format!("{name}.b_0"))?;
+        Ok(Self { w, b, eps })
+    }
+}
+
+impl Linear {
+    fn resolve(vb: &VarBuilder<'static>, name: &str) -> Result<Self> {
+        let w = fetch(vb, &format!("{name}.w_0"))?;
+        let b = fetch(vb, &format!("{name}.b_0"))?;
+        Ok(Self { w, b })
+    }
+}
+
+impl Epilogue {
+    /// The folded bias of `conv` and the affine blocks `lab` and `lab + 1`:
+    /// the recorded graph numbers them in the order it consumes them.
+    fn resolve(vb: &VarBuilder<'static>, conv: &str, lab: usize) -> Result<Self> {
+        let v = |name: String| fetch(vb, &name)?.flatten_all()?.to_vec1::<f32>();
+        Ok(Self {
+            bias: v(format!("{conv}.b_0"))?,
+            s1: v(format!("learnable_affine_block_{lab}.w_0"))?,
+            b1: v(format!("learnable_affine_block_{lab}.w_1"))?,
+            s2: v(format!("learnable_affine_block_{}.w_0", lab + 1))?,
+            b2: v(format!("learnable_affine_block_{}.w_1", lab + 1))?,
+        })
+    }
+}
+
+impl Graph {
+    fn resolve(vb: &VarBuilder<'static>) -> Result<Self> {
+        let unit = |conv: &str, stride, pad, bn: &str| {
+            Ok::<_, candle_core::Error>((
+                Conv::resolve(vb, conv, stride, pad, 1, false)?,
+                Norm::resolve(vb, bn)?,
+            ))
+        };
+        let block = |ln: [&str; 2], lin: [&str; 4]| {
+            Ok::<_, candle_core::Error>(EncBlock {
+                ln1: LayerNorm::resolve(vb, ln[0], LN_EPS)?,
+                qkv: Linear::resolve(vb, lin[0])?,
+                proj: Linear::resolve(vb, lin[1])?,
+                ln2: LayerNorm::resolve(vb, ln[1], LN_EPS)?,
+                fc1: Linear::resolve(vb, lin[2])?,
+                fc2: Linear::resolve(vb, lin[3])?,
+            })
+        };
+        let stem = unit("conv2d_0", (2, 2), (1, 1), "batch_norm2d_0")?;
+        let mut lab = 0usize;
+        let mut backbone = Vec::new();
+        for st in backbone_spec() {
+            backbone.push(match st {
+                Stage::Blk(Blk(name, groups, stride, pad)) => {
+                    let epilogue = Epilogue::resolve(vb, name, lab)?;
+                    lab += 2;
+                    Step::Block(Conv::resolve(vb, name, stride, pad, groups, false)?, epilogue)
+                }
+                Stage::Se(Se(reduce, expand)) => Step::Se(
+                    Conv::resolve(vb, reduce, (1, 1), (0, 0), 1, true)?,
+                    Conv::resolve(vb, expand, (1, 1), (0, 0), 1, true)?,
+                ),
+            });
+        }
+        Ok(Self {
+            stem,
+            backbone,
+            neck: [
+                unit("conv2d_131", (1, 1), (0, 1), "batch_norm2d_146")?,
+                unit("conv2d_132", (1, 1), (0, 0), "batch_norm2d_147")?,
+            ],
+            blocks: [
+                block(["layer_norm_0", "layer_norm_1"], ["linear_0", "linear_1", "linear_2", "linear_3"])?,
+                block(["layer_norm_2", "layer_norm_3"], ["linear_4", "linear_5", "linear_6", "linear_7"])?,
+            ],
+            norm: LayerNorm::resolve(vb, "layer_norm_4", LN_EPS_FINAL)?,
+            head: [
+                unit("conv2d_133", (1, 1), (0, 0), "batch_norm2d_148")?,
+                unit("conv2d_134", (1, 1), (0, 1), "batch_norm2d_149")?,
+                unit("conv2d_135", (1, 1), (0, 0), "batch_norm2d_150")?,
+            ],
+            classes: Linear::resolve(vb, "linear_8")?,
+        })
+    }
+}
+
 impl Svtr {
     pub fn new(vb: VarBuilder<'static>, n_class: usize) -> Result<Self> {
-        Ok(Self { vb, n_class, cache: RwLock::new(HashMap::new()) })
+        Ok(Self { vb, n_class, graph: OnceLock::new() })
     }
 
-    /// Fetch a tensor by name, materialising it from the mapping at most once.
-    ///
-    /// See [`Svtr::cache`] for what this is avoiding.
-    fn fetch(&self, name: &str) -> Result<Tensor> {
-        // Poison-tolerant on purpose. The map is a pure memo: a panic in
-        // another thread cannot leave a broken invariant here, because the
-        // worst state reachable is a missing entry and the next miss re-fills
-        // it. `unwrap()` on the guard would convert one unrelated panic
-        // anywhere in the process into a permanently dead recognizer — a
-        // user-reachable panic, which this codebase does not ship.
-        if let Some(t) = self.cache.read().unwrap_or_else(PoisonError::into_inner).get(name) {
-            return Ok(t.clone());
+    /// The resolved graph, building it if this is the first forward.
+    fn graph(&self) -> Result<&Graph> {
+        if let Some(g) = self.graph.get() {
+            return Ok(g);
         }
-        let t = self.vb.get_unchecked(name)?;
-        // Counted so the win is a DETERMINISTIC number rather than a wall
-        // clock: `examples/svtr_weight_traffic.rs` reports elements copied on
-        // the first forward against every forward after it.
-        ffai_core::cost::copy(t.elem_count() as u64);
-        self.cache
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(name.to_string(), t.clone());
-        Ok(t)
+        // No lock around the build: a rayon worker waiting on one could hold
+        // up the very worker that is building.
+        let built = Graph::resolve(&self.vb)?;
+        Ok(self.graph.get_or_init(|| built))
     }
 
     // Unreferenced today. Kept rather than deleted because it is the
@@ -244,43 +439,27 @@ impl Svtr {
     }
 
     /// Conv with the recorded stride/pad/groups, then the folded bias.
-    fn conv(
-        &self,
-        x: &Tensor,
-        name: &str,
-        stride: (usize, usize),
-        pad: (usize, usize),
-        groups: usize,
-        bias: bool,
-    ) -> Result<Tensor> {
-        let w = self.fetch(&format!("{name}.w_0"))?;
-        let y = if crate::dwconv::applies(x, &w, groups) {
+    fn conv(x: &Tensor, c: &Conv) -> Result<Tensor> {
+        let y = if crate::dwconv::applies(x, &c.w, c.groups) {
             // 14 of the 30 backbone convs. Candle splits a grouped conv into
             // one convolution per channel (see `dwconv`), and the kernel takes
             // the asymmetric stride directly instead of computing a stride-1
             // output and keeping every other row of it.
-            crate::dwconv::depthwise(x, &w, stride, pad)?
+            crate::dwconv::depthwise(x, &c.w, c.stride, c.pad)?
         } else {
-            self.dense(x, w, stride, pad, groups)?
+            Self::dense(x, c)?
         };
-        if bias {
-            let b = self.fetch(&format!("{name}.b_0"))?;
-            y.broadcast_add(&b.reshape((1, b.elem_count(), 1, 1))?)
-        } else {
-            Ok(y)
+        match &c.bias {
+            Some(b) => y.broadcast_add(b),
+            None => Ok(y),
         }
     }
 
     /// Candle's conv for everything that is not depthwise: the stem and the
     /// pointwise and head convs.
-    fn dense(
-        &self,
-        x: &Tensor,
-        w: Tensor,
-        stride: (usize, usize),
-        pad: (usize, usize),
-        groups: usize,
-    ) -> Result<Tensor> {
+    fn dense(x: &Tensor, c: &Conv) -> Result<Tensor> {
+        let Conv { w, stride, pad, groups, .. } = c;
+        let (stride, pad, groups) = (*stride, *pad, *groups);
         let (oc, icg, kh, kw) = w.dims4()?;
         if fused() && (kh, kw) == (1, 1) && stride == (1, 1) && pad == (0, 0) && groups == 1 {
             // A 1x1 conv in NCHW IS a matmul — `(oc, ic) x (ic, h*w)` — with
@@ -299,7 +478,7 @@ impl Svtr {
         let native = if stride.0 == stride.1 { stride.0 } else { 1 };
         let cfg = candle_nn::Conv2dConfig { padding: 0, stride: native, dilation: 1, groups,
             ..Default::default() };
-        let y = candle_nn::Conv2d::new(w, None, cfg).forward(&x)?;
+        let y = candle_nn::Conv2d::new(w.clone(), None, cfg).forward(&x)?;
         let stride = if native > 1 { (1, 1) } else { stride };
         let y = if stride.0 > 1 {
             let n = y.dim(2)?.div_ceil(stride.0);
@@ -330,76 +509,32 @@ impl Svtr {
         Ok(y)
     }
 
-    fn bn(&self, x: &Tensor, name: &str) -> Result<Tensor> {
-        let mean = self.fetch(&format!("{name}.w_1"))?;
-        let var = self.fetch(&format!("{name}.w_2"))?;
-        let gamma = self.fetch(&format!("{name}.w_0"))?;
-        let beta = self.fetch(&format!("{name}.b_0"))?;
-        let s = (gamma / (var + BN_EPS)?.sqrt()?)?;
-        let shift = (beta - (mean * &s)?)?;
-        let c = s.elem_count();
-        x.broadcast_mul(&s.reshape((1, c, 1, 1))?)?
-            .broadcast_add(&shift.reshape((1, c, 1, 1))?)
+    /// A convolution and the batch norm after it.
+    fn conv_bn(x: &Tensor, (conv, norm): &(Conv, Norm)) -> Result<Tensor> {
+        Self::conv(x, conv)?.broadcast_mul(&norm.scale)?.broadcast_add(&norm.shift)
     }
 
-    /// `lab(hardswish(lab(conv + bias)))` in ONE pass over the activation.
-    ///
-    /// The unfused form is eight candle ops — bias add, two affine blocks of
-    /// two ops each, and hardswish's add, clamp, multiply and divide — each a
-    /// full read, write and allocation of the block's output. PdfCraft's page
-    /// profile put those passes at a third of the backbone. The arithmetic
-    /// below is candle's own, operation for operation (`+ 3.0` is
-    /// `v * 1 + 3`, `clamp` is maximum-then-minimum, `/ 6.0` is
-    /// `v * (1/6) + 0`), and Rust never contracts a multiply-add on its own, so
-    /// the result is bit-identical to the unfused chain. `FFAI_SVTR_FUSED=0`
-    /// restores that chain for an A/B.
-    fn block_epilogue(&self, x: &Tensor, conv: &str, i: &mut usize) -> Result<Tensor> {
-        let v = |t: Tensor| t.flatten_all().and_then(|t| t.to_vec1::<f32>());
-        let bias = v(self.fetch(&format!("{conv}.b_0"))?)?;
-        let s1 = v(self.fetch(&format!("learnable_affine_block_{i}.w_0"))?)?;
-        let b1 = v(self.fetch(&format!("learnable_affine_block_{i}.w_1"))?)?;
-        let s2 = v(self.fetch(&format!("learnable_affine_block_{}.w_0", *i + 1))?)?;
-        let b2 = v(self.fetch(&format!("learnable_affine_block_{}.w_1", *i + 1))?)?;
-        *i += 2;
-        x.contiguous()?.apply_op1_no_bwd(&Epilogue { bias, s1, b1, s2, b2 })
-    }
-
-    /// Learnable affine block: per-channel scale then shift, consumed in order.
-    fn lab(&self, x: &Tensor, i: &mut usize) -> Result<Tensor> {
-        let w = self.fetch(&format!("learnable_affine_block_{i}.w_0"))?;
-        let b = self.fetch(&format!("learnable_affine_block_{i}.w_1"))?;
-        *i += 1;
-        let c = w.elem_count();
-        x.broadcast_mul(&w.reshape((1, c, 1, 1))?)?
-            .broadcast_add(&b.reshape((1, c, 1, 1))?)
-    }
-
-    fn ln(&self, x: &Tensor, name: &str, eps: f64) -> Result<Tensor> {
-        let w = self.fetch(&format!("{name}.w_0"))?;
-        let b = self.fetch(&format!("{name}.b_0"))?;
+    fn ln(x: &Tensor, n: &LayerNorm) -> Result<Tensor> {
         let mean = x.mean_keepdim(D::Minus1)?;
         let d = x.broadcast_sub(&mean)?;
         let var = d.sqr()?.mean_keepdim(D::Minus1)?;
-        d.broadcast_div(&(var + eps)?.sqrt()?)?
-            .broadcast_mul(&w)?
-            .broadcast_add(&b)
+        d.broadcast_div(&(var + n.eps)?.sqrt()?)?
+            .broadcast_mul(&n.w)?
+            .broadcast_add(&n.b)
     }
 
-    fn linear(&self, x: &Tensor, name: &str) -> Result<Tensor> {
-        let w = self.fetch(&format!("{name}.w_0"))?;
-        let b = self.fetch(&format!("{name}.b_0"))?;
+    fn linear(x: &Tensor, l: &Linear) -> Result<Tensor> {
         // Instrumented so the scale-fold question below can be answered with a
         // deterministic count instead of a stopwatch.
-        if let (Ok((bs, m, k)), Ok((_, n))) = (x.dims3(), w.dims2()) {
+        if let (Ok((bs, m, k)), Ok((_, n))) = (x.dims3(), l.w.dims2()) {
             ffai_core::cost::matmul(bs as u64, m as u64, k as u64, n as u64);
         }
-        x.broadcast_matmul(&w)?.broadcast_add(&b)
+        x.broadcast_matmul(&l.w)?.broadcast_add(&l.b)
     }
 
-    fn attention(&self, x: &Tensor, qkv: &str, proj: &str) -> Result<Tensor> {
+    fn attention(x: &Tensor, qkv: &Linear, proj: &Linear) -> Result<Tensor> {
         let (b, n, c) = x.dims3()?;
-        let t = self
-            .linear(x, qkv)?
+        let t = Self::linear(x, qkv)?
             .reshape((b, n, 3, HEADS, HEAD_DIM))?
             .permute((2, 0, 3, 1, 4))?
             .contiguous()?;
@@ -441,53 +576,41 @@ impl Svtr {
         let a = q.contiguous()?.matmul(&k.transpose(2, 3)?.contiguous()?)?;
         let a = softmax(&a, D::Minus1)?;
         let o = a.matmul(&v.contiguous()?)?.transpose(1, 2)?.reshape((b, n, c))?;
-        self.linear(&o, proj)
+        Self::linear(&o, proj)
     }
 
-    fn enc_block(
-        &self,
-        x: &Tensor,
-        l1: &str,
-        qkv: &str,
-        proj: &str,
-        l2: &str,
-        fc1: &str,
-        fc2: &str,
-    ) -> Result<Tensor> {
-        let x = (x + self.attention(&self.ln(x, l1, LN_EPS)?, qkv, proj)?)?;
-        let h = swish(&self.linear(&self.ln(&x, l2, LN_EPS)?, fc1)?)?;
-        &x + self.linear(&h, fc2)?
+    fn enc_block(x: &Tensor, e: &EncBlock) -> Result<Tensor> {
+        let x = (x + Self::attention(&Self::ln(x, &e.ln1)?, &e.qkv, &e.proj)?)?;
+        let h = swish(&Self::linear(&Self::ln(&x, &e.ln2)?, &e.fc1)?)?;
+        &x + Self::linear(&h, &e.fc2)?
     }
 
     /// (1, 3, 48, W) normalised to [-1, 1] -> (1, T, n_class) probabilities.
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let g = self.graph()?;
         // Three stages on the profile's `rec_*` rows, so `FFAI_PROFILE=1`
         // says WHERE a recognizer forward goes rather than one opaque number.
-        let x = crate::profile::timed(|p| &p.rec_cnn, || self.backbone(x))?;
-        let (x, shortcut) = crate::profile::timed(|p| &p.rec_rnn, || self.encoder(&x))?;
-        crate::profile::timed(|p| &p.rec_head, || self.head(&x, &shortcut))
+        let x = crate::profile::timed(|p| &p.rec_cnn, || Self::backbone(x, g))?;
+        let (x, shortcut) = crate::profile::timed(|p| &p.rec_rnn, || Self::encoder(&x, g))?;
+        crate::profile::timed(|p| &p.rec_head, || self.head(&x, &shortcut, g))
     }
 
-    fn backbone(&self, x: &Tensor) -> Result<Tensor> {
-        let mut x = self.bn(&self.conv(x, "conv2d_0", (2, 2), (1, 1), 1, false)?, "batch_norm2d_0")?;
-        let mut lab = 0usize;
-        for st in backbone_spec() {
-            match st {
-                Stage::Blk(Blk(name, groups, stride, pad)) => {
-                    if fused() {
-                        x = self.conv(&x, name, stride, pad, groups, false)?;
-                        x = self.block_epilogue(&x, name, &mut lab)?;
+    fn backbone(x: &Tensor, g: &Graph) -> Result<Tensor> {
+        let mut x = Self::conv_bn(x, &g.stem)?;
+        for step in &g.backbone {
+            match step {
+                Step::Block(conv, epilogue) => {
+                    let y = Self::conv(&x, conv)?;
+                    x = if fused() {
+                        y.contiguous()?.apply_op1_no_bwd(epilogue)?
                     } else {
-                        x = self.conv(&x, name, stride, pad, groups, true)?;
-                        x = self.lab(&x, &mut lab)?;
-                        x = hardswish(&x)?;
-                        x = self.lab(&x, &mut lab)?;
-                    }
+                        epilogue.chain(&y)?
+                    };
                 }
-                Stage::Se(Se(reduce, expand)) => {
+                Step::Se(reduce, expand) => {
                     let s = x.mean_keepdim(2)?.mean_keepdim(3)?;
-                    let s = self.conv(&s, reduce, (1, 1), (0, 0), 1, true)?.relu()?;
-                    let s = self.conv(&s, expand, (1, 1), (0, 0), 1, true)?;
+                    let s = Self::conv(&s, reduce)?.relu()?;
+                    let s = Self::conv(&s, expand)?;
                     x = x.broadcast_mul(&hardsigmoid(&s)?)?;
                 }
             }
@@ -497,7 +620,7 @@ impl Svtr {
 
     /// Neck pool, the two SVTR blocks and the final norm. Returns the encoder
     /// output and the pooled SHORTCUT the head concatenates with it.
-    fn encoder(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
+    fn encoder(x: &Tensor, g: &Graph) -> Result<(Tensor, Tensor)> {
         // Neck pool k=(3,2) s=(3,2): H 3->1, W 80->40 (the timesteps).
         let (_, _, h, w) = x.dims4()?;
         let x = x.avg_pool2d_with_stride((3, 2), (3, 2))?;
@@ -505,26 +628,26 @@ impl Svtr {
         // SHORTCUT: EncoderWithSVTR keeps the pre-reduction tensor and
         // concatenates it with the encoder output later. 960 = 480 + 480.
         let shortcut = x.clone();
-        let x = swish(&self.bn(&self.conv(&x, "conv2d_131", (1, 1), (0, 1), 1, false)?, "batch_norm2d_146")?)?;
-        let x = swish(&self.bn(&self.conv(&x, "conv2d_132", (1, 1), (0, 0), 1, false)?, "batch_norm2d_147")?)?;
+        let x = swish(&Self::conv_bn(&x, &g.neck[0])?)?;
+        let x = swish(&Self::conv_bn(&x, &g.neck[1])?)?;
         let (b, c, h, w) = x.dims4()?;
         let x = x.reshape((b, c, h * w))?.transpose(1, 2)?.contiguous()?;
-        let x = self.enc_block(&x, "layer_norm_0", "linear_0", "linear_1", "layer_norm_1", "linear_2", "linear_3")?;
-        let x = self.enc_block(&x, "layer_norm_2", "linear_4", "linear_5", "layer_norm_3", "linear_6", "linear_7")?;
-        let x = self.ln(&x, "layer_norm_4", LN_EPS_FINAL)?;
+        let x = Self::enc_block(&x, &g.blocks[0])?;
+        let x = Self::enc_block(&x, &g.blocks[1])?;
+        let x = Self::ln(&x, &g.norm)?;
         Ok((x, shortcut))
     }
 
-    fn head(&self, x: &Tensor, shortcut: &Tensor) -> Result<Tensor> {
+    fn head(&self, x: &Tensor, shortcut: &Tensor, g: &Graph) -> Result<Tensor> {
         // Head: (B,N,C) -> (B,C,1,N) -> conv133 -> cat(shortcut) -> conv134 -> conv135
         let (b, n, c) = x.dims3()?;
         let hd = x.reshape((b, 1, n, c))?.permute((0, 3, 1, 2))?.contiguous()?;
-        let hd = swish(&self.bn(&self.conv(&hd, "conv2d_133", (1, 1), (0, 0), 1, false)?, "batch_norm2d_148")?)?;
+        let hd = swish(&Self::conv_bn(&hd, &g.head[0])?)?;
         let hd = Tensor::cat(&[shortcut, &hd], 1)?;
-        let hd = swish(&self.bn(&self.conv(&hd, "conv2d_134", (1, 1), (0, 1), 1, false)?, "batch_norm2d_149")?)?;
-        let hd = swish(&self.bn(&self.conv(&hd, "conv2d_135", (1, 1), (0, 0), 1, false)?, "batch_norm2d_150")?)?;
+        let hd = swish(&Self::conv_bn(&hd, &g.head[1])?)?;
+        let hd = swish(&Self::conv_bn(&hd, &g.head[2])?)?;
         let x = hd.squeeze(2)?.transpose(1, 2)?.contiguous()?;
-        let y = self.linear(&x, "linear_8")?;
+        let y = Self::linear(&x, &g.classes)?;
         let _ = self.n_class;
         softmax(&y, D::Minus1)
     }
@@ -850,8 +973,7 @@ pub fn charset_from_str(txt: &str) -> Vec<String> {
 }
 
 use candle_core::IndexOp;
-use std::collections::HashMap;
-use std::sync::{PoisonError, RwLock};
+use std::sync::OnceLock;
 
 /// Load from a safetensors file produced by `tools/carmenta_svtr_prepare.py`.
 pub fn load(path: &std::path::Path, device: &Device, n_class: usize) -> Result<Svtr> {
@@ -862,8 +984,16 @@ pub fn load(path: &std::path::Path, device: &Device, n_class: usize) -> Result<S
 
 #[cfg(test)]
 mod tests {
-    use super::{ATTN_SCALE, Epilogue, HEAD_DIM, HEADS, hardswish};
-    use candle_core::{Device, Tensor};
+    use super::{
+        ATTN_SCALE, Blk, Epilogue, Graph, HEAD_DIM, HEADS, Se, Stage, Step, Svtr, backbone_spec,
+        hardswish,
+    };
+    use candle_core::{DType, Device, Result, Shape, Tensor};
+    use candle_nn::VarBuilder;
+    use candle_nn::var_builder::SimpleBackend;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn bits(t: &Tensor) -> Vec<u32> {
         t.flatten_all().unwrap().to_vec1::<f32>().unwrap().iter().map(|v| v.to_bits()).collect()
@@ -891,7 +1021,150 @@ mod tests {
             let want = y.broadcast_mul(&r(3)).unwrap().broadcast_add(&r(4)).unwrap();
             assert_eq!(got.dims(), want.dims());
             assert_eq!(bits(&got), bits(&want), "affine blocks of {n}");
+            assert_eq!(bits(&op.chain(&x).unwrap()), bits(&want), "oracle chain, blocks of {n}");
         }
+    }
+
+    /// A weight file in memory that counts how often it is read.
+    struct Weights(Arc<HashMap<String, Tensor>>, Arc<AtomicUsize>);
+
+    impl SimpleBackend for Weights {
+        fn get(
+            &self,
+            _: Shape,
+            name: &str,
+            _: candle_nn::Init,
+            dtype: DType,
+            dev: &Device,
+        ) -> Result<Tensor> {
+            self.get_unchecked(name, dtype, dev)
+        }
+
+        fn get_unchecked(&self, name: &str, _: DType, _: &Device) -> Result<Tensor> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            match self.0.get(name) {
+                Some(t) => Ok(t.clone()),
+                None => candle_core::bail!("no weight named {name}"),
+            }
+        }
+
+        fn contains_tensor(&self, name: &str) -> bool {
+            self.0.contains_key(name)
+        }
+    }
+
+    const CLASSES: usize = 7;
+
+    /// Random weights with the names and shapes of the recorded graph.
+    fn weights() -> HashMap<String, Tensor> {
+        let mut m = HashMap::new();
+        let mut put = |name: String, shape: &[usize]| {
+            // A variance is positive; everything else is centred.
+            let (mean, std) = if name.ends_with(".w_2") { (1.0f32, 0.0) } else { (0.0, 0.3) };
+            m.insert(name, Tensor::randn(mean, std, shape, &Device::Cpu).unwrap());
+        };
+        let mut c = 16;
+        let mut lab = 0;
+        for st in backbone_spec() {
+            match st {
+                Stage::Blk(Blk(name, groups, _, pad)) => {
+                    let k = 2 * pad.0 + 1;
+                    let (oc, icg) = if groups > 1 {
+                        (groups, 1)
+                    } else {
+                        let oc = match name {
+                            "conv2d_137" => 32,
+                            "conv2d_139" | "conv2d_141" => 64,
+                            "conv2d_143" | "conv2d_145" => 128,
+                            "conv2d_147" | "conv2d_149" | "conv2d_151" | "conv2d_153"
+                            | "conv2d_155" => 240,
+                            _ => 480,
+                        };
+                        (oc, c)
+                    };
+                    put(format!("{name}.w_0"), &[oc, icg, k, k]);
+                    put(format!("{name}.b_0"), &[oc]);
+                    for i in [lab, lab + 1] {
+                        put(format!("learnable_affine_block_{i}.w_0"), &[1]);
+                        put(format!("learnable_affine_block_{i}.w_1"), &[1]);
+                    }
+                    lab += 2;
+                    c = oc;
+                }
+                Stage::Se(Se(reduce, expand)) => {
+                    put(format!("{reduce}.w_0"), &[c / 4, c, 1, 1]);
+                    put(format!("{reduce}.b_0"), &[c / 4]);
+                    put(format!("{expand}.w_0"), &[c, c / 4, 1, 1]);
+                    put(format!("{expand}.b_0"), &[c]);
+                }
+            }
+        }
+        for (conv, bn, [oc, ic, kh, kw]) in [
+            (0, 0, [16, 3, 3, 3]),
+            (131, 146, [60, 480, 1, 3]),
+            (132, 147, [120, 60, 1, 1]),
+            (133, 148, [480, 120, 1, 1]),
+            (134, 149, [60, 960, 1, 3]),
+            (135, 150, [120, 60, 1, 1]),
+        ] {
+            put(format!("conv2d_{conv}.w_0"), &[oc, ic, kh, kw]);
+            for p in ["w_0", "w_1", "w_2", "b_0"] {
+                put(format!("batch_norm2d_{bn}.{p}"), &[oc]);
+            }
+        }
+        for i in 0..5 {
+            put(format!("layer_norm_{i}.w_0"), &[120]);
+            put(format!("layer_norm_{i}.b_0"), &[120]);
+        }
+        let lin = [(120, 360), (120, 120), (120, 240), (240, 120)];
+        for (i, (k, n)) in lin.iter().chain(&lin).copied().chain([(120, CLASSES)]).enumerate() {
+            put(format!("linear_{i}.w_0"), &[k, n]);
+            put(format!("linear_{i}.b_0"), &[n]);
+        }
+        m
+    }
+
+    /// The graph reads each weight once however many crops it sees, and a
+    /// second forward gives the first one's bits.
+    #[test]
+    fn weights_are_resolved_once() {
+        let (map, reads) = (Arc::new(weights()), Arc::new(AtomicUsize::new(0)));
+        let backend = Box::new(Weights(map.clone(), reads.clone()));
+        let vb = VarBuilder::from_backend(backend, DType::F32, Device::Cpu);
+        let m = Svtr::new(vb, CLASSES).unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed), 0, "nothing is read before the first crop");
+        let x = Tensor::randn(0f32, 0.5, (1, 3, 48, 64), &Device::Cpu).unwrap();
+        let first = m.forward(&x).unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed), map.len(), "every weight, once");
+        assert_eq!(first.dims(), [1, 8, CLASSES]);
+        assert!(first.flatten_all().unwrap().to_vec1::<f32>().unwrap().iter().all(|v| v.is_finite()));
+        let again = m.forward(&x).unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed), map.len(), "no more reads");
+        assert_eq!(bits(&first), bits(&again));
+    }
+
+    /// Block `k` takes the affine blocks `2k` and `2k + 1`, squeeze-excite
+    /// stages in between or not: every weight has the right shape for any
+    /// numbering, so only the values can tell.
+    #[test]
+    fn blocks_take_their_own_affine_blocks() {
+        let map = Arc::new(weights());
+        let backend = Box::new(Weights(map.clone(), Arc::default()));
+        let g = Graph::resolve(&VarBuilder::from_backend(backend, DType::F32, Device::Cpu)).unwrap();
+        let want = |i: usize, p: &str| {
+            map[&format!("learnable_affine_block_{i}.{p}")].to_vec1::<f32>().unwrap()
+        };
+        let mut k = 0;
+        for step in &g.backbone {
+            if let Step::Block(_, e) = step {
+                assert_eq!(e.s1, want(2 * k, "w_0"));
+                assert_eq!(e.b1, want(2 * k, "w_1"));
+                assert_eq!(e.s2, want(2 * k + 1, "w_0"));
+                assert_eq!(e.b2, want(2 * k + 1, "w_1"));
+                k += 1;
+            }
+        }
+        assert_eq!(k, 28);
     }
 
     /// The check that `debug_assert!` could not perform.
