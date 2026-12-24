@@ -21,18 +21,7 @@ use candle_core::{DType, Device, Module, Tensor};
 use candle_nn::VarBuilder;
 use candle_transformers::models::siglip;
 
-use std::path::{Path, PathBuf};
-
-fn checkpoint() -> Option<(PathBuf, String)> {
-    let manifests =
-        ffai_models::load_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models")).ok()?;
-    let m = manifests
-        .into_iter()
-        .find(|m| m.name == ffai_argus::engine::MODEL)?;
-    let w = m.local_path("model.safetensors")?;
-    let c = std::fs::read_to_string(m.local_path("config.json")?).ok()?;
-    Some((w, c))
-}
+mod common;
 
 fn stats(ours: &Tensor, theirs: &Tensor) -> (f32, f64) {
     let a = ours.flatten_all().expect("a").to_vec1::<f32>().expect("av");
@@ -52,8 +41,8 @@ fn stats(ours: &Tensor, theirs: &Tensor) -> (f32, f64) {
 
 #[test]
 fn our_tower_agrees_with_candles() {
-    let Some((weights, config)) = checkpoint() else {
-        eprintln!("SKIP: checkpoint not resolvable offline");
+    let Some((weights, config)) = common::checkpoint() else {
+        common::skip("checkpoint not resolvable offline");
         return;
     };
     let device = Device::Cpu;
@@ -121,8 +110,8 @@ fn our_tower_agrees_with_candles() {
 /// too, but would not say WHERE.
 #[test]
 fn the_fused_projection_keeps_q_k_v_in_order() {
-    let Some((weights, config)) = checkpoint() else {
-        eprintln!("SKIP: checkpoint not resolvable offline");
+    let Some((weights, config)) = common::checkpoint() else {
+        common::skip("checkpoint not resolvable offline");
         return;
     };
     let device = Device::Cpu;

@@ -12,12 +12,14 @@
 //!
 //! Regenerate the fixtures with `python corpora/refs/dump_pil_resize.py`.
 
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::path::PathBuf;
 
 use ffai_argus::preprocess::resize_lanczos_u8;
 
 fn dir() -> Option<PathBuf> {
-    let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.oracle/pil-resize");
+    let d = common::dump("pil-resize");
     d.join("up_2048.rgb8").exists().then_some(d)
 }
 
@@ -62,7 +64,7 @@ fn report(name: &str, got: &[u8], want: &[u8], w: usize, h: usize) -> usize {
 #[test]
 fn our_lanczos_is_bit_identical_to_pil() {
     let Some(d) = dir() else {
-        eprintln!("SKIP: no PIL resize fixture — run corpora/refs/dump_pil_resize.py");
+        common::skip("no PIL resize fixture — run corpora/refs/dump_pil_resize.py");
         return;
     };
     let src = std::fs::read(d.join("src_512.rgb8")).expect("src");
@@ -99,11 +101,11 @@ fn our_lanczos_is_bit_identical_to_pil() {
 #[test]
 fn our_lanczos_matches_pil_at_awkward_shapes_too() {
     let Some(d) = dir() else {
-        eprintln!("SKIP: no PIL resize fixture — run corpora/refs/dump_pil_resize.py");
+        common::skip("no PIL resize fixture — run corpora/refs/dump_pil_resize.py");
         return;
     };
     let Ok(cases) = std::fs::read_to_string(d.join("cases.txt")) else {
-        eprintln!("SKIP: fixture predates the shape sweep — re-run the dumper");
+        common::skip("fixture predates the shape sweep — re-run the dumper");
         return;
     };
     let src512 = std::fs::read(d.join("src_512.rgb8")).expect("src");

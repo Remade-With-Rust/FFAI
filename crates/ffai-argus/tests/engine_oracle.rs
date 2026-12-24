@@ -15,16 +15,14 @@
 use ffai_core::engine::{VlmEngine, VlmOptions};
 use ffai_core::types::{ImageBuffer, PixelFormat};
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+
+mod common;
 
 const IMG: usize = 512;
 
-fn manifests() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models")
-}
-
 fn oracle() -> Option<(PathBuf, serde_json::Value)> {
-    let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.oracle/smolvlm-prompt");
+    let d = common::dump("smolvlm-prompt");
     let v = serde_json::from_str(&std::fs::read_to_string(d.join("prompt.json")).ok()?).ok()?;
     Some((d, v))
 }
@@ -67,11 +65,7 @@ fn reference_caption(doc: &serde_json::Value) -> Option<String> {
         .filter_map(|v| v.as_u64())
         .map(|v| v as u32)
         .collect();
-    let tok_path = ffai_models::load_dir(&manifests())
-        .ok()?
-        .into_iter()
-        .find(|m| m.name == ffai_argus::engine::MODEL)?
-        .local_path("tokenizer.json")?;
+    let tok_path = common::file("tokenizer.json")?;
     let tok = tokenizers::Tokenizer::from_file(tok_path).ok()?;
     Some(tok.decode(&ids, true).ok()?.trim().to_string())
 }
@@ -79,16 +73,18 @@ fn reference_caption(doc: &serde_json::Value) -> Option<String> {
 #[test]
 fn describe_image_reproduces_the_reference_caption() {
     let Some((_, doc)) = oracle() else {
-        eprintln!("SKIP: no prompt oracle — run corpora/refs/dump_smolvlm_prompt.py");
+        common::skip("no prompt oracle — run corpora/refs/dump_smolvlm_prompt.py");
         return;
     };
     let Some(want) = reference_caption(&doc) else {
-        eprintln!("SKIP: checkpoint not resolvable offline");
+        common::skip("checkpoint not resolvable offline");
         return;
     };
     let question = doc["question"].as_str().expect("question").to_string();
 
-    let engine = ffai_argus::SmolVlm::with_manifest_dir(manifests());
+    let Some(engine) = common::engine() else {
+        return;
+    };
     let opts = VlmOptions {
         prompt: Some(question.clone()),
         // The reference generated exactly this many tokens, so matching the
@@ -98,13 +94,7 @@ fn describe_image_reproduces_the_reference_caption() {
         ..VlmOptions::default()
     };
 
-    let got = match engine.describe_image(&reference_image(), &opts) {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("SKIP: engine unavailable: {e}");
-            return;
-        }
-    };
+    let got = engine.describe_image(&reference_image(), &opts).expect("a caption");
 
     eprintln!("question : {question}");
     eprintln!("reference: {want:?}");
@@ -128,23 +118,19 @@ fn describe_image_reproduces_the_reference_caption() {
 #[test]
 fn a_second_caption_does_not_inherit_the_first() {
     let Some((_, doc)) = oracle() else {
-        eprintln!("SKIP: no prompt oracle");
+        common::skip("no prompt oracle");
         return;
     };
-    let engine = ffai_argus::SmolVlm::with_manifest_dir(manifests());
+    let Some(engine) = common::engine() else {
+        return;
+    };
     let img = reference_image();
     let opts = VlmOptions {
         prompt: Some(doc["question"].as_str().unwrap_or("Describe the image.").into()),
         max_new_tokens: Some(24),
         ..VlmOptions::default()
     };
-    let first = match engine.describe_image(&img, &opts) {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("SKIP: engine unavailable: {e}");
-            return;
-        }
-    };
+    let first = engine.describe_image(&img, &opts).expect("a caption");
     // A DIFFERENT prompt in between, so a leaked cache carries something that
     // would actually change the answer rather than something identical.
     let other = VlmOptions {
@@ -172,18 +158,15 @@ fn a_second_caption_does_not_inherit_the_first() {
 /// only handles `Rgb8` fails on real files while passing every synthetic test.
 #[test]
 fn every_pixel_format_captions() {
-    let engine = ffai_argus::SmolVlm::with_manifest_dir(manifests());
+    let Some(engine) = common::engine() else {
+        return;
+    };
     let opts = VlmOptions {
         prompt: Some("What is this?".into()),
         max_new_tokens: Some(8),
         ..VlmOptions::default()
     };
     let rgb = reference_image();
-    // Probe availability once so an absent checkpoint skips rather than fails.
-    if engine.describe_image(&rgb, &opts).is_err() {
-        eprintln!("SKIP: engine unavailable");
-        return;
-    }
     for (name, format, data) in [
         (
             "Gray8",
@@ -238,7 +221,9 @@ fn every_pixel_format_captions() {
 /// prompt of the right token count describing the image sideways.
 #[test]
 fn a_non_square_image_captions_with_the_right_grid() {
-    let engine = ffai_argus::SmolVlm::with_manifest_dir(manifests());
+    let Some(engine) = common::engine() else {
+        return;
+    };
     let (w, h) = (800usize, 600usize);
     let mut data = vec![0u8; w * h * 3];
     for y in 0..h {
@@ -260,14 +245,10 @@ fn a_non_square_image_captions_with_the_right_grid() {
         max_new_tokens: Some(16),
         ..VlmOptions::default()
     };
-    match engine.describe_image(&img, &opts) {
-        Ok(out) => {
-            eprintln!("800x600 -> {out:?}");
-            // The real assertion is that this ran at all: a grid mismatch
-            // between the prompt's `<row_r_col_c>` markers and the tensor's
-            // tiles is a shape error inside the splice, not a bad caption.
-            assert!(!out.is_empty(), "non-square image produced no caption");
-        }
-        Err(e) => eprintln!("SKIP: engine unavailable: {e}"),
-    }
+    let out = engine.describe_image(&img, &opts).expect("a caption");
+    eprintln!("800x600 -> {out:?}");
+    // The real assertion is that this ran at all: a grid mismatch between the
+    // prompt's `<row_r_col_c>` markers and the tensor's tiles is a shape error
+    // inside the splice, not a bad caption.
+    assert!(!out.is_empty(), "non-square image produced no caption");
 }
