@@ -549,7 +549,8 @@ impl candle_core::InplaceOp2 for AddAssign {
     }
 }
 
-fn copying_fallback() -> bool {
+/// Whether `FFAI_DIANA_NO_ZEROCOPY` asks for the copying form of every op.
+pub(crate) fn copying_fallback() -> bool {
     use std::sync::OnceLock;
     static OFF: OnceLock<bool> = OnceLock::new();
     *OFF.get_or_init(|| std::env::var_os("FFAI_DIANA_NO_ZEROCOPY").is_some())

@@ -163,7 +163,7 @@ pub fn apply(y: Tensor, bias: Option<Vec<f32>>, per_channel: usize, act: bool) -
 /// Falls back to the two-op form whenever the fused kernel does not apply
 /// (no bias, no activation, no AVX2, or the out-of-place A/B knob).
 pub fn apply_residual(y: Tensor, bias: Option<Vec<f32>>, per_channel: usize, act: bool, res: &Tensor) -> Result<Tensor> {
-    if out_of_place() || bias.is_none() || y.elem_count() != res.elem_count() || (act && !crate::silu::avx2_enabled()) {
+    if !fuses_residual(act) || bias.is_none() || y.elem_count() != res.elem_count() {
         let y = apply(y, bias, per_channel, act)?;
         return crate::cpuop::add_assign(y, res);
     }
@@ -196,30 +196,102 @@ impl candle_core::InplaceOp2 for EpilogueRes {
         if n == 0 || data.len() % n != 0 || data.len() != res.len() {
             candle_core::bail!("ffai epilogue: {} elements vs {} residual, {n} per channel", data.len(), res.len());
         }
-        let bias = &self.bias;
-        let act = self.act;
-        let apply = |(c, (chunk, r)): (usize, (&mut [f32], &[f32]))| {
-            if act {
-                // SAFETY: `avx2_enabled()` verified avx2+fma in `apply_residual`.
-                #[allow(unsafe_code)]
-                unsafe {
-                    crate::silu_avx2::silu_bias_res_in_place(chunk, bias[c], r);
-                }
-            } else {
-                // Activation-free: `(e + bias) + res`, the order the two
-                // separate passes used.
-                let bo = bias[c];
-                for (e, &rv) in chunk.iter_mut().zip(r) {
-                    *e = (*e + bo) + rv;
-                }
+        residual_pass(data, res, &self.bias, n, self.act);
+        Ok(())
+    }
+}
+
+/// `data[c] = f(data[c] + bias[c]) + res[c]` per channel of `n` elements, `f`
+/// the `SiLU` when `act` and nothing otherwise.
+///
+/// `act` needs AVX2: see [`fuses_residual`].
+fn residual_pass(data: &mut [f32], res: &[f32], bias: &[f32], n: usize, act: bool) {
+    let apply = |(c, (chunk, r)): (usize, (&mut [f32], &[f32]))| {
+        if act {
+            // SAFETY: every caller has checked `fuses_residual(act)`, so
+            // `avx2_enabled()` verified avx2+fma.
+            #[allow(unsafe_code)]
+            unsafe {
+                crate::silu_avx2::silu_bias_res_in_place(chunk, bias[c], r);
             }
-        };
-        if crate::parallel::serial_kernels() {
-            data.chunks_mut(n).zip(res.chunks(n)).enumerate().for_each(apply);
         } else {
-            use crate::par::prelude::*;
-            data.par_chunks_mut(n).zip(res.par_chunks(n)).enumerate().for_each(apply);
+            // Activation-free: `(e + bias) + res`, the order the two
+            // separate passes used.
+            let bo = bias[c];
+            for (e, &rv) in chunk.iter_mut().zip(r) {
+                *e = (*e + bo) + rv;
+            }
         }
+    };
+    if crate::parallel::serial_kernels() {
+        data.chunks_mut(n).zip(res.chunks(n)).enumerate().for_each(apply);
+    } else {
+        use crate::par::prelude::*;
+        data.par_chunks_mut(n).zip(res.par_chunks(n)).enumerate().for_each(apply);
+    }
+}
+
+/// Whether a convolution with bias may fold a residual into its epilogue.
+pub(crate) fn fuses_residual(act: bool) -> bool {
+    !out_of_place() && (!act || crate::silu::avx2_enabled())
+}
+
+/// The residual of a convolution whose output goes into a slot of a
+/// concatenation buffer.
+#[derive(Clone, Copy)]
+pub(crate) enum Residual<'a> {
+    /// A tensor with storage of its own.
+    Of(&'a Tensor),
+    /// Channels of the SAME buffer, from this one on, all before the slot.
+    ///
+    /// A separate case because an in-place op locks the storage it writes: a
+    /// view of that storage as its second operand would wait for itself.
+    Channels(usize),
+}
+
+/// [`apply_residual`] on channels `c0 .. c0 + bias.len()` of `dst`, a `(C, n)`
+/// buffer whose slot already holds the convolution's raw output. The caller
+/// has checked [`fuses_residual`].
+pub(crate) fn apply_residual_into(dst: &Tensor, c0: usize, bias: Vec<f32>, act: bool, res: Residual) -> Result<()> {
+    let (_, n) = dst.dims2()?;
+    debug_assert!(fuses_residual(act));
+    match res {
+        Residual::Of(r) => {
+            let slot = dst.narrow(0, c0, bias.len())?;
+            let r = if r.is_contiguous() { r.clone() } else { r.contiguous()? };
+            slot.inplace_op2(&r, &EpilogueRes { bias, per_channel: n, act })
+        }
+        Residual::Channels(r0) => dst.inplace_op1(&EpilogueWithin { bias, per_channel: n, act, c0, r0 }),
+    }
+}
+
+struct EpilogueWithin {
+    bias: Vec<f32>,
+    per_channel: usize,
+    act: bool,
+    c0: usize,
+    r0: usize,
+}
+
+impl InplaceOp1 for EpilogueWithin {
+    fn name(&self) -> &'static str {
+        "ffai-conv-epilogue-residual-within"
+    }
+
+    fn cpu_fwd(&self, storage: &mut CpuStorage, layout: &Layout) -> Result<()> {
+        let CpuStorage::F32(buf) = storage else {
+            candle_core::bail!("ffai epilogue: expected f32 storage");
+        };
+        let Some(range) = layout.contiguous_offsets() else {
+            candle_core::bail!("ffai epilogue: non-contiguous storage");
+        };
+        let data = &mut buf[range.0..range.1];
+        let (n, c, c0, r0) = (self.per_channel, self.bias.len(), self.c0, self.r0);
+        if n == 0 || r0 + c > c0 || (c0 + c) * n > data.len() {
+            candle_core::bail!("ffai epilogue: channels {r0}+{c} into {c0}+{c} of {} elements, {n} each", data.len());
+        }
+        let (before, slot) = data.split_at_mut(c0 * n);
+        residual_pass(&mut slot[..c * n], &before[r0 * n..(r0 + c) * n], &self.bias, n, self.act);
         Ok(())
     }
 }
@@ -339,6 +411,42 @@ mod tests {
         let got = apply(y, None, 2, true).unwrap();
         // silu(0) = 0 / (1 + e^0) = 0
         assert_eq!(got.flatten_all().unwrap().to_vec1::<f32>().unwrap(), vec![0.0, 0.0]);
+    }
+
+    /// A slot of a larger buffer gets what a tensor of its own gets, with the
+    /// residual in either place, and nothing outside the slot changes.
+    #[test]
+    fn residual_into_a_slot_matches_the_separate_form() {
+        let dev = Device::Cpu;
+        let (c, n) = (3usize, 37usize);
+        let vals = |k: usize| -> Vec<f32> { (0..k).map(|i| ((i * 37) % 101) as f32 * 0.07 - 3.3).collect() };
+        let bias = vec![0.25f32, -1.5, 0.0];
+        for act in [false, true] {
+            if !fuses_residual(act) {
+                continue;
+            }
+            // Channels 1..4 are the residual, 5..8 the raw output.
+            let all = vals(9 * n);
+            let buf = || Tensor::from_vec(all.clone(), (9, n), &dev).unwrap();
+            let own = |c0: usize| Tensor::from_vec(all[c0 * n..(c0 + c) * n].to_vec(), (c, n), &dev).unwrap();
+            let want = apply_residual(own(5), Some(bias.clone()), n, act, &own(1)).unwrap();
+            let want = want.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            let r = own(1);
+            for res in [Residual::Of(&r), Residual::Channels(1)] {
+                let dst = buf();
+                apply_residual_into(&dst, 5, bias.clone(), act, res).unwrap();
+                let got = dst.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                for (i, (g, a)) in got.iter().zip(&all).enumerate() {
+                    let e = if (5 * n..8 * n).contains(&i) { want[i - 5 * n] } else { *a };
+                    assert_eq!(g.to_bits(), e.to_bits(), "act={act} element {i}");
+                }
+            }
+        }
+        // A residual that overlaps the slot is refused.
+        if fuses_residual(false) {
+            let dst = Tensor::zeros((9, n), candle_core::DType::F32, &dev).unwrap();
+            assert!(apply_residual_into(&dst, 5, bias, false, Residual::Channels(3)).is_err());
+        }
     }
 
     /// No bias and no activation must not touch the buffer at all.

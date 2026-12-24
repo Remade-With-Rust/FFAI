@@ -56,25 +56,10 @@ pub fn applies(c_in: usize, c_out: usize, stride: usize) -> bool {
 /// (Co, Ci, 3, 3)`. Returns `(1, Co, H, W)` with bias and `SiLU` applied by
 /// the shared in-place epilogue.
 pub fn conv3x3_winograd(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>, act: bool, res: Option<&Tensor>) -> Result<Tensor> {
-    let (n, c_in, h, w) = x.dims4()?;
-    debug_assert_eq!(n, 1, "batch 1 is the only shape this engine runs");
+    let (n, _, h, w) = x.dims4()?;
     let c_out = weight.dim(0)?;
-    let (th, tw) = (h.div_ceil(2), w.div_ceil(2));
-    let t = th * tw;
-
     let avx2 = crate::silu::avx2_enabled();
-
-    // V: (16, Ci, T)
-    let v = crate::profile::timed(|p| &p.im2col, || {
-        crate::cpuop::SliceOp::new("ffai-winograd-in", move |xs, _| {
-            Ok((input_transform(xs, c_in, h, w, avx2), (16, c_in, t).into()))
-        })
-        .run(x)
-    })?;
-    // U: (16, Co, Ci), once per weight.
-    let u = filter_cached(weight, c_out, c_in)?;
-    // M: (16, Co, T) — sixteen GEMMs in one batched call.
-    let m = crate::profile::timed(|p| &p.gemm, || crate::cpuop::matmul2_batched(&u, &v))?;
+    let m = products(x, weight, avx2)?;
     // Y: (Co, H*W)
     let y = crate::cpuop::SliceOp::new("ffai-winograd-out", move |ms, _| {
         // SAFETY: `output_transform` writes every (co, oy, ox).
@@ -93,6 +78,74 @@ pub fn conv3x3_winograd(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>, act:
         None => crate::epilogue::apply(y, bias_v, h * w, act)?,
     };
     y.reshape((n, c_out, h, w))
+}
+
+/// The raw convolution (no bias, no activation) written into channels
+/// `c0 .. c0 + Co` of `dst`, a contiguous `(C, H*W)` buffer that `x` may be
+/// another part of.
+pub(crate) fn conv3x3_winograd_into(x: &Tensor, weight: &Tensor, dst: &Tensor, c0: usize) -> Result<()> {
+    let (_, _, h, w) = x.dims4()?;
+    let c_out = weight.dim(0)?;
+    let avx2 = crate::silu::avx2_enabled();
+    let m = products(x, weight, avx2)?;
+    dst.inplace_op2(&m, &OutputInto { c0, c_out, h, w, avx2 })
+}
+
+struct OutputInto {
+    c0: usize,
+    c_out: usize,
+    h: usize,
+    w: usize,
+    avx2: bool,
+}
+
+impl candle_core::InplaceOp2 for OutputInto {
+    fn name(&self) -> &'static str {
+        "ffai-winograd-out-into"
+    }
+
+    fn cpu_fwd(
+        &self,
+        s1: &mut candle_core::CpuStorage,
+        l1: &candle_core::Layout,
+        s2: &candle_core::CpuStorage,
+        l2: &candle_core::Layout,
+    ) -> Result<()> {
+        let ms = crate::cpuop::contiguous_f32(s2, l2)?;
+        let candle_core::CpuStorage::F32(buf) = s1 else {
+            candle_core::bail!("winograd output: expected f32 storage");
+        };
+        let Some((lo, hi)) = l1.contiguous_offsets() else {
+            candle_core::bail!("winograd output: non-contiguous destination");
+        };
+        let Self { c0, c_out, h, w, avx2 } = *self;
+        let hw = h * w;
+        let Some(slot) = buf[lo..hi].get_mut(c0 * hw..(c0 + c_out) * hw) else {
+            candle_core::bail!("winograd output: channels {c0}+{c_out} of {hw} outside {} elements", hi - lo);
+        };
+        output_transform(ms, c_out, h, w, slot, avx2);
+        Ok(())
+    }
+}
+
+/// `M (16, Co, T)`: transform the input, multiply by the cached filter.
+fn products(x: &Tensor, weight: &Tensor, avx2: bool) -> Result<Tensor> {
+    let (n, c_in, h, w) = x.dims4()?;
+    debug_assert_eq!(n, 1, "batch 1 is the only shape this engine runs");
+    let c_out = weight.dim(0)?;
+    let t = h.div_ceil(2) * w.div_ceil(2);
+
+    // V: (16, Ci, T)
+    let v = crate::profile::timed(|p| &p.im2col, || {
+        crate::cpuop::SliceOp::new("ffai-winograd-in", move |xs, _| {
+            Ok((input_transform(xs, c_in, h, w, avx2), (16, c_in, t).into()))
+        })
+        .run(x)
+    })?;
+    // U: (16, Co, Ci), once per weight.
+    let u = filter_cached(weight, c_out, c_in)?;
+    // M: (16, Co, T) — sixteen GEMMs in one batched call.
+    crate::profile::timed(|p| &p.gemm, || crate::cpuop::matmul2_batched(&u, &v))
 }
 
 /// Split one source row into padded halves of `w.div_ceil(2) + 1` floats:

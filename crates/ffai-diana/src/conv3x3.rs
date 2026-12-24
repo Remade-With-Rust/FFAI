@@ -677,6 +677,30 @@ pub(crate) fn conv3x3_gemm(
     conv3x3_gemm_res(x, weight, bias, stride, act, None)
 }
 
+/// Whether [`conv3x3_into`] computes what [`conv3x3_residual`] would: not
+/// under the A/B knobs that route elsewhere.
+pub(crate) fn writes_into() -> bool {
+    !nhwc_pair_enabled() && tiling_disabled()
+}
+
+/// The raw stride-1 convolution (no bias, no activation) written into channels
+/// `c0 .. c0 + Cout` of `dst`, a contiguous `(C, H*W)` buffer that `x` may be
+/// another part of. Takes whichever kernel [`conv3x3_residual`] would; the
+/// caller has checked [`writes_into`].
+pub(crate) fn conv3x3_into(x: &Tensor, weight: &Tensor, dst: &Tensor, c0: usize) -> Result<()> {
+    let (_, c_in, h, w) = x.dims4()?;
+    let c_out = weight.dim(0)?;
+    if crate::winograd::applies(c_in, c_out, 1) {
+        return crate::winograd::conv3x3_winograd_into(x, weight, dst, c0);
+    }
+    count_im2col(c_in * 9 * h * w);
+    count_macs((c_in as u64) * 9 * ((h * w) as u64) * (c_out as u64));
+    count_acts((c_out as u64) * ((h * w) as u64));
+    let col = im2col(x, 1)?;
+    let w_mat = weight_mat_cached(weight, c_out, c_in * 9)?;
+    crate::profile::timed(|p| &p.gemm, || crate::cpuop::matmul2_into(dst, c0, &w_mat, &col))
+}
+
 fn conv3x3_gemm_res(
     x: &Tensor,
     weight: &Tensor,
@@ -715,7 +739,6 @@ fn conv3x3_gemm_res(
     let c_out = weight.dim(0)?;
     debug_assert_eq!(n, 1, "batch 1 is the only shape this engine runs");
     debug_assert!(stride == 1 || stride == 2, "only stride 1 and 2 are implemented");
-    let hw = h * w;
     // padding 1, kernel 3: out = (in + 2 - 3)/stride + 1
     let oh = (h + 2 - 3) / stride + 1;
     let ow = (w + 2 - 3) / stride + 1;
@@ -734,7 +757,53 @@ fn conv3x3_gemm_res(
     crate::conv3x3::count_im2col(c_in * 9 * ohw);
     crate::conv3x3::count_macs((c_in as u64) * 9 * (ohw as u64) * (c_out as u64));
     crate::conv3x3::count_acts((c_out as u64) * (ohw as u64));
-    let col = crate::profile::timed(|p| &p.im2col, || {
+    let col = im2col(x, stride)?;
+    let w_mat = weight_mat_cached(weight, c_out, c_in * 9)?;
+    let y = crate::profile::timed(|p| &p.gemm, || crate::cpuop::matmul2(&w_mat, &col))?; // (Cout, OH*OW)
+    // The wrapper, timed separately: bias broadcast and reshape were inside
+    // the parent bucket and therefore invisible.
+    crate::profile::timed(|p| &p.conv_wrap, || {
+        // ONE traversal for bias and activation, the same shape the 1x1 path
+        // uses. Unfused this is a `broadcast_add` — allocate, read and write
+        // every element to add one number per channel — plus SiLU downstream
+        // as its own candle op with its own traversal.
+        //
+        // The 3x3 path carries 39 % of the pipeline against 1x1's 17 %, and
+        // was left unfused when 1x1 was done because its earlier refutation
+        // had not yet been re-tested against the new allocator baseline.
+        if !act && bias.is_none() {
+            return y.reshape((n, c_out, oh, ow));
+        }
+        if crate::blocks::fuse_disabled() || !act {
+            let mut y = y;
+            if let Some(b) = bias {
+                y = y.broadcast_add(&b.reshape((c_out, 1))?)?;
+            }
+            return y.reshape((n, c_out, oh, ow));
+        }
+        let bias_v: Option<Vec<f32>> = match bias {
+            Some(b) => Some(crate::cpuop::bias_vec(b)?),
+            None => None,
+        };
+        // IN PLACE — one library op per convolution instead of two. See
+        // `crate::epilogue` for the counted reason.
+        let out = match res {
+            Some(r) => crate::epilogue::apply_residual(y, bias_v, ohw, act, &r.reshape((c_out, ohw))?)?,
+            None => crate::epilogue::apply(y, bias_v, ohw, act)?,
+        };
+        out.reshape((n, c_out, oh, ow))
+    })
+}
+
+/// `(Cin * 9, OH * OW)`: row `c * 9 + ky * 3 + kx` holds that tap's input for
+/// every output pixel, zero where the tap falls outside the image.
+fn im2col(x: &Tensor, stride: usize) -> Result<Tensor> {
+    let (_, c_in, h, w) = x.dims4()?;
+    let hw = h * w;
+    let oh = (h + 2 - 3) / stride + 1;
+    let ow = (w + 2 - 3) / stride + 1;
+    let ohw = oh * ow;
+    crate::profile::timed(|p| &p.im2col, || {
         crate::cpuop::SliceOp::new("ffai-im2col3x3", move |xs, _| {
     // Uninitialised, then FULLY written by the fill below.
     //
@@ -861,42 +930,6 @@ fn conv3x3_gemm_res(
             Ok((col, (c_in * 9, ohw).into()))
         })
         .run(x)
-    })?;
-
-    let w_mat = weight_mat_cached(weight, c_out, c_in * 9)?;
-    let y = crate::profile::timed(|p| &p.gemm, || crate::cpuop::matmul2(&w_mat, &col))?; // (Cout, OH*OW)
-    // The wrapper, timed separately: bias broadcast and reshape were inside
-    // the parent bucket and therefore invisible.
-    crate::profile::timed(|p| &p.conv_wrap, || {
-        // ONE traversal for bias and activation, the same shape the 1x1 path
-        // uses. Unfused this is a `broadcast_add` — allocate, read and write
-        // every element to add one number per channel — plus SiLU downstream
-        // as its own candle op with its own traversal.
-        //
-        // The 3x3 path carries 39 % of the pipeline against 1x1's 17 %, and
-        // was left unfused when 1x1 was done because its earlier refutation
-        // had not yet been re-tested against the new allocator baseline.
-        if !act && bias.is_none() {
-            return y.reshape((n, c_out, oh, ow));
-        }
-        if crate::blocks::fuse_disabled() || !act {
-            let mut y = y;
-            if let Some(b) = bias {
-                y = y.broadcast_add(&b.reshape((c_out, 1))?)?;
-            }
-            return y.reshape((n, c_out, oh, ow));
-        }
-        let bias_v: Option<Vec<f32>> = match bias {
-            Some(b) => Some(crate::cpuop::bias_vec(b)?),
-            None => None,
-        };
-        // IN PLACE — one library op per convolution instead of two. See
-        // `crate::epilogue` for the counted reason.
-        let out = match res {
-            Some(r) => crate::epilogue::apply_residual(y, bias_v, ohw, act, &r.reshape((c_out, ohw))?)?,
-            None => crate::epilogue::apply(y, bias_v, ohw, act)?,
-        };
-        out.reshape((n, c_out, oh, ow))
     })
 }
 
