@@ -134,6 +134,8 @@ pub struct TextDecoder {
     /// reference. The weights are mmapped, so holding both costs address
     /// space rather than memory.
     ours: Option<crate::text::TextTower>,
+    /// See [`Self::fallback`].
+    fallback: Option<String>,
 }
 
 /// Force candle's text tower instead of ours.
@@ -230,15 +232,27 @@ impl TextDecoder {
         };
         // A tower that fails to load is a fallback to candle's, not an error:
         // the engine's contract is a caption, and candle's path is gated too.
-        let ours = if use_candle_text() {
-            None
+        // The reason is kept, because candle's tower is the slower one and
+        // nothing else about the caption would show it.
+        let (ours, fallback) = if use_candle_text() {
+            (None, None)
         } else {
-            crate::text::TextTower::load(&raw, cfg, device).ok()
+            match crate::text::TextTower::load(&raw, cfg, device) {
+                Ok(tower) => (Some(tower), None),
+                Err(e) => (None, Some(e.to_string())),
+            }
         };
         // EXACTLY ONE tower is resident. `ours` is preferred; candle's is built
         // only when ours is absent — because the toggle asked for it, or
         // because ours failed to load and the engine must still caption.
-        let model = if ours.is_some() { None } else { Some(load_candle(vb)?) };
+        let model = if ours.is_some() {
+            None
+        } else {
+            Some(load_candle(vb).map_err(|e| match &fallback {
+                Some(first) => format!("{e} (and before it, our own tower: {first})"),
+                None => e,
+            })?)
+        };
 
         Ok(Self {
             model,
@@ -247,7 +261,15 @@ impl TextDecoder {
             config,
             device: device.clone(),
             ours,
+            fallback,
         })
+    }
+
+    /// Why candle's text tower runs in place of ours: the error ours failed to
+    /// load with. `None` when ours runs, and when candle's was asked for.
+    #[must_use]
+    pub fn fallback(&self) -> Option<&str> {
+        self.fallback.as_deref()
     }
 
     /// Load with candle's tower forced — the ORACLE arm.
@@ -296,6 +318,7 @@ impl TextDecoder {
             config,
             device: device.clone(),
             ours: None,
+            fallback: None,
         })
     }
 
@@ -638,6 +661,28 @@ mod tests {
             .generate_traced(&x, budget, stop, &Decoding::Greedy, None, Some(&mut trace))
             .expect("generate");
         (out, trace)
+    }
+
+    /// A checkpoint whose head is its embedding table has no `lm_head`, which our
+    /// tower asks for and candle's does not.
+    #[test]
+    fn a_tower_that_does_not_load_says_why() {
+        let d = Device::Cpu;
+        let (vb, config) = crate::text::tiny::checkpoint(50);
+        let without = |name: &'static str| {
+            vb.clone().rename_f(move |asked: &str| asked.replace(name, "no_such_tensor"))
+        };
+        let mut tied: serde_json::Value = serde_json::from_str(&config).expect("config");
+        tied["text_config"]["tie_word_embeddings"] = true.into();
+        let dec = TextDecoder::load_vb(without("lm_head"), &tied.to_string(), &d).expect("candle's tower");
+        assert!(dec.fallback().is_some_and(|why| why.contains("no_such_tensor")), "{:?}", dec.fallback());
+        // Neither tower: the error has both reasons.
+        let Err(both) = TextDecoder::load_vb(without("embed_tokens"), &config, &d) else {
+            panic!("no tower has an embedding table")
+        };
+        assert!(both.matches("no_such_tensor").count() >= 2, "{both}");
+        let dec = TextDecoder::load_vb(vb, &config, &d).expect("load");
+        assert_eq!(dec.fallback(), None);
     }
 
     #[test]

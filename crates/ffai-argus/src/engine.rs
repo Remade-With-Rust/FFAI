@@ -239,6 +239,14 @@ impl SmolVlm {
         self.model.get().is_some()
     }
 
+    /// Why the text tower of a loaded engine is candle's and not our own, which
+    /// is the faster one: see [`TextDecoder::fallback`].
+    #[must_use]
+    pub fn text_fallback(&self) -> Option<String> {
+        let decoder = self.model.get()?.as_ref().ok()?.decoder.lock().ok()?;
+        decoder.fallback().map(ToOwned::to_owned)
+    }
+
     /// Force the load now, so a later timed call does not pay for it.
     ///
     /// # Errors
