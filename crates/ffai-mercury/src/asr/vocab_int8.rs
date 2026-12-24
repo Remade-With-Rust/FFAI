@@ -67,6 +67,8 @@ pub struct Int8Vocab {
     shared: std::sync::Arc<Shared>,
 }
 
+// Only the x86-64 kernels read the weights; elsewhere `new` declines.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 struct Shared {
     qw: Vec<i8>,
     /// One scale per 32-weight BLOCK, not per row. A single row scale is set
@@ -249,63 +251,112 @@ fn project(q: &Shared, x: &[f32], out: &mut [f32]) {
     let blk = d / nb;
     let legacy = super::knobs::VEINS_OFF.get();
     // The shipping block length as a constant, any other as an argument.
-    let pair = if blk == 32 {
-        dot_i8_blocked_x2::<32>
-    } else {
-        dot_i8_blocked_x2::<0>
+    let rows = match (legacy, blk) {
+        (true, _) => rows_legacy,
+        (false, 32) => rows_paired::<32>,
+        (false, _) => rows_paired::<0>,
     };
     out.par_chunks_mut(512).enumerate().for_each(|(ci, o)| {
-        let v0 = ci * 512;
-        let mut i = 0;
-        // Vein 8: two vocabulary rows per pass share every load of the
-        // activation (`xu`); the arithmetic per row is untouched, so this is
-        // bit-identical and simply issues fewer instructions.
-        while i + 2 <= o.len() && !legacy {
-            let (va, vb) = (v0 + i, v0 + i + 1);
-            // SAFETY: avx2 - `Int8Vocab::new` only constructs this when `have_avx2()`
-            // passes, and both entry points go through it. The slices handed to the
-            // kernel are derived from `nblocks`/`blk`, which partition the quantized
-            // weight buffer exactly.
-            let (acc_a, acc_b) = unsafe {
-                pair(
-                    &q.qw[va * d..(va + 1) * d],
-                    &q.qw[vb * d..(vb + 1) * d],
-                    &q.bscale[va * nb..(va + 1) * nb],
-                    &q.bscale[vb * nb..(vb + 1) * nb],
-                    &xu,
-                    nb,
-                    blk,
-                )
-            };
-            o[i] = (acc_a - q.corr[va]) * sx;
-            o[i + 1] = (acc_b - q.corr[vb]) * sx;
-            i += 2;
-        }
-        for (i, slot) in o.iter_mut().enumerate().skip(i) {
-            let v = v0 + i;
-            // SAFETY: as above.
-            let acc = unsafe {
-                if legacy {
-                    dot_i8_blocked_legacy(
-                        &q.qw[v * d..(v + 1) * d],
-                        &q.bscale[v * nb..(v + 1) * nb],
-                        &xu,
-                        nb,
-                        blk,
-                    )
-                } else {
-                    dot_i8_blocked(
-                        &q.qw[v * d..(v + 1) * d],
-                        &q.bscale[v * nb..(v + 1) * nb],
-                        &xu,
-                        nb,
-                        blk,
-                    )
-                }
-            };
-            *slot = (acc - q.corr[v]) * sx;
+        // SAFETY: avx2 - `Int8Vocab::new` only constructs this when `have_avx2()`
+        // passes, and both entry points go through it. `xu` holds `d` bytes.
+        unsafe {
+            rows(q, &xu, sx, ci * 512, o);
         }
     });
+}
+
+/// Rows `v0..v0 + o.len()` of the projection, two at a time.
+///
+/// The loop over rows is compiled with the kernel's own feature set, so the
+/// kernel is inlined into it: one frame and one set of constants per 512 rows,
+/// where it was a call with ten arguments for every two.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+// SAFETY: caller must ensure avx2 and `xu.len() == q.d`. The row slices are
+// bounds-checked against `q` here.
+unsafe fn rows_paired<const BLK: usize>(q: &Shared, xu: &[u8], sx: f32, v0: usize, o: &mut [f32]) {
+    let (d, nb) = (q.d, q.nblocks);
+    let blk = d / nb;
+    let mut pairs = o.chunks_exact_mut(2);
+    let mut v = v0;
+    // Vein 8: two vocabulary rows per pass share every load of the
+    // activation (`xu`); the arithmetic per row is untouched, so this is
+    // bit-identical and simply issues fewer instructions.
+    for pair in &mut pairs {
+        // SAFETY: avx2 and the length of `xu` by this function's contract. The
+        // slices are derived from `nblocks`/`blk`, which partition the
+        // quantized weight buffer exactly.
+        let (acc_a, acc_b) = unsafe {
+            dot_i8_blocked_x2::<BLK>(
+                &q.qw[v * d..(v + 1) * d],
+                &q.qw[(v + 1) * d..(v + 2) * d],
+                &q.bscale[v * nb..(v + 1) * nb],
+                &q.bscale[(v + 1) * nb..(v + 2) * nb],
+                xu,
+                nb,
+                blk,
+            )
+        };
+        pair[0] = (acc_a - q.corr[v]) * sx;
+        pair[1] = (acc_b - q.corr[v + 1]) * sx;
+        v += 2;
+    }
+    for slot in pairs.into_remainder() {
+        // SAFETY: as above.
+        let acc = unsafe {
+            dot_i8_blocked(
+                &q.qw[v * d..(v + 1) * d],
+                &q.bscale[v * nb..(v + 1) * nb],
+                xu,
+                nb,
+                blk,
+            )
+        };
+        *slot = (acc - q.corr[v]) * sx;
+        v += 1;
+    }
+}
+
+/// The `FFAI_VEINS=off` arm: one row at a time through the original kernel.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+// SAFETY: as `rows_paired`.
+unsafe fn rows_legacy(q: &Shared, xu: &[u8], sx: f32, v0: usize, o: &mut [f32]) {
+    let (d, nb) = (q.d, q.nblocks);
+    let blk = d / nb;
+    for (i, slot) in o.iter_mut().enumerate() {
+        let v = v0 + i;
+        // SAFETY: as in `rows_paired`.
+        let acc = unsafe {
+            dot_i8_blocked_legacy(
+                &q.qw[v * d..(v + 1) * d],
+                &q.bscale[v * nb..(v + 1) * nb],
+                xu,
+                nb,
+                blk,
+            )
+        };
+        *slot = (acc - q.corr[v]) * sx;
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+// SAFETY: non-x86 stub: `Int8Vocab::new` declines every machine without AVX2,
+// so no projection exists to call this with.
+unsafe fn rows_paired<const BLK: usize>(
+    _q: &Shared,
+    _xu: &[u8],
+    _sx: f32,
+    _v0: usize,
+    _o: &mut [f32],
+) {
+    unreachable!("guarded by have_avx2()")
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+// SAFETY: non-x86 stub, as above.
+unsafe fn rows_legacy(_q: &Shared, _xu: &[u8], _sx: f32, _v0: usize, _o: &mut [f32]) {
+    unreachable!("guarded by have_avx2()")
 }
 
 struct Int8VocabOp {
@@ -489,6 +540,7 @@ unsafe fn dot_i8_blocked(w: &[i8], bscale: &[f32], xu: &[u8], nblocks: usize, bl
 /// of its accumulators, is gone.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+#[inline]
 #[allow(clippy::too_many_arguments)]
 // SAFETY: as `dot_i8_blocked`, for both rows.
 unsafe fn dot_i8_blocked_x2<const BLK: usize>(
@@ -556,36 +608,6 @@ unsafe fn dot_i8_blocked_x2<const BLK: usize>(
         }
         (acc_a, acc_b)
     }
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-// SAFETY: non-x86 stub. It is `unsafe fn` only to match the signature of the
-// x86 kernel it stands in for, and its body is `unreachable!` - the runtime
-// feature check that guards every call site can never pass on this target,
-// so there is no reachable code here to be unsound.
-unsafe fn dot_i8_blocked(_w: &[i8], _b: &[f32], _xu: &[u8], _n: usize, _k: usize) -> f32 {
-    unreachable!("guarded by have_avx2()")
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-// SAFETY: non-x86 stub, as above.
-unsafe fn dot_i8_blocked_legacy(_w: &[i8], _b: &[f32], _xu: &[u8], _n: usize, _k: usize) -> f32 {
-    unreachable!("guarded by have_avx2()")
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-#[allow(clippy::too_many_arguments)]
-// SAFETY: non-x86 stub, as above.
-unsafe fn dot_i8_blocked_x2<const BLK: usize>(
-    _wa: &[i8],
-    _wb: &[i8],
-    _sa: &[f32],
-    _sb: &[f32],
-    _xu: &[u8],
-    _n: usize,
-    _k: usize,
-) -> (f32, f32) {
-    unreachable!("guarded by have_avx2()")
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]
@@ -666,6 +688,31 @@ mod reduction_tests {
                 "paired row b, nblocks {nblocks} blk {blk}"
             );
         }
+    }
+
+    /// The row loops against each other, over an odd count of rows so the
+    /// single-row remainder runs too.
+    #[test]
+    fn paired_rows_match_legacy_rows_bitwise() -> CandleResult<()> {
+        let (vocab, d) = (77usize, 384usize);
+        let w = Tensor::randn(0f32, 0.3, (vocab, d), &Device::Cpu)?;
+        let Some(q) = Int8Vocab::new(&w)? else {
+            return Ok(());
+        };
+        let xu: Vec<u8> = (0..d).map(|i| ((i * 37 + 5) % 128) as u8).collect();
+        let (mut fast, mut slow, mut any) =
+            (vec![0f32; vocab], vec![0f32; vocab], vec![0f32; vocab]);
+        // SAFETY: `Int8Vocab::new` returned a value, so avx2 is present; `xu`
+        // holds `d` bytes.
+        unsafe {
+            rows_paired::<32>(&q.shared, &xu, 0.037, 0, &mut fast);
+            rows_paired::<0>(&q.shared, &xu, 0.037, 0, &mut any);
+            rows_legacy(&q.shared, &xu, 0.037, 0, &mut slow);
+        }
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&fast), bits(&slow));
+        assert_eq!(bits(&any), bits(&slow));
+        Ok(())
     }
 
     /// The branchless quantiser rounds exactly like `f32::round` on the
