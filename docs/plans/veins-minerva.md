@@ -217,3 +217,48 @@ attention weights.
 4. The census-gated ones (v01a, v07a, v14c) only if their line is there.
 
 The thin veins are V01 (one candidate, possibly nothing), V10 (one solid candidate) and V13 (two).
+
+## Batch 1, built (status: queued, not counted)
+
+One commit each, in this order; every commit's count is read against the one before it. **No
+number below has been measured.** The verdict column is filled when the counts are back.
+
+| id | vein | what changed | verdict |
+|---|---|---|---|
+| v13a | V13 | the last block of a prefill, or of a step that needs no logits, stops at its keys and values | queued |
+| v14a | V14 | the GEMM's leftover tokens run as one tile of exactly that many (x86 tiers) | queued |
+| v14b | V14 | the AVX2 GEMV takes several blocks a trip with one widening for all | queued |
+| v11d | V11 | the AVX2 GEMV multiplies half the codes at 4 times their value: one shift a block for three; the VNNI one shifts nothing | queued |
+| v06b | V06 | the top-k scan compares each value with the heap root's value alone | queued |
+| v15a | V15 | the top-k scan asks 32 values at once whether any could enter | queued |
+| v08c | V08 | the loader's search for code 3 has an AVX2 twin | queued |
+| v03a | V03 | the merge table forms each merged pair in one reused buffer | queued |
+| v04a | V04 | chars of the byte alphabet map back through a flat table, not a hash map | queued |
+| v04b | V04 | the search for special tokens scans bytes against a 256-entry table (v12c folded in) | queued |
+| v11a | V11 | the head's quantiser widens its halves with the shared f16 twin | queued |
+| v07a | V07 | GEMM tiles outside, rows inside (AVX2 and AVX-VNNI) | queued |
+| v12a | V12 | the AVX2 tile's sums start from the first product and the first batch, not from zeros | queued |
+| v09a | V09 | a tile's eight totals are added up together and stored once | queued |
+| v05a | V05 | the tile subtracts the activation sums as it stores; the second pass is gone | queued |
+| v02b | V02 | the words of a text share one pair of encoding buffers | queued |
+
+Notes for reading the counts:
+
+- v06b and v15a change the same scan, v14b and v11d the same loop, and v07a, v12a, v09a and v05a
+  the same product. Each is a mechanism of its own and is judged on its own commit's difference.
+- The VNNI halves of v11d, v14a, v07a, v09a and v05a cannot be seen at the AVX2 tier. They rest on
+  the oracle tests alone and are not to be quoted.
+- v04b tries more places than before where a special token starts with a char of several bytes,
+  since many chars share a lead byte. The b1.58 file has none.
+- NEON and wasm keep one-token GEMM tails; SSSE3 keeps rows outside. Not worked on in this batch.
+
+Carried to the next batch, in the critic's order: v08d, v08a, v04d, v15e, v15c, v13b, v15d, v09c,
+v12b, v06d, v06a, v09d, v09b, v08b, v14d, v14e, v02a, v03b, v04c, v05b, v07d, v10a, v10b, v03c,
+v05c, v14c, v14f, v11b, v09e, v15b, v07e, v01b. V01 and V10 have nothing built yet.
+
+Fixed on the way, after the wins:
+
+- The server panicked while streaming with a stop string holding a char of more than one byte.
+- The streaming decoder gave out a char that had just begun as U+FFFD when an invalid byte stood
+  before it. Streamed text now equals the text decoded whole. Only replies with invalid UTF-8 move.
+- The SIMD module notes denied a fused multiply-add that three kernels use, exactly.
