@@ -244,6 +244,7 @@ struct Win {
 /// inside `src` samples, and every row of weights inside `k`.
 struct FixedTaps {
     wins: Vec<Win>,
+    /// The DISTINCT rows of weights, one after the other.
     k: Vec<i32>,
     src: usize,
 }
@@ -253,6 +254,13 @@ impl FixedTaps {
     fn weights(&self, w: &Win) -> &[i32] {
         &self.k[w.at..w.at + w.n]
     }
+}
+
+const fn gcd(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
 }
 
 fn build_fixed_taps(src: usize, dst: usize) -> FixedTaps {
@@ -266,19 +274,41 @@ fn build_fixed_taps(src: usize, dst: usize) -> FixedTaps {
     let ksize = (support.ceil() as usize) * 2 + 1;
 
     let mut wins = Vec::with_capacity(dst);
-    let mut k = vec![0i32; dst * ksize];
+    let mut k: Vec<i32> = Vec::new();
     let inv = 1.0 / filter_scale;
+    // Output positions `period` apart sit on the source grid the same way and
+    // take the same weights, `src / gcd` samples further on. That is exact in
+    // f64 when `period` is a power of two: the scale and every centre are then
+    // whole multiples of `1 / (2 * period)`, and none of them is rounded. With
+    // any other period the rounding differs from one repeat to the next, and so
+    // may a weight, so those tables are computed in full.
+    let period = dst / gcd(src, dst).max(1);
+    let mut seen: Vec<Option<usize>> =
+        vec![None; if period.is_power_of_two() { period } else { 0 }];
     // One output position's weights before they are quantised.
     let mut scratch = vec![0.0f64; ksize];
 
     for xx in 0..dst {
         let center = (xx as f64 + 0.5) * scale;
+        let (lo, hi) = (center - support + 0.5, center + support + 0.5);
         // `(int)(v + 0.5)` in C truncates toward zero; both values are
         // non-negative here after the clamp, so this matches.
-        let xmin = ((center - support + 0.5) as isize).max(0) as usize;
-        let xmax = (((center + support + 0.5) as isize).max(0) as usize).min(src);
+        let xmin = (lo as isize).max(0) as usize;
+        let xmax = ((hi as isize).max(0) as usize).min(src);
         // Never past `ksize`: a window is `2 * support` wide and `ksize` is odd.
         let n = xmax.saturating_sub(xmin).min(ksize);
+
+        // A window cut off at an edge is like no other.
+        let whole = lo >= 0.0 && hi as usize <= src;
+        let mut repeat = seen.get_mut(xx % period).filter(|_| whole);
+        if let Some(Some(at)) = repeat.as_deref() {
+            wins.push(Win {
+                start: xmin,
+                n,
+                at: *at,
+            });
+            continue;
+        }
 
         let w = &mut scratch[..n];
         let mut ww = 0.0f64;
@@ -292,14 +322,15 @@ fn build_fixed_taps(src: usize, dst: usize) -> FixedTaps {
                 *slot /= ww;
             }
         }
-        // The rest of the row stays 0, as `k` was made.
-        for (k, &v) in k[xx * ksize..].iter_mut().zip(w.iter()) {
-            *k = quantise(v);
+        let at = k.len();
+        k.extend(w.iter().map(|&v| quantise(v)));
+        if let Some(slot) = repeat.as_deref_mut() {
+            *slot = Some(at);
         }
         wins.push(Win {
             start: xmin,
             n,
-            at: xx * ksize,
+            at,
         });
     }
     assert!(
@@ -926,6 +957,25 @@ mod tests {
                 assert_eq!(got, (*start, &w[..]), "{src}->{dst} position {x}");
             }
         }
+    }
+
+    #[test]
+    fn repeated_weights_are_kept_once() {
+        let rows = |src, dst| {
+            let t = build_fixed_taps(src, dst);
+            let mut at: Vec<usize> = t.wins.iter().map(|w| w.at).collect();
+            at.sort_unstable();
+            at.dedup();
+            at.len()
+        };
+        // 512 -> 2048 repeats every 4 positions, and a window is cut off at
+        // the first and last 10 of them.
+        assert_eq!(rows(512, 2048), 4 + 10 + 10);
+        assert_eq!(rows(1152, 1536), 4 + 3 + 3);
+        // A period of 3 is not a power of two, and 512 -> 300 does not repeat
+        // before its end: every row is its own.
+        assert_eq!(rows(1536, 1152), 1152);
+        assert_eq!(rows(512, 300), 300);
     }
 
     #[test]
