@@ -857,62 +857,12 @@ fn im2col(x: &Tensor, stride: usize) -> Result<Tensor> {
         //
         // Lengths: `ow = (w-1)/2 + 1 = ceil(w/2)` = the even half; the odd
         // half is `w/2`, which is `ow` for even `w` and `ow - 1` for odd `w`.
-        let (half_e, half_o) = (w.div_ceil(2), w / 2);
+        let half_e = w.div_ceil(2);
         // One scratch allocation per channel, not two: even rows then odd rows
         // in a single `Vec` (2 124 mallocs per image became 1 062).
         let eo = if stride == 2 { deinterleave_rows(plane, w) } else { Vec::new() };
         let (ev, od) = eo.split_at(if stride == 2 { h * half_e } else { 0 });
-        // Loop order is (ky, oy, kx): the source row and the padding test
-        // are per (ky, oy), and the three horizontal taps of that row are
-        // written together. The previous (ky, kx, oy) order re-derived the
-        // row and re-tested the padding three times per output row.
-        for ky in 0..3usize {
-            let (t0, t12) = block[ky * 3 * ohw..(ky * 3 + 3) * ohw].split_at_mut(ohw);
-            let (t1, t2) = t12.split_at_mut(ohw);
-            for oy in 0..oh {
-                let (o0, o1) = (oy * ow, (oy + 1) * ow);
-                let (d0, d1, d2) = (&mut t0[o0..o1], &mut t1[o0..o1], &mut t2[o0..o1]);
-                // Source row for this vertical tap. Outside the image the
-                // destination is the PADDING, and must now be written
-                // explicitly — the buffer is no longer pre-zeroed.
-                let sy = oy * stride + ky;
-                if sy == 0 || sy > h {
-                    write_zero(d0);
-                    write_zero(d1);
-                    write_zero(d2);
-                    continue;
-                }
-                if stride == 1 {
-                    // Contiguous copy with a horizontal offset. The one
-                    // column the shift leaves uncovered is padding.
-                    let src = &plane[(sy - 1) * w..sy * w];
-                    d0[0].write(0.0);
-                    write_copy(&mut d0[1..], &src[..w - 1]);
-                    write_copy(d1, src);
-                    write_copy(&mut d2[..w - 1], &src[1..]);
-                    d2[w - 1].write(0.0);
-                } else {
-                    // Row `sy - 1` of the deinterleaved halves. The in-bounds
-                    // ranges are the ones the scalar gather solved
-                    // (`sx >= 0 <=> 2*ox >= 1 - kx`, `sx <= w-1 <=> ox <=
-                    // (w-kx)/2`); here they fall out of the half lengths, and
-                    // the padding outside them is still written rather than
-                    // inherited.
-                    let r = sy - 1;
-                    let ev_row = &ev[r * half_e..(r + 1) * half_e];
-                    let od_row = &od[r * half_o..(r + 1) * half_o];
-                    // kx = 0: sx = 2*ox - 1, the odd elements shifted right.
-                    d0[0].write(0.0);
-                    write_copy(&mut d0[1..], &od_row[..ow - 1]);
-                    // kx = 1: sx = 2*ox, the even elements, exactly `ow`.
-                    write_copy(d1, ev_row);
-                    // kx = 2: sx = 2*ox + 1, the odd elements; one trailing
-                    // pad column when `w` is odd.
-                    write_copy(&mut d2[..half_o], od_row);
-                    write_zero(&mut d2[half_o..]);
-                }
-            }
-        }
+        fill_taps(Taps { h, w, oh, ow, stride }, plane, ev, od, block);
     };
     if crate::parallel::serial_kernels() {
         col.chunks_mut(9 * ohw).enumerate().for_each(im2col_channel);
@@ -922,7 +872,7 @@ fn im2col(x: &Tensor, stride: usize) -> Result<Tensor> {
     }
     // SAFETY: the fill covers every channel (chunks of 9*ohw over exactly
     // `need` elements) and, within a channel, every tap and every row — each
-    // branch above writes its whole `ow`-wide destination, padding included.
+    // branch of `fill_taps` writes its whole `ow`-wide rows, padding included.
     #[allow(unsafe_code)]
     unsafe {
         col.set_len(need);
@@ -933,33 +883,89 @@ fn im2col(x: &Tensor, stride: usize) -> Result<Tensor> {
     })
 }
 
-/// Copy `src` into an uninitialised `dst` of the same length.
-///
-/// `MaybeUninit<f32>` has the layout of `f32`, so this is one `memcpy`. It
-/// exists because the element-wise `zip(..).write(..)` loops it replaces
-/// measured as scalar moves on the Ir census rather than as the block copy
-/// they describe.
-#[inline(always)]
-fn write_copy(dst: &mut [std::mem::MaybeUninit<f32>], src: &[f32]) {
-    // `assert_eq!` + `memcpy`, deliberately — both alternatives were measured
-    // worse: an inline eight-float copy loop +25.9 M Ir (glibc's memcpy is
-    // ~22 instructions flat at these 80–640-byte rows), and `debug_assert` +
-    // `min()` +2.0 M (two instructions per call, 940 000 calls).
-    assert_eq!(dst.len(), src.len(), "im2col write_copy: length mismatch");
-    // SAFETY: equal lengths checked above; the ranges cannot overlap (`dst`
-    // is uninitialised column storage, `src` the activation).
-    #[allow(unsafe_code)]
-    unsafe {
-        std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<f32>(), src.len());
-    }
+/// The shape of one channel's im2col block.
+#[derive(Clone, Copy)]
+struct Taps {
+    h: usize,
+    w: usize,
+    oh: usize,
+    ow: usize,
+    stride: usize,
 }
 
-fn write_zero(dst: &mut [std::mem::MaybeUninit<f32>]) {
-    // SAFETY: writing zero bytes to uninitialised f32 storage is a valid
-    // initialisation; the length is the slice's own.
-    #[allow(unsafe_code)]
-    unsafe {
-        std::ptr::write_bytes(dst.as_mut_ptr(), 0, dst.len());
+/// Write the nine taps of one channel: `block` is nine planes of `oh * ow`,
+/// `plane` the `h * w` source, `ev` and `od` its even and odd columns (stride
+/// 2 only).
+///
+/// Loop order is (ky, oy, kx): the source row and the padding test are per
+/// (ky, oy), and the three horizontal taps of that row are written together.
+///
+/// The lengths are checked here, once a channel. As slices, every output row
+/// cost nine range checks and three length checks around three copies of 20
+/// to 160 floats; the copies themselves are still `memcpy`, which measured
+/// better than an inline loop at these lengths.
+fn fill_taps(s: Taps, plane: &[f32], ev: &[f32], od: &[f32], block: &mut [std::mem::MaybeUninit<f32>]) {
+    use std::ptr::{copy_nonoverlapping, write_bytes};
+    let Taps { h, w, oh, ow, stride } = s;
+    let ohw = oh * ow;
+    let (half_e, half_o) = (w.div_ceil(2), w / 2);
+    assert!(block.len() == 9 * ohw && plane.len() == h * w && w > 0, "im2col: block or plane of the wrong size");
+    match stride {
+        1 => assert!(ow == w, "im2col: stride 1 keeps the width"),
+        _ => assert!(
+            stride == 2 && ow == half_e && ev.len() == h * half_e && od.len() == h * half_o,
+            "im2col: halves of the wrong size"
+        ),
+    }
+    let base = block.as_mut_ptr().cast::<f32>();
+    for ky in 0..3usize {
+        for oy in 0..oh {
+            // Source row for this vertical tap, one-based. Outside the image
+            // the destination is the PADDING, written explicitly: the buffer
+            // is not pre-zeroed.
+            let sy = oy * stride + ky;
+            // SAFETY: `d0`, `d1`, `d2` are row `oy < oh` of planes `3 * ky`,
+            // `+ 1` and `+ 2` of nine, each valid for `ow` writes (checked
+            // above). `1 <= sy <= h` past the test, so `r < h` is a row of the
+            // source, `w` long in `plane`, `half_e == ow` in `ev`, `half_o` in
+            // `od`, and `ow - 1 <= half_o <= ow`. The block is fresh memory
+            // borrowed mutably, so no copy overlaps its source.
+            #[allow(unsafe_code)]
+            unsafe {
+                let d0 = base.add(3 * ky * ohw + oy * ow);
+                let (d1, d2) = (d0.add(ohw), d0.add(2 * ohw));
+                if sy == 0 || sy > h {
+                    write_bytes(d0, 0, ow);
+                    write_bytes(d1, 0, ow);
+                    write_bytes(d2, 0, ow);
+                    continue;
+                }
+                let r = sy - 1;
+                // The left tap never reaches the first column.
+                *d0 = 0.0;
+                if stride == 1 {
+                    // One source row at three horizontal offsets. The one
+                    // column a shift leaves uncovered is padding.
+                    let src = plane.as_ptr().add(r * w);
+                    copy_nonoverlapping(src, d0.add(1), w - 1);
+                    copy_nonoverlapping(src, d1, w);
+                    copy_nonoverlapping(src.add(1), d2, w - 1);
+                    *d2.add(w - 1) = 0.0;
+                } else {
+                    // Row `r` of the deinterleaved halves: `sx = 2 * ox - 1`
+                    // is the odd samples shifted right, `2 * ox` the even
+                    // ones, `2 * ox + 1` the odd ones, with one trailing pad
+                    // column when `w` is odd.
+                    let odd = od.as_ptr().add(r * half_o);
+                    copy_nonoverlapping(odd, d0.add(1), ow - 1);
+                    copy_nonoverlapping(ev.as_ptr().add(r * half_e), d1, ow);
+                    copy_nonoverlapping(odd, d2, half_o);
+                    if half_o < ow {
+                        *d2.add(half_o) = 0.0;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1106,6 +1112,85 @@ mod tests {
         let b = b.flatten_all().unwrap().to_vec1::<f32>().unwrap();
         let scale = b.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-6);
         a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs() / scale).fold(0.0f32, f32::max)
+    }
+
+    /// [`fill_taps`] with every row and range cut as a slice: its oracle.
+    fn fill_taps_checked(s: Taps, plane: &[f32], ev: &[f32], od: &[f32], block: &mut [f32]) {
+        let Taps { h, w, oh, ow, stride } = s;
+        let ohw = oh * ow;
+        let (half_e, half_o) = (w.div_ceil(2), w / 2);
+        for ky in 0..3usize {
+            let (t0, t12) = block[ky * 3 * ohw..(ky * 3 + 3) * ohw].split_at_mut(ohw);
+            let (t1, t2) = t12.split_at_mut(ohw);
+            for oy in 0..oh {
+                let (o0, o1) = (oy * ow, (oy + 1) * ow);
+                let (d0, d1, d2) = (&mut t0[o0..o1], &mut t1[o0..o1], &mut t2[o0..o1]);
+                // Source row for this vertical tap. Outside the image the
+                // destination is the PADDING, and must now be written
+                // explicitly — the buffer is no longer pre-zeroed.
+                let sy = oy * stride + ky;
+                if sy == 0 || sy > h {
+                    d0.fill(0.0);
+                    d1.fill(0.0);
+                    d2.fill(0.0);
+                    continue;
+                }
+                if stride == 1 {
+                    // Contiguous copy with a horizontal offset. The one
+                    // column the shift leaves uncovered is padding.
+                    let src = &plane[(sy - 1) * w..sy * w];
+                    d0[0] = 0.0;
+                    d0[1..].copy_from_slice(&src[..w - 1]);
+                    d1.copy_from_slice(src);
+                    d2[..w - 1].copy_from_slice(&src[1..]);
+                    d2[w - 1] = 0.0;
+                } else {
+                    // Row `sy - 1` of the deinterleaved halves. The in-bounds
+                    // ranges are the ones the scalar gather solved
+                    // (`sx >= 0 <=> 2*ox >= 1 - kx`, `sx <= w-1 <=> ox <=
+                    // (w-kx)/2`); here they fall out of the half lengths, and
+                    // the padding outside them is still written rather than
+                    // inherited.
+                    let r = sy - 1;
+                    let ev_row = &ev[r * half_e..(r + 1) * half_e];
+                    let od_row = &od[r * half_o..(r + 1) * half_o];
+                    // kx = 0: sx = 2*ox - 1, the odd elements shifted right.
+                    d0[0] = 0.0;
+                    d0[1..].copy_from_slice(&od_row[..ow - 1]);
+                    // kx = 1: sx = 2*ox, the even elements, exactly `ow`.
+                    d1.copy_from_slice(ev_row);
+                    // kx = 2: sx = 2*ox + 1, the odd elements; one trailing
+                    // pad column when `w` is odd.
+                    d2[..half_o].copy_from_slice(od_row);
+                    d2[half_o..].fill(0.0);
+                }
+            }
+        }
+    }
+
+    /// Every size from one pixel up, both strides: the same taps, and every
+    /// cell written (a skipped one would keep the marker).
+    #[test]
+    fn taps_match_the_checked_form() {
+        for h in 1..=7usize {
+            for w in 1..=19usize {
+                let plane: Vec<f32> = (0..h * w).map(|i| i as f32 + 1.0).collect();
+                for stride in [1usize, 2] {
+                    let s = Taps { h, w, oh: (h - 1) / stride + 1, ow: (w - 1) / stride + 1, stride };
+                    let eo = if stride == 2 { deinterleave_rows(&plane, w) } else { Vec::new() };
+                    let (ev, od) = eo.split_at(if stride == 2 { h * w.div_ceil(2) } else { 0 });
+                    let n = 9 * s.oh * s.ow;
+                    let mut want = vec![-7.0f32; n];
+                    fill_taps_checked(s, &plane, ev, od, &mut want);
+                    let mut got = vec![std::mem::MaybeUninit::new(-7.0f32); n];
+                    fill_taps(s, &plane, ev, od, &mut got);
+                    // SAFETY: every element was initialised by `vec!`.
+                    #[allow(unsafe_code)]
+                    let got: Vec<f32> = got.iter().map(|v| unsafe { v.assume_init() }).collect();
+                    assert_eq!(got, want, "{h}x{w} stride {stride}");
+                }
+            }
+        }
     }
 
     #[test]
