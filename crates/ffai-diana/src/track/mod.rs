@@ -281,6 +281,14 @@ impl Default for TrackerConfig {
     }
 }
 
+/// The indices below `n` that `keep` accepts, in one allocation: collecting
+/// the filter would start at four and double.
+fn indices(n: usize, keep: impl Fn(usize) -> bool) -> Vec<usize> {
+    let mut v = Vec::with_capacity(n);
+    v.extend((0..n).filter(|&i| keep(i)));
+    v
+}
+
 pub struct ByteTrack {
     cfg: TrackerConfig,
     tracks: Vec<Track>,
@@ -349,12 +357,8 @@ impl ByteTrack {
             t.time_since_update += 1;
         }
 
-        let hi: Vec<usize> = (0..boxes.len())
-            .filter(|&i| scores[i] >= self.cfg.track_thresh)
-            .collect();
-        let lo: Vec<usize> = (0..boxes.len())
-            .filter(|&i| scores[i] < self.cfg.track_thresh && scores[i] >= self.cfg.low_thresh)
-            .collect();
+        let hi = indices(boxes.len(), |i| scores[i] >= self.cfg.track_thresh);
+        let lo = indices(boxes.len(), |i| scores[i] < self.cfg.track_thresh && scores[i] >= self.cfg.low_thresh);
 
         // ---- pass 1: high-score detections against every track ----
         // A track only just created has one observation, no velocity estimate
@@ -370,11 +374,9 @@ impl ByteTrack {
         // our threshold sweeps measured and (correctly) rejected.
         let deferred = self.cfg.deferred_unconfirmed;
         let is_new = |t: &Track| t.state == TrackState::New;
-        let mut unmatched_tracks: Vec<usize> = (0..self.tracks.len())
-            .filter(|&i| !deferred || !is_new(&self.tracks[i]))
-            .collect();
+        let mut unmatched_tracks = indices(self.tracks.len(), |i| !deferred || !is_new(&self.tracks[i]));
         let unconfirmed: Vec<usize> = if deferred {
-            (0..self.tracks.len()).filter(|&i| is_new(&self.tracks[i])).collect()
+            indices(self.tracks.len(), |i| is_new(&self.tracks[i]))
         } else {
             Vec::new()
         };
@@ -551,11 +553,9 @@ impl ByteTrack {
         }
 
         let min_hits = self.cfg.min_hits;
-        self.tracks
-            .iter()
-            .filter(|t| t.time_since_update == 0 && t.hits >= min_hits)
-            .cloned()
-            .collect()
+        let mut live = Vec::with_capacity(self.tracks.len());
+        live.extend(self.tracks.iter().filter(|t| t.time_since_update == 0 && t.hits >= min_hits).cloned());
+        live
     }
 
     fn apply(&mut self, idx: usize, b: [f32; 4], score: f32, class_id: u32) {
