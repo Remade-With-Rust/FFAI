@@ -220,13 +220,14 @@ impl MelSpectrogram {
             if !live {
                 continue;
             }
-            for i in 0..N_FFT {
-                scratch[i] = Complex32::new(padded[start + i] * self.window[i], 0.0);
+            let samples = padded[start..start + N_FFT].iter().zip(&self.window);
+            for (z, (&x, &w)) in scratch.iter_mut().zip(samples) {
+                *z = Complex32::new(x * w, 0.0);
             }
             census.fft_calls.hit();
             self.fft.process(&mut scratch);
-            for bin in 0..n_bins {
-                power[bin * n_frames + frame] = scratch[bin].norm_sqr();
+            for (row, z) in power.chunks_exact_mut(n_frames).zip(&scratch) {
+                row[frame] = z.norm_sqr();
             }
         }
 
