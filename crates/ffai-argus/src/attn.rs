@@ -588,6 +588,40 @@ mod tests {
         }
     }
 
+    /// A prompt's logits must not depend on the machine's cores. They decide how
+    /// many rows a block has, and with that which keys go under all its rows and
+    /// which under a tile: the cuts in a row's sum have to fall where they would
+    /// anyway.
+    #[test]
+    fn causal_blocks_of_any_size_give_the_same_bits() {
+        if !crate::kern::have_fma() {
+            return;
+        }
+        let (rows, before) = (400, 45);
+        for hd in [32, 64] {
+            let (heads, kv_heads) = (4, 2);
+            let wide = (heads + 2 * kv_heads) * hd;
+            let (cos, sin): (Vec<f32>, Vec<f32>) = noise(512 * hd / 2, 23).iter().map(|a| (a.cos(), a.sin())).unzip();
+            let turns = Turns { cos: &cos, sin: &sin };
+            let x: Vec<f32> = noise((before + rows) * wide, 29).iter().map(|x| x * 0.5).collect();
+            let mut kv = Kv::new(kv_heads, hd, before + rows);
+            kv.append(&x, wide, heads * hd, 0, turns);
+            // From the first position, and on top of a cache that is in use.
+            for pos in [0, before] {
+                let x = &x[pos * wide..][..rows * wide];
+                let sizes = [1, 5, 8, 20].map(|threads| block_rows(rows, pos + rows, threads));
+                assert!(sizes.is_sorted_by(|a, b| a > b), "four sizes of block, not {sizes:?}");
+                let run = || kv.attend(x, wide, heads, pos, turns);
+                let one = bits(&in_pool(1, run));
+                for threads in [5, 8, 20] {
+                    let got = bits(&in_pool(threads, run));
+                    let off = got.iter().zip(&one).position(|(a, b)| a != b);
+                    assert_eq!(off, None, "{hd} wide, from {pos}, {threads} threads: float that differs");
+                }
+            }
+        }
+    }
+
     #[test]
     fn attention_matches_the_plain_sums() {
         if !crate::kern::have_fma() {
