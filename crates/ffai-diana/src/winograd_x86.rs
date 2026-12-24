@@ -285,15 +285,48 @@ plane_transforms!(
 /// (`w.div_ceil(2)`) and the pairs of an output row (`w / 2`) fill a register.
 pub const AVX2_MIN_WIDTH: usize = 16;
 
+/// Splits the `h` rows of a plane into padded halves of `w.div_ceil(2) + 1`
+/// floats each: `odd = [0, row[1], row[3], ..]`, `even = [row[0], row[2], ..]`,
+/// zero from the end of the data on.
+///
+/// # Safety
+///
+/// `plane` is valid for `h * w` floats, `even` and `odd` for `h` rows of
+/// `w.div_ceil(2) + 1`, neither overlaps anything else, `w >= 16`, and the CPU
+/// has AVX2.
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+pub unsafe fn split_plane_avx2(h: usize, w: usize, plane: *const f32, even: *mut f32, odd: *mut f32) {
+    let (half, pw) = (w / 2, w.div_ceil(2) + 1);
+    for y in 0..h {
+        // SAFETY: row `y < h` of each buffer. The pairs take `half` floats of
+        // `e` and `1..=half` of `o`; the rest of a half is `half` for an even
+        // `w` (`pw == half + 1`), `half` and `half + 1` for an odd one.
+        unsafe {
+            let (row, e, o) = (plane.add(y * w), even.add(y * pw), odd.add(y * pw));
+            split_pairs_avx2(half, row, e, o.add(1));
+            *o = 0.0;
+            if w % 2 == 1 {
+                *e.add(half) = *row.add(w - 1);
+                *e.add(half + 1) = 0.0;
+                *o.add(half + 1) = 0.0;
+            } else {
+                *e.add(half) = 0.0;
+            }
+        }
+    }
+}
+
 /// `e[i] = row[2 * i]`, `o[i] = row[2 * i + 1]` for `i < n`.
 ///
 /// # Safety
 ///
 /// `row` is valid for `2 * n` floats, `e` and `o` for `n`, neither overlaps
 /// anything else, `n >= 8`, and the CPU has AVX2.
+#[inline]
 #[allow(unsafe_code)]
 #[target_feature(enable = "avx2")]
-pub unsafe fn split_pairs_avx2(n: usize, row: *const f32, e: *mut f32, o: *mut f32) {
+unsafe fn split_pairs_avx2(n: usize, row: *const f32, e: *mut f32, o: *mut f32) {
     use std::arch::x86_64::{
         _mm256_castpd_ps, _mm256_castps_pd, _mm256_loadu_ps, _mm256_permute4x64_pd, _mm256_shuffle_ps, _mm256_storeu_ps,
     };

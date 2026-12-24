@@ -152,43 +152,18 @@ fn products(x: &Tensor, weight: &Tensor, avx2: bool) -> Result<Tensor> {
 /// Split one source row into padded halves of `w.div_ceil(2) + 1` floats:
 /// `o = [0, row[1], row[3], ..]` and `e = [row[0], row[2], ..]`, zero from the
 /// end of the data on.
-///
-/// `avx2` asks for the vector form; the caller has checked the CPU for it.
-fn split_row(row: &[f32], e: &mut [f32], o: &mut [f32], avx2: bool) {
+fn split_row(row: &[f32], e: &mut [f32], o: &mut [f32]) {
     let w = row.len();
     // Only the PAD cells are zeroed; the data cells are written by the
     // split. Both rows were zero-filled in full and then overwritten
     // — two constant fills of the input per convolution.
     let half = w / 2;
-    {
-        let (ed, od) = (&mut e[..half], &mut o[1..=half]);
-        #[cfg(target_arch = "x86_64")]
-        if avx2 && half >= 8 {
-            // SAFETY: `row` holds `2 * half` floats, both halves `half`; the
-            // caller checked AVX2.
-            #[allow(unsafe_code)]
-            unsafe {
-                crate::winograd_x86::split_pairs_avx2(half, row.as_ptr(), ed.as_mut_ptr(), od.as_mut_ptr());
-            }
-            split_row_ends(row, e, o);
-            return;
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = avx2;
-        for ((ed, od), pair) in ed.iter_mut().zip(od.iter_mut()).zip(row.chunks_exact(2)) {
-            *ed = pair[0];
-            *od = pair[1];
-        }
+    for ((ed, od), pair) in e[..half].iter_mut().zip(&mut o[1..=half]).zip(row.chunks_exact(2)) {
+        *ed = pair[0];
+        *od = pair[1];
     }
-    split_row_ends(row, e, o);
-}
-
-/// The cells of a split row that hold no pair: the pads, and the last sample
-/// of an odd width.
-#[inline]
-fn split_row_ends(row: &[f32], e: &mut [f32], o: &mut [f32]) {
-    let w = row.len();
-    let half = w / 2;
+    // The cells that hold no pair: the pads, and the last sample of an odd
+    // width.
     o[0] = 0.0;
     o[half + 1..].fill(0.0);
     if w % 2 == 1 {
@@ -221,8 +196,18 @@ fn input_transform(xs: &[f32], c_in: usize, h: usize, w: usize, avx2: bool) -> V
     let mut even = vec![0f32; (h + 1) * pw];
     let out = v.as_mut_ptr();
     for (ci, plane) in xs[..c_in * h * w].chunks_exact(h * w).enumerate() {
-        for ((row, e), o) in plane.chunks_exact(w).zip(even.chunks_exact_mut(pw)).zip(odd.chunks_exact_mut(pw)) {
-            split_row(row, e, o, avx2);
+        if avx2 {
+            // SAFETY: `plane` is `h * w` floats, `even` and `odd` are `h + 1`
+            // rows of `pw`; `avx2` implies `w >= 16` above and was checked by
+            // the caller.
+            #[allow(unsafe_code)]
+            unsafe {
+                winograd_x86::split_plane_avx2(h, w, plane.as_ptr(), even.as_mut_ptr(), odd.as_mut_ptr());
+            }
+        } else {
+            for ((row, e), o) in plane.chunks_exact(w).zip(even.chunks_exact_mut(pw)).zip(odd.chunks_exact_mut(pw)) {
+                split_row(row, e, o);
+            }
         }
         // SAFETY: `odd` and `even` are sized just above as `Forward` asks;
         // output plane `k` of channel `ci` is `k * c_in * t + ci * t ..`
@@ -326,7 +311,7 @@ fn input_transform_portable(xs: &[f32], c_in: usize, h: usize, w: usize) -> Vec<
         let plane = &xs[ci * hw..(ci + 1) * hw];
         for (y, row) in plane.chunks_exact(w).enumerate() {
             let (o, e) = (&mut odd_p[y * pw..(y + 1) * pw], &mut even_p[y * pw..(y + 1) * pw]);
-            split_row(row, e, o, false);
+            split_row(row, e, o);
         }
         for ty in 0..th {
             // The four source rows of this tile row, resolved ONCE: the odd
