@@ -395,6 +395,9 @@ impl TextDecoder {
     /// "generation" number hides that, and hiding it is how people conclude
     /// the decoder is slow when the picture is what cost them.
     ///
+    /// One entry per token returned. The entry of a token that used up the
+    /// budget holds no pass, and the cache then ends one position short of it.
+    ///
     /// # Errors
     /// Propagates `candle` errors from the forward passes.
     pub fn generate_traced(
@@ -476,10 +479,15 @@ impl TextDecoder {
                 break;
             }
             out.push(next);
+            // The last token the budget allows is in `out`: nobody will ask
+            // what follows it.
+            let done = out.len() == max_new_tokens;
             // One token at a time, cache-appended — the step the KV cache
             // exists for. Re-running the whole prefix each step would be
             // correct and quadratic.
-            logits = self.step(next, pos)?;
+            if !done {
+                logits = self.step(next, pos)?;
+            }
             if let Some(t) = trace.as_deref_mut() {
                 t.steps_ms.push(t_step.elapsed().as_secs_f64() * 1e3);
             }
