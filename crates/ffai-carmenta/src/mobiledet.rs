@@ -659,8 +659,67 @@ impl MobileDet {
 
         let y = conv_fast(&self.head1, &fused)?.relu()?;
         let y = self.head2.forward(&y)?.relu()?;
-        candle_nn::ops::sigmoid(&self.head3.forward(&y)?)
+        probabilities(self.head3.forward(&y)?)
     }
+}
+
+/// The map's sigmoid, in place, with the workspace's polynomial `exp` in lanes
+/// where candle calls libm for every pixel.
+///
+/// NOT bit-identical: the polynomial is good to about 4e-6 of a value. The two
+/// things that read the map are a threshold at 0.3 and a mean compared with
+/// 0.6, and the map itself is held to the reference within 5e-3
+/// (`tests/oracles.rs`, `mobiledet_probability_map_matches_paddle`).
+struct Sigmoid;
+
+impl candle_core::InplaceOp1 for Sigmoid {
+    fn name(&self) -> &'static str {
+        "ffai-mobiledet-sigmoid"
+    }
+
+    fn cpu_fwd(&self, s: &mut candle_core::CpuStorage, l: &candle_core::Layout) -> Result<()> {
+        let candle_core::CpuStorage::F32(data) = s else {
+            candle_core::bail!("ffai-mobiledet-sigmoid: f32 only")
+        };
+        let Some((start, end)) = l.contiguous_offsets() else {
+            candle_core::bail!("ffai-mobiledet-sigmoid: non-contiguous input")
+        };
+        let map = &mut data[start..end];
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was just detected.
+            #[allow(unsafe_code)]
+            unsafe { sigmoid_avx2(map) };
+            return Ok(());
+        }
+        sigmoid(map);
+        Ok(())
+    }
+}
+
+/// [`Sigmoid`] on the tensor the last layer has just made and nobody else
+/// holds.
+fn probabilities(logits: Tensor) -> Result<Tensor> {
+    if !(logits.device().is_cpu() && logits.dtype() == candle_core::DType::F32 && logits.is_contiguous()) {
+        return candle_nn::ops::sigmoid(&logits);
+    }
+    logits.inplace_op1(&Sigmoid)?;
+    Ok(logits)
+}
+
+#[inline(always)]
+fn sigmoid(map: &mut [f32]) {
+    for v in map {
+        *v = ffai_core::fastmath::sigmoid(*v);
+    }
+}
+
+/// The same loop compiled for eight lanes, without FMA, so with the same bits.
+/// aarch64 and wasm32 use their baseline lanes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn sigmoid_avx2(map: &mut [f32]) {
+    sigmoid(map);
 }
 
 // ---------------------------------------------------------------------------
@@ -1377,6 +1436,37 @@ mod tests {
                 }
                 assert_eq!(got.dims(), want.dims());
                 assert_eq!(bits(&got), bits(&want), "bias {biased} act {act:?}");
+            }
+        }
+    }
+
+    /// The map's sigmoid against the exact one, and its eight-lane build
+    /// against the baseline one over every tail length.
+    #[test]
+    fn map_sigmoid_matches_exact() {
+        let x: Vec<f32> = (0..=60_000).map(|i| i as f32 * 1e-3 - 30.0).collect();
+        let n = x.len();
+        let t = Tensor::from_vec(x.clone(), (1, 1, 1, n), &candle_core::Device::Cpu).unwrap();
+        let got = probabilities(t).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        for (x, g) in x.iter().zip(&got) {
+            let want = 1.0 / (1.0 + (-f64::from(*x)).exp());
+            let d = (f64::from(*g) - want).abs();
+            assert!(d < 5e-6, "sigmoid({x}) = {g}, exactly {want}");
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            for n in 0..70usize {
+                let mut plain: Vec<f32> = (0..n).map(|i| i as f32 * 0.37 - 9.0).collect();
+                if n > 5 {
+                    plain[5] = f32::NAN;
+                }
+                let mut wide = plain.clone();
+                sigmoid(&mut plain);
+                // SAFETY: AVX2 was just detected.
+                #[allow(unsafe_code)]
+                unsafe { sigmoid_avx2(&mut wide) };
+                let same = plain.iter().zip(&wide).all(|(a, b)| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()));
+                assert!(same, "{n} pixels");
             }
         }
     }
