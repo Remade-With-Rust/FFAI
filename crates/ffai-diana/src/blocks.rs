@@ -15,6 +15,7 @@
 // Feature-dependent: empty under some `par` configurations, hence the allow.
 #[allow(unused_imports)]
 use crate::par::prelude::*;
+use crate::cpuop::{matmul_heads, Operand};
 use crate::epilogue::Residual;
 use candle_core::{Result, Tensor, D};
 use candle_nn::{conv2d, Conv2d, Conv2dConfig, Module, VarBuilder};
@@ -745,8 +746,7 @@ impl Attention {
         // `affine` and two strided `contiguous()` copies, three ops.
         let (qs, k, vc) = crate::cpuop::split_qkv(&qkv, self.key_dim, self.head_dim, scale as f32)?;
         // `(q * scale)ᵀ @ k  ->  (b, heads, n, n)`, the transpose as a view.
-        let qt = qs.t()?;
-        let attn = qt.matmul(&k)?;
+        let attn = matmul_heads(Operand::Transposed(&qs), Operand::Plain(&k))?;
         let attn = crate::softmax::softmax_last(&attn)?;
 
         // v @ attnᵀ  ->  (b, heads, head_dim, n)  ->  (b, c, h, w)
@@ -759,12 +759,12 @@ impl Attention {
         //
         // Made once, used twice. Same arithmetic, one fewer traversal of a
         // buffer that is already hot.
-        // `v @ attnᵀ` with the transpose as a VIEW: candle's matmul hands the
-        // operand strides to `gemm`, which packs the panel either way, so the
+        // `v @ attnᵀ` with the transpose as a VIEW: the operand strides go to
+        // `gemm`, which packs the panel either way, so the
         // products and their order are unchanged — and the 2 x n x n copy the
         // transpose kernel made (3.4 M Ir per image) is not made. "Issue
         // fewer ops": the op was a copy.
-        let out = vc.matmul(&attn.t()?)?.reshape((b, c, h, w))?;
+        let out = matmul_heads(Operand::Plain(&vc), Operand::Transposed(&attn))?.reshape((b, c, h, w))?;
         let pe = self.pe.forward(&vc.reshape((b, c, h, w))?)?;
         match res {
             Some(r) => self.proj.forward_residual(&(out + pe)?, r),
