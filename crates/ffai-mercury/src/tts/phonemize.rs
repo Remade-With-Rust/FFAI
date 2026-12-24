@@ -45,6 +45,9 @@ struct Known<'a> {
     forms: Option<&'a [&'static str; 2]>,
     /// Its pronunciation. Not looked for where there are forms: they decide.
     phones: Option<&'a [Phone]>,
+    /// The word without its `'s`, where the dictionary lists only that: `phones`
+    /// are the stem's, and the ending is still to be added.
+    stem: Option<&'a str>,
 }
 
 impl Phonemizer {
@@ -199,14 +202,22 @@ impl Phonemizer {
 
     fn look_up<'a>(&'a self, word: &'a str) -> Known<'a> {
         let forms = self.function_words.get(word);
-        let phones = match forms {
+        let mut phones = match forms {
             Some(_) => None,
             None => self.lexicon.lookup(word),
         };
+        // The dictionary lists the possessive of about one word in twenty.
+        let mut stem = None;
+        if forms.is_none() && phones.is_none() {
+            stem = word.strip_suffix("'s");
+            phones = stem.and_then(|s| self.lexicon.lookup(s));
+            stem = stem.filter(|_| phones.is_some());
+        }
         Known {
             word,
             forms,
             phones,
+            stem,
         }
     }
 
@@ -220,7 +231,12 @@ impl Phonemizer {
             return Ok(ipa.to_string());
         }
         if let Some(phones) = known.phones {
-            return Ok(arpa_to_espeak(word, phones));
+            let Some(stem) = known.stem else {
+                return Ok(arpa_to_espeak(word, phones));
+            };
+            let ipa = espeak_lexical_exceptions(stem)
+                .map_or_else(|| arpa_to_espeak(stem, phones), str::to_string);
+            return Ok(possessive(ipa));
         }
         self.letter_to_sound(word)
     }
@@ -597,6 +613,24 @@ fn arpa_to_espeak(word: &str, phones: &[Phone]) -> String {
     out
 }
 
+/// The pronunciation of a word with `'s` behind it, from that of the word: the
+/// sound of the plural, ᵻz after a sibilant (`busses` → bˈʌsᵻz), s after a
+/// voiceless consonant, z after everything else. The word keeps the vowels it
+/// has at its end (`ladies` → lˈeɪdiz).
+fn possessive(mut ipa: String) -> String {
+    // Stressed ɜː keeps its ɹ word-finally only, and is not final any more.
+    if ipa.ends_with("ɜːɹ") {
+        ipa.pop();
+    }
+    ipa.push_str(match ipa.chars().next_back() {
+        // tʃ and dʒ end in these too.
+        Some('s' | 'z' | 'ʃ' | 'ʒ') => "ᵻz",
+        Some('p' | 't' | 'k' | 'f' | 'θ') => "s",
+        _ => "z",
+    });
+    ipa
+}
+
 /// Is phone `i` the vowel of a spelled suffix (`-es`, `-ed`) in second-last
 /// phone position? (`busses` B AH1 S [AH0] Z, `wanted` W AA1 N T [IH0] D.)
 fn is_suffix_vowel(word: &str, phones: &[Phone], i: usize, suffix: &str) -> bool {
@@ -842,7 +876,11 @@ easy IY1 Z IY0\n\
 eyes AY1 Z\n\
 buyer B AY1 ER0\n\
 sand S AE1 N D\n\
-edge EH1 JH\n";
+edge EH1 JH\n\
+boss's B AO1 S IH0 Z\n\
+fur F ER1\n\
+hour AW1 ER0\n\
+wind W AY1 N D\n";
         let path = std::env::temp_dir().join(format!(
             "ffai_phonemize_test_{}_{unique}.dict",
             std::process::id()
@@ -922,6 +960,36 @@ edge EH1 JH\n";
                 .unwrap(),
             plain
         );
+    }
+
+    /// A possessive the dictionary does not list is the word it does list and the
+    /// sound of the ending, in either spelling of the apostrophe.
+    #[test]
+    fn an_unlisted_possessive_keeps_the_word() {
+        let p = phonemizer();
+        for (text, want) in [
+            ("canoe's", "kənˈuːz"),
+            ("abrupt's", "ɐbɹˈʌpts"),
+            ("smooth's", "smˈuːðz"),
+            ("birch's", "bˈɜːtʃᵻz"),
+            ("edge's", "ˈɛdʒᵻz"),
+            ("easy's", "ˈiːziz"),
+            ("water's", "wˈɔːɾɚz"),
+            ("fur's", "fˈɜːz"),
+            // The word's own exception holds for its possessive.
+            ("wind's", "wˈɪndz"),
+            // Listed as it stands: the dictionary's word for it.
+            ("boss's", "bˈɔsɪz"),
+            // The first sound is the word's, not its first letter's.
+            ("the hour's", "ðɪʲ ˈaʊɚz"),
+        ] {
+            assert_eq!(p.phonemize(text).unwrap(), want, "{text}");
+            let typographic = text.replace('\'', "\u{2019}");
+            assert_eq!(p.phonemize(&typographic).unwrap(), want, "{typographic}");
+        }
+        // In no table with or without the ending: the letter rules, as before.
+        let known = p.look_up("zorblat's");
+        assert!(known.phones.is_none() && known.stem.is_none());
     }
 
     /// Two numbers with a foot or minute mark between them are two words.
