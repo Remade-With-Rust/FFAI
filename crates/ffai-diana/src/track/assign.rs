@@ -92,6 +92,25 @@ pub fn cost_matrix_fused_flat(tracks: &[[f32; 4]], dets: &[[f32; 4]], scores: &[
 /// The cost of a pair that may not match: beyond any usable gate, but finite.
 pub const FORBIDDEN: f32 = f32::MAX / 4.0;
 
+/// [`cost_matrix_flat`] or [`cost_matrix_fused_flat`] with
+/// [`forbid_cross_class_flat`] applied: `cost(iou, detection)` where the
+/// classes agree, [`FORBIDDEN`] elsewhere, where no overlap is computed.
+#[must_use]
+pub fn cost_matrix_by_class(
+    (tracks, track_cls): (&[[f32; 4]], &[u32]),
+    (dets, det_cls): (&[[f32; 4]], &[u32]),
+    cost: impl Fn(f32, usize) -> f32,
+) -> CostMat {
+    assert!(tracks.len() == track_cls.len() && dets.len() == det_cls.len(), "one class per box");
+    let mut d = Vec::with_capacity(tracks.len() * dets.len());
+    for (t, tc) in tracks.iter().zip(track_cls) {
+        d.extend(dets.iter().zip(det_cls).enumerate().map(|(j, (dt, dc))| {
+            if tc == dc { cost(iou(*t, *dt), j) } else { FORBIDDEN }
+        }));
+    }
+    CostMat { n: tracks.len(), m: dets.len(), d }
+}
+
 /// [`forbid_cross_class`] on the flat form.
 pub fn forbid_cross_class_flat(cost: &mut CostMat, track_cls: &[u32], det_cls: &[u32]) {
     let m = cost.m;
@@ -428,6 +447,11 @@ mod tests {
             let mut gate = cost_matrix_flat(&t, &d);
             forbid_cross_class_flat(&mut rank, &tc, &dc);
             forbid_cross_class_flat(&mut gate, &tc, &dc);
+            let bits = |c: &CostMat| (c.n, c.m, c.d.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+            let one_walk = cost_matrix_by_class((&t, &tc), (&d, &dc), |iou, j| 1.0 - iou * scores[j]);
+            assert_eq!(bits(&one_walk), bits(&rank), "fused {t:?} {d:?}");
+            let one_walk = cost_matrix_by_class((&t, &tc), (&d, &dc), |iou, _| 1.0 - iou);
+            assert_eq!(bits(&one_walk), bits(&gate), "plain {t:?} {d:?}");
             let cell = |i: usize, j: usize| if tc[i] == dc[j] { 1.0 - iou(t[i], d[j]) } else { FORBIDDEN };
             assert_eq!(assign_gated_by(&rank, cell, 0.8), assign_gated_flat(&rank, &gate, 0.8), "{t:?} {d:?}");
         }
