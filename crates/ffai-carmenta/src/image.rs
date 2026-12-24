@@ -480,6 +480,23 @@ pub fn is_reversed(crop: &[f32], w: usize, h: usize) -> bool {
     ring + 16.0 < all
 }
 
+/// The `k`-th smallest value of `v`, which is what `v[k]` holds after a sort by
+/// `total_cmp`. Reorders `v`.
+pub(crate) fn nth_smallest(v: &mut [f32], k: usize) -> f32 {
+    *v.select_nth_unstable_by(k, f32::total_cmp).1
+}
+
+/// The grey level a fiftieth of the crop lies below, and the one a fiftieth
+/// lies above.
+fn spread_2_98(mut v: Vec<f32>) -> (f32, f32) {
+    let (lo, hi) = (v.len() / 50, v.len() - 1 - v.len() / 50);
+    let top = nth_smallest(&mut v, hi);
+    // Everything before `hi` is no larger than it, so the low one is in there
+    // (or is the same element, in a crop of one or two pixels).
+    let low = if lo < hi { nth_smallest(&mut v[..hi], lo) } else { top };
+    (low, top)
+}
+
 /// The CRNN tensor for an already-extracted patch (straight or straightened).
 pub fn crnn_input_patch(crop: &[f32], cw: usize, ch: usize, device: &Device) -> Result<Tensor> {
     // POLARITY (§8.146). The recognizer is trained on dark ink over light paper;
@@ -525,10 +542,7 @@ pub fn crnn_input_patch(crop: &[f32], cw: usize, ch: usize, device: &Device) -> 
         };
         // Percentile anchors, not min/max: a single dust speck or blown
         // highlight would otherwise set the whole scale.
-        let mut sorted = flipped.clone();
-        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let lo = sorted[sorted.len() / 50];
-        let hi = sorted[sorted.len() - 1 - sorted.len() / 50];
+        let (lo, hi) = spread_2_98(flipped.clone());
         // Stretch ONLY a crop that is actually compressed (§8.149).
         //
         // The first cut stretched every crop, and a crop already spanning
@@ -971,6 +985,18 @@ mod tests {
 
     /// A size the buffer does not back is an error in every format, also when
     /// the number of pixels does not fit 32 bits (this one wraps to zero).
+    #[test]
+    fn the_spread_is_the_sorted_crops() {
+        for n in [1usize, 2, 3, 49, 50, 51, 100, 101, 4096] {
+            let v: Vec<f32> = (0..n).map(|i| ((i * 7919) % 256) as f32 * 0.7).collect();
+            let mut s = v.clone();
+            s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let (lo, hi) = spread_2_98(v);
+            assert_eq!(lo.to_bits(), s[n / 50].to_bits(), "{n}");
+            assert_eq!(hi.to_bits(), s[n - 1 - n / 50].to_bits(), "{n}");
+        }
+    }
+
     #[test]
     fn gray_matches_the_indexed_loop() {
         let (w, h) = (13u32, 7u32);

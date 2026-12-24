@@ -53,15 +53,31 @@ impl Ink {
         if w == 0 || h == 0 {
             return None;
         }
-        let px = |x: usize, y: usize| gray[(y0 + y) * img_w + x0 + x];
-        let mut sample: Vec<f32> = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).step_by(7).map(|(x, y)| px(x, y)).collect();
-        sample.sort_by(f32::total_cmp);
-        let paper = sample[sample.len() / 2];
-        let mut dev: Vec<f32> = sample.iter().map(|v| (v - paper).abs()).collect();
-        dev.sort_by(f32::total_cmp);
-        let p98 = dev[(dev.len() * 98 / 100).min(dev.len() - 1)];
+        let row = |y: usize| &gray[(y0 + y) * img_w + x0..][..w];
+        // Every seventh pixel of the crop in reading order; `x` carries the
+        // step over the row's end.
+        let mut sample: Vec<f32> = Vec::with_capacity((w * h).div_ceil(7));
+        let mut x = 0;
+        for y in 0..h {
+            let row = row(y);
+            while x < w {
+                sample.push(row[x]);
+                x += 7;
+            }
+            x -= w;
+        }
+        // Two order statistics, not two sorts.
+        let n = sample.len();
+        let paper = crate::image::nth_smallest(&mut sample, n / 2);
+        for v in &mut sample {
+            *v = (*v - paper).abs();
+        }
+        let p98 = crate::image::nth_smallest(&mut sample, (n * 98 / 100).min(n - 1));
         let thr = (0.4 * p98).max(10.0);
-        let on = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).map(|(x, y)| (px(x, y) - paper).abs() > thr).collect();
+        let mut on = Vec::with_capacity(w * h);
+        for y in 0..h {
+            on.extend(row(y).iter().map(|v| (v - paper).abs() > thr));
+        }
         Some(Self { x0, y0, w, h, on })
     }
 
@@ -214,6 +230,29 @@ mod tests {
 
     fn e(text: &str, t0: usize, t1: usize) -> Emit {
         Emit { text: text.into(), t0, t1, p: 0.9 }
+    }
+
+    /// The mask, against the two sorts and the per-pixel walk it replaced.
+    #[test]
+    fn ink_mask_matches_the_sorted_form() {
+        let (iw, ih) = (97usize, 41usize);
+        let gray: Vec<f32> = (0..iw * ih).map(|i| ((i * 7919 + i * i / 13) % 256) as f32 * 0.997).collect();
+        for (x0, y0, x1, y1) in [(0, 0, iw, ih), (3, 5, 80, 29), (10, 2, 13, 40), (96, 40, 97, 41), (0, 7, 6, 8)] {
+            let (w, h) = (x1 - x0, y1 - y0);
+            let px = |x: usize, y: usize| gray[(y0 + y) * iw + x0 + x];
+            let all = move || (0..h).flat_map(move |y| (0..w).map(move |x| (x, y)));
+            let mut sample: Vec<f32> = all().step_by(7).map(|(x, y)| px(x, y)).collect();
+            sample.sort_by(f32::total_cmp);
+            let paper = sample[sample.len() / 2];
+            let mut dev: Vec<f32> = sample.iter().map(|v| (v - paper).abs()).collect();
+            dev.sort_by(f32::total_cmp);
+            let p98 = dev[(dev.len() * 98 / 100).min(dev.len() - 1)];
+            let thr = (0.4 * p98).max(10.0);
+            let want: Vec<bool> = all().map(|(x, y)| (px(x, y) - paper).abs() > thr).collect();
+            let got = Ink::new(&gray, iw, (x0, y0, x1, y1)).unwrap();
+            assert_eq!((got.x0, got.y0, got.w, got.h), (x0, y0, w, h));
+            assert_eq!(got.on, want, "crop {x0},{y0} {w}x{h}");
+        }
     }
 
     /// Two ink blobs on white with a wide gap; the decoder put its space in
