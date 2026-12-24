@@ -149,12 +149,16 @@ impl Tokenizer {
             vocab.insert((*t).to_owned(), id);
         }
         let mut merges = HashMap::with_capacity(merges_text.len());
+        let mut pair = String::new();
         for (rank, m) in merges_text.iter().enumerate() {
             let Some((l, r)) = m.split_once(' ') else {
                 continue;
             };
+            pair.clear();
+            pair.push_str(l);
+            pair.push_str(r);
             let (Some(&a), Some(&b), Some(&ab)) =
-                (vocab.get(l), vocab.get(r), vocab.get(&format!("{l}{r}")))
+                (vocab.get(l), vocab.get(r), vocab.get(pair.as_str()))
             else {
                 continue;
             };
@@ -541,6 +545,221 @@ mod tests {
         assert_eq!(capitalize("user"), "User");
         assert_eq!(capitalize("ASSISTANT"), "Assistant");
         assert_eq!(capitalize(""), "");
+    }
+
+    /// A small tokenizer's parts: the byte alphabet, words reached by merges and one that is
+    /// not, chars outside the alphabet, and specials that start alike, nest, and start with a
+    /// char of more than one byte.
+    fn parts() -> (Vec<String>, Vec<i32>, Vec<String>) {
+        let mut tokens: Vec<String> = byte_alphabet().iter().map(char::to_string).collect();
+        let mut merges: Vec<String> = Vec::new();
+        for m in [
+            "h e",
+            "l l",
+            "he ll",
+            "hell o",
+            "\u{120} w",
+            "o r",
+            "\u{120}w or",
+            "l d",
+            "\u{120}wor ld",
+            "t h",
+            "th e",
+            "e l",
+            "\u{120} the",
+            "\u{c3} \u{a9}",
+            "l o",
+            "1 2",
+        ] {
+            tokens.push(m.replace(' ', ""));
+            merges.push(m.into());
+        }
+        // A pair ranked twice (the first rank holds), one whose result is not a token, one with
+        // an unknown half, and a line that is no pair.
+        merges.extend(["h e", "x y", "zz q", "nospace"].map(String::from));
+        tokens.extend(
+            ["\u{120}quick", "\u{65e5}x", "\u{120}\u{143}\u{144}\u{17f}"].map(String::from),
+        );
+        let mut types = vec![1; tokens.len()];
+        for (s, ty) in [
+            ("<|eot_id|>", 3),
+            ("<|eot", 3),
+            ("<s>", 3),
+            ("##", 4),
+            ("\u{e9}!", 3),
+            ("\u{201c}tool\u{201d}", 3),
+        ] {
+            tokens.push(s.into());
+            types.push(ty);
+        }
+        (tokens, types, merges)
+    }
+
+    fn tiny_tokenizer() -> Tokenizer {
+        use crate::tiny::{File, Meta};
+        let (tokens, types, merges) = parts();
+        let mut f = File::default();
+        f.meta("tokenizer.ggml.model", Meta::Text("gpt2".into()));
+        f.meta("tokenizer.ggml.pre", Meta::Text("llama-bpe".into()));
+        f.meta("tokenizer.ggml.tokens", Meta::Texts(tokens));
+        f.meta("tokenizer.ggml.token_type", Meta::I32s(types));
+        f.meta("tokenizer.ggml.merges", Meta::Texts(merges));
+        f.meta("tokenizer.ggml.bos_token_id", Meta::U32(7));
+        Tokenizer::from_gguf(&f.bytes()).expect("the tiny tokenizer loads")
+    }
+
+    /// The plain form of the tables and the encoder, as first gated on the reference data: every
+    /// faster form must give what this gives.
+    struct Plain {
+        bytes: Vec<Vec<u8>>,
+        vocab: HashMap<String, u32>,
+        merges: HashMap<(u32, u32), (u32, u32)>,
+        specials: Vec<(String, u32)>,
+    }
+
+    impl Plain {
+        fn new() -> Self {
+            let (tokens, types, merges_text) = parts();
+            let alphabet = byte_alphabet();
+            let mut p = Self {
+                bytes: Vec::new(),
+                vocab: HashMap::new(),
+                merges: HashMap::new(),
+                specials: Vec::new(),
+            };
+            for ((t, ty), id) in tokens.iter().zip(types).zip(0u32..) {
+                p.vocab.insert(t.clone(), id);
+                p.bytes.push(if ty == 1 {
+                    let mut b = Vec::new();
+                    for c in t.chars() {
+                        match alphabet.iter().position(|&a| a == c) {
+                            Some(x) => b.push(x as u8),
+                            None => b.extend(c.to_string().as_bytes()),
+                        }
+                    }
+                    b
+                } else {
+                    p.specials.push((t.clone(), id));
+                    t.as_bytes().to_vec()
+                });
+            }
+            for (rank, m) in (0u32..).zip(&merges_text) {
+                if let Some((l, r)) = m.split_once(' ')
+                    && let Some(&a) = p.vocab.get(l)
+                    && let Some(&b) = p.vocab.get(r)
+                    && let Some(&ab) = p.vocab.get(&format!("{l}{r}"))
+                {
+                    p.merges.entry((a, b)).or_insert((rank, ab));
+                }
+            }
+            p
+        }
+
+        /// The longest special at the first position that has one.
+        fn next_special(&self, s: &str) -> Option<(usize, usize, u32)> {
+            s.char_indices().find_map(|(at, _)| {
+                self.specials
+                    .iter()
+                    .filter(|(t, _)| s[at..].starts_with(t.as_str()))
+                    .max_by_key(|(t, _)| t.len())
+                    .map(|(t, id)| (at, t.len(), *id))
+            })
+        }
+
+        fn encode(&self, text: &str) -> Vec<u32> {
+            let mut out = Vec::new();
+            let mut rest = text;
+            loop {
+                let next = self.next_special(rest);
+                let plain = next.map_or(rest, |(at, _, _)| &rest[..at]);
+                for w in split_llama3(plain) {
+                    self.word(w, &mut out);
+                }
+                let Some((at, len, id)) = next else {
+                    return out;
+                };
+                out.push(id);
+                rest = &rest[at + len..];
+            }
+        }
+
+        fn word(&self, w: &str, out: &mut Vec<u32>) {
+            let alphabet = byte_alphabet();
+            let mapped: String = w.bytes().map(|b| alphabet[b as usize]).collect();
+            if let Some(&id) = self.vocab.get(&mapped) {
+                out.push(id);
+                return;
+            }
+            let mut syms: Vec<u32> = mapped.chars().map(|c| self.vocab[&c.to_string()]).collect();
+            while let Some((_, i, merged)) = (1..syms.len())
+                .filter_map(|i| {
+                    let &(rank, ab) = self.merges.get(&(syms[i - 1], syms[i]))?;
+                    Some((rank, i - 1, ab))
+                })
+                .min()
+            {
+                syms[i] = merged;
+                syms.remove(i + 1);
+            }
+            out.extend(syms);
+        }
+    }
+
+    #[test]
+    fn the_tables_and_the_encoder_match_the_plain_ones() {
+        let (t, p) = (tiny_tokenizer(), Plain::new());
+        assert_eq!(t.bos, Some(7));
+        assert_eq!(t.bytes, p.bytes);
+        assert_eq!(t.vocab, p.vocab);
+        assert_eq!(t.merges, p.merges);
+        assert_eq!(t.merges.len(), 16);
+        let pieces = [
+            "hello",
+            " world",
+            " the",
+            "the",
+            "llo",
+            " quick",
+            "1212",
+            "12",
+            " ",
+            "\n",
+            "\u{e9}",
+            "\u{e9}!",
+            "\u{e8}!",
+            "!",
+            "\u{65e5}x",
+            "\u{1f600}",
+            "\u{201c}",
+            "\u{201d}",
+            "\u{201c}tool\u{201d}",
+            "\u{201c}tool",
+            "<",
+            "<|",
+            "<|eot",
+            "<|eot_id|>",
+            "<|eot_id|",
+            "<s>",
+            "<s",
+            "#",
+            "##",
+            "xy",
+            "\u{c3}",
+            "'ll",
+        ];
+        for s in pieces {
+            assert_eq!(t.encode(s, false), p.encode(s), "{s:?}");
+        }
+        let mut rng = crate::tiny::Rng(5);
+        for _ in 0..600 {
+            let s: String = (0..rng.next() % 14)
+                .map(|_| pieces[rng.next() as usize % pieces.len()])
+                .collect();
+            let want = p.encode(&s);
+            assert_eq!(t.encode(&s, false), want, "{s:?}");
+            assert_eq!(t.encode(&s, true)[..], [&[7], &want[..]].concat(), "{s:?}");
+            assert_eq!(t.decode(&want), s);
+        }
     }
 
     /// The reference gate: every text's `ids`, `ids_bos` and `decoded`, every chat's rendering

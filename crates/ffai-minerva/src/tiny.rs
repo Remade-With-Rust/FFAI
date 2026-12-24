@@ -30,6 +30,8 @@ pub enum Meta {
     Text(String),
     U32(u32),
     F32(f32),
+    I32s(Vec<i32>),
+    Texts(Vec<String>),
 }
 
 /// The parts of a `GGUF` v3 file.
@@ -76,6 +78,18 @@ impl File {
                 Meta::F32(x) => {
                     f.extend(6u32.to_le_bytes());
                     f.extend(x.to_le_bytes());
+                }
+                Meta::I32s(v) => {
+                    f.extend([9u32, 5].map(u32::to_le_bytes).concat());
+                    f.extend((v.len() as u64).to_le_bytes());
+                    f.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+                }
+                Meta::Texts(v) => {
+                    f.extend([9u32, 8].map(u32::to_le_bytes).concat());
+                    f.extend((v.len() as u64).to_le_bytes());
+                    for s in v {
+                        text(&mut f, s);
+                    }
                 }
             }
         }
