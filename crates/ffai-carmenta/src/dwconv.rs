@@ -28,6 +28,8 @@
 //! `tests::matches_candle_grouped` holds both against candle on every shape
 //! the two models use.
 
+use std::mem::MaybeUninit;
+
 use candle_core::{CpuStorage, CustomOp2, Layout, Result, Shape, Tensor};
 
 use crate::par::prelude::*;
@@ -43,7 +45,7 @@ fn out_len(n: usize, k: usize, s: usize, p: usize) -> usize {
 }
 
 /// One output plane. `inp` is one `h x w` input plane, `wt` its `kh x kw`
-/// kernel, `out` the `ho x wo` result (overwritten). `madd(w, x, acc)` is the
+/// kernel, `out` the `ho x wo` result, which must arrive cleared. `madd(w, x, acc)` is the
 /// accumulation step: see [`plane_fma`] for why it is a parameter.
 /// `axpy2(out, src, w)` is the same step over a whole row at stride 2,
 /// `out[i] = madd(w, src[2 * i], out[i])`.
@@ -63,7 +65,6 @@ fn plane_with(
     madd: impl Fn(f32, f32, f32) -> f32,
     axpy2: impl Fn(&mut [f32], &[f32], f32),
 ) {
-    out.fill(0.0);
     for (oy, orow) in out.chunks_exact_mut(wo).enumerate() {
         for ky in 0..kh {
             // iy = oy*sh + ky - ph, skipped when it falls in the zero padding.
@@ -112,7 +113,7 @@ fn plane(
     kw: usize,
     stride: (usize, usize),
     pad: (usize, usize),
-    out: &mut [f32],
+    out: &mut [MaybeUninit<f32>],
     wo: usize,
 ) {
     plane_with(
@@ -124,7 +125,7 @@ fn plane(
         kw,
         stride,
         pad,
-        out,
+        crate::uninit::filled(out, 0.0),
         wo,
         |w, x, acc| acc + w * x,
         |o, s, w| {
@@ -160,7 +161,7 @@ unsafe fn plane_fma(
     kw: usize,
     stride: (usize, usize),
     pad: (usize, usize),
-    out: &mut [f32],
+    out: &mut [MaybeUninit<f32>],
     wo: usize,
 ) {
     // Every layer that keeps its width, unless the image is a few pixels wide.
@@ -180,7 +181,7 @@ unsafe fn plane_fma(
         kw,
         stride,
         pad,
-        out,
+        crate::uninit::filled(out, 0.0),
         wo,
         |w, x, acc| w.mul_add(x, acc),
         |o, s, w| axpy2_fma(o, s, w),
@@ -210,7 +211,7 @@ fn plane_tiled<const KW: usize>(
     wt: &[f32],
     sh: usize,
     (ph, pw): (usize, usize),
-    out: &mut [f32],
+    out: &mut [MaybeUninit<f32>],
     wo: usize,
 ) {
     let wide = w + 2 * pw;
@@ -231,11 +232,12 @@ fn plane_tiled<const KW: usize>(
 }
 
 /// One output row: `out[x]` is the sum over the taps of `taps[ky][kx] *
-/// src[ky * stride + x + kx]`, added in that order. `out` holds at least eight.
+/// src[ky * stride + x + kx]`, added in that order. `out` holds at least eight;
+/// every element of it is written and none is read.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(unsafe_code)]
-fn row_tiled<const KW: usize>(src: &[f32], stride: usize, taps: &[[f32; KW]], out: &mut [f32]) {
+fn row_tiled<const KW: usize>(src: &[f32], stride: usize, taps: &[[f32; KW]], out: &mut [MaybeUninit<f32>]) {
     let n = out.len();
     assert!(n >= 8, "a row of {n} is shorter than a vector");
     if let Some(above) = taps.len().checked_sub(1) {
@@ -256,7 +258,7 @@ fn row_tiled<const KW: usize>(src: &[f32], stride: usize, taps: &[[f32; KW]], ou
         // tile touches `[0, len)` of `out` and, for each tap, `len` floats
         // from the tap's offset on.
         unsafe {
-            let (s, o) = (src.as_ptr().add(at), out.as_mut_ptr().add(at));
+            let (s, o) = (src.as_ptr().add(at), out.as_mut_ptr().cast::<f32>().add(at));
             match len.div_ceil(8) {
                 1 => tile::<KW, 1>(s, stride, taps, o, len - 8),
                 2 => tile::<KW, 2>(s, stride, taps, o, len - 8),
@@ -413,21 +415,29 @@ impl CustomOp2 for DwOp {
             candle_core::bail!("ffai-carmenta-dwconv: kernel larger than padded input");
         }
         let (ho, wo) = (out_len(h, kh, sh, ph), out_len(w, kw, sw, pw));
-        let mut out = vec![0f32; n * c * ho * wo];
         let fma = has_fma();
-        out.par_chunks_mut(ho * wo).enumerate().for_each(|(i, o)| {
-            let ch = i % c;
-            let (x, k) = (&inp[i * h * w..(i + 1) * h * w], &wt[ch * kh * kw..(ch + 1) * kh * kw]);
-            #[cfg(target_arch = "x86_64")]
-            if fma {
-                // SAFETY: `has_fma` confirmed AVX2 and FMA at run time.
-                #[allow(unsafe_code)]
-                unsafe { plane_fma(x, h, w, k, kh, kw, self.stride, self.pad, o, wo) };
-                return;
-            }
-            let _ = fma;
-            plane(x, h, w, k, kh, kw, self.stride, self.pad, o, wo);
-        });
+        // SAFETY: the planes split the whole buffer, and each arm writes its
+        // whole plane: the row tiles cover every column of every row, and the
+        // others clear the plane before they add into it.
+        #[allow(unsafe_code)]
+        let out = unsafe {
+            crate::uninit::vec_filled_by(n * c * ho * wo, |out| {
+                out.par_chunks_mut(ho * wo).enumerate().for_each(|(i, o)| {
+                    let ch = i % c;
+                    let x = &inp[i * h * w..(i + 1) * h * w];
+                    let k = &wt[ch * kh * kw..(ch + 1) * kh * kw];
+                    #[cfg(target_arch = "x86_64")]
+                    if fma {
+                        // SAFETY (inside the block above): `has_fma` confirmed
+                        // AVX2 and FMA at run time.
+                        plane_fma(x, h, w, k, kh, kw, self.stride, self.pad, o, wo);
+                        return;
+                    }
+                    let _ = fma;
+                    plane(x, h, w, k, kh, kw, self.stride, self.pad, o, wo);
+                });
+            })
+        };
         Ok((CpuStorage::F32(out), (n, c, ho, wo).into()))
     }
 }
@@ -543,12 +553,15 @@ mod tests {
                         |_, _, _| unreachable!("stride 1"),
                     );
                     // A NaN left in the output would show.
-                    let mut got = vec![f32::NAN; ho * wo];
+                    let mut got = vec![MaybeUninit::new(f32::NAN); ho * wo];
                     // SAFETY: `has_fma` confirmed AVX2 and FMA.
                     #[allow(unsafe_code)]
                     unsafe { plane_fma(&inp, h, w, &wt, k, k, (sh, 1), pad, &mut got, wo) };
+                    // SAFETY: initialised three lines up.
+                    #[allow(unsafe_code)]
+                    let got = unsafe { got.assume_init_ref() };
                     let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-                    assert_eq!(bits(&got), bits(&want), "{h}x{w} k{k} pad {pad:?} stride {sh}");
+                    assert_eq!(bits(got), bits(&want), "{h}x{w} k{k} pad {pad:?} stride {sh}");
                 }
             }
         }

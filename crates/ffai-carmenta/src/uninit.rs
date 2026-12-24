@@ -7,6 +7,15 @@
 
 use std::mem::MaybeUninit;
 
+/// Set every element of `out` to `v` and hand it back as plain floats: for a
+/// kernel that adds into its output and has to start from something.
+#[allow(unsafe_code)]
+pub fn filled(out: &mut [MaybeUninit<f32>], v: f32) -> &mut [f32] {
+    out.fill(MaybeUninit::new(v));
+    // SAFETY: the line above initialised every element.
+    unsafe { out.assume_init_mut() }
+}
+
 /// A vector of `n` floats whose every element is written by `fill`.
 ///
 /// # Safety
