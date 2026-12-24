@@ -1127,13 +1127,6 @@ impl Attention {
                 // is the distinction §6.16's failed f16 K/V chain missed —
                 // it did f16 MATH, and the softmax between the matmuls ran
                 // 82 % slower for it.
-                // f16 cache, widened by F16C as it streams so the
-                // accumulation still happens in f32. Halves the largest
-                // remaining per-token read in decode, 18.4 -> 9.2 MB.
-                //
-                // NOT the f16 K/V chain that failed in 6.16 — that did f16
-                // MATH, and the softmax between the matmuls ran 82 %
-                // slower for it. Here only the bytes are half.
                 //
                 // Measured: cross-attn 0.064 -> 0.055 s (1.16x on the
                 // stage); pipeline 13/21, z = +1.1, ratio 1.003x —
@@ -1176,8 +1169,9 @@ impl Attention {
         // context — the microbenchmark of these same ops disagreed with the
         // stage total by 79 %, and when they disagree the stage wins.
         // Fused streaming kernel for the decode shape (one query row, many
-        // keys) — 2.37x the three ops below, 41/41, z=+6.4. Declines when the
-        // KV cache is f16, so the fallback stays live.
+        // keys) — 2.37x the three ops below, 41/41, z=+6.4. It reads an f32 or an
+        // f16 cache; it declines a query of several rows and a machine
+        // without AVX2, so the fallback stays live.
         if let Some(ctx) =
             super::profile::timed(&p.xa_qk, || super::flash_attn::attend(&q, &k, &v, false))?
         {
