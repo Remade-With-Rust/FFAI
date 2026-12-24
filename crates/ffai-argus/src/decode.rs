@@ -426,6 +426,9 @@ impl TextDecoder {
     /// One entry per token returned. The entry of a token that used up the
     /// budget holds no pass, and the cache then ends one position short of it.
     ///
+    /// The budget is `max_new_tokens`, or what the tower's positions leave room
+    /// for if that is less.
+    ///
     /// # Errors
     /// Propagates `candle` errors from the forward passes.
     pub fn generate_traced(
@@ -481,6 +484,11 @@ impl TextDecoder {
             t.prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
             t.prompt_tokens = prefill_len;
         }
+        // The tower holds so many positions, and the last token takes none: it is
+        // read off the pass before it. An answer that gets there ends, as one at
+        // its budget does.
+        let room = self.config.max_position_embeddings.saturating_sub(prefill_len) + 1;
+        let max_new_tokens = max_new_tokens.min(room);
         let mut out: Vec<u32> = Vec::with_capacity(max_new_tokens);
         for pos in prefill_len..prefill_len + max_new_tokens {
             let t_step = crate::clock::Instant::now();
@@ -683,6 +691,23 @@ mod tests {
         assert!(both.matches("no_such_tensor").count() >= 2, "{both}");
         let dec = TextDecoder::load_vb(vb, &config, &d).expect("load");
         assert_eq!(dec.fallback(), None);
+    }
+
+    #[test]
+    fn an_answer_that_fills_the_tower_ends_there() {
+        let d = Device::Cpu;
+        for cfg in [crate::text::tiny::CFG, crate::text::tiny::WIDE] {
+            let cfg = crate::text::Cfg { max_pos: 9, ..cfg };
+            let (vb, config) = crate::text::tiny::checkpoint_of(&cfg, 50);
+            let mut dec = TextDecoder::load_vb(vb, &config, &d).expect("load");
+            let x = dec.embed(&Tensor::new(&[3u32, 1, 4, 1, 5], &d).expect("ids")).expect("embed");
+            let mut trace = DecodeTrace::default();
+            // Five positions for the prompt and one for each token but the last.
+            let out = dec
+                .generate_traced(&x, 100, &[], &Decoding::Greedy, None, Some(&mut trace))
+                .expect("the text there is");
+            assert_eq!((out.len(), trace.passes), (5, 4));
+        }
     }
 
     #[test]
