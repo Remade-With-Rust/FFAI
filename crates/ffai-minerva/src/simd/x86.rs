@@ -2107,3 +2107,79 @@ pub(super) unsafe fn row_codes_avx2(
     }
     8 * n
 }
+
+// ---------------------------------------------------------------------------------------------
+// `libm::exp` (FreeBSD's), four at a time.
+
+/// [`super::sum_exp`]: `libm::exp`'s own operations in its own order, with its three ranges of
+/// the argument told apart by masks where it branches on the high word. Four values of which one
+/// is outside `-708.39..=-2^-28` (the largest logit itself, a NaN, an underflow) go to `libm`.
+/// `k ln2_hi` is exact, so it is fused with its subtraction; nothing else is.
+///
+/// # Safety
+/// AVX2 + FMA.
+#[target_feature(enable = "avx2,fma")]
+pub(super) unsafe fn sum_exp_avx2(l: &[f32], max: f64) -> f64 {
+    let set = |v: f64| _mm256_set1_pd(v);
+    // `libm`'s bounds on the high word of `|x|`, as values of `x`.
+    let at = |hi: u32| set(-f64::from_bits(u64::from(hi) << 32));
+    let (low, high) = (at(0x4086_232b), at(0x3e30_0001));
+    let (half_ln2, three_half_ln2) = (at(0x3fd6_2e43), at(0x3ff0_a2b2));
+    let (inv_ln2, half) = (set(std::f64::consts::LOG2_E), set(-0.5));
+    let ln2_hi = set(f64::from_bits(0x3fe6_2e42_fee0_0000));
+    let ln2_lo = set(f64::from_bits(0x3dea_39ef_3579_3c76));
+    let p = [
+        0x3e66_3769_72be_a4d0u64,
+        0xbebb_bd41_c5d2_6bf1,
+        0x3f11_566a_af25_de2c,
+        0xbf66_c16c_16be_bd93,
+        0x3fc5_5555_5555_553e,
+    ]
+    .map(|b| set(f64::from_bits(b)));
+    let (one, two, minus_one) = (set(1.0), set(2.0), set(-1.0));
+    // `1.5 * 2^52 + 1023`: `k` plus it holds `2^k`'s exponent field in its low bits.
+    let bias = set(6_755_399_441_056_767.0);
+    let maxv = set(max);
+    let mut z = 0.0;
+    let (fours, rest) = l.as_chunks::<4>();
+    for four in fours {
+        // SAFETY: `four` is 16 readable bytes.
+        let x = _mm256_sub_pd(
+            _mm256_cvtps_pd(unsafe { _mm_loadu_ps(four.as_ptr()) }),
+            maxv,
+        );
+        let inside = _mm256_and_pd(
+            _mm256_cmp_pd::<_CMP_GT_OQ>(x, low),
+            _mm256_cmp_pd::<_CMP_LE_OQ>(x, high),
+        );
+        if _mm256_movemask_pd(inside) != 0b1111 {
+            z = super::sum_exp_scalar(z, four, max);
+            continue;
+        }
+        // k: 0 down to `-ln2 / 2`, -1 down to `-3 ln2 / 2`, then rounded.
+        let near = _mm256_and_pd(_mm256_cmp_pd::<_CMP_LE_OQ>(x, half_ln2), minus_one);
+        let far = _mm256_round_pd::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(_mm256_add_pd(
+            _mm256_mul_pd(inv_ln2, x),
+            half,
+        ));
+        let is_far = _mm256_cmp_pd::<_CMP_LE_OQ>(x, three_half_ln2);
+        let k = _mm256_blendv_pd(near, far, is_far);
+        let hi = _mm256_fnmadd_pd(k, ln2_hi, x);
+        let lo = _mm256_mul_pd(k, ln2_lo);
+        let r = _mm256_sub_pd(hi, lo);
+        let xx = _mm256_mul_pd(r, r);
+        let mut c = p[0];
+        for &p in &p[1..] {
+            c = _mm256_add_pd(p, _mm256_mul_pd(xx, c));
+        }
+        let c = _mm256_sub_pd(r, _mm256_mul_pd(xx, c));
+        let q = _mm256_div_pd(_mm256_mul_pd(r, c), _mm256_sub_pd(two, c));
+        let y = _mm256_add_pd(one, _mm256_add_pd(_mm256_sub_pd(q, lo), hi));
+        let scale = _mm256_slli_epi64::<52>(_mm256_castpd_si256(_mm256_add_pd(k, bias)));
+        let mut e = [0f64; 4];
+        // SAFETY: `e` is 32 writable bytes.
+        unsafe { _mm256_storeu_pd(e.as_mut_ptr(), _mm256_mul_pd(y, _mm256_castsi256_pd(scale))) };
+        z = e.iter().fold(z, |z, &e| z + e);
+    }
+    super::sum_exp_scalar(z, rest, max)
+}

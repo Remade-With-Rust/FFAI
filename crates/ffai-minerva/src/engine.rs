@@ -1085,7 +1085,7 @@ pub fn argmax(logits: &[f32]) -> u32 {
 #[must_use]
 pub fn log_norm(logits: &[f32]) -> f64 {
     let max = f64::from(logits.iter().copied().fold(f32::NEG_INFINITY, f32::max));
-    let z: f64 = logits.iter().map(|&l| libm::exp(f64::from(l) - max)).sum();
+    let z = simd::sum_exp(Isa::from_env(), logits, max);
     max + libm::log(z)
 }
 
@@ -1233,10 +1233,7 @@ fn replace_root(v: &[f32], h: &mut [u32], id: u32) -> f32 {
 #[must_use]
 pub fn top_k(logits: &[f32], k: usize) -> Vec<(u32, f64)> {
     let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let z: f64 = logits
-        .iter()
-        .map(|&l| libm::exp(f64::from(l) - f64::from(max)))
-        .sum();
+    let z = simd::sum_exp(Isa::from_env(), logits, f64::from(max));
     top_ids(logits, k)
         .into_iter()
         .map(|i| {

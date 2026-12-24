@@ -13,6 +13,7 @@
 //! | [`rms_norm`] | [`num::rms_norm`] | bits |
 //! | [`softmax`] | [`num::softmax`] | bits |
 //! | [`f16_bytes_to_f32`], [`f32_to_f16`], [`round_f16_slice`] | `half` | bits (exhaustive) |
+//! | [`sum_exp`] (the logits' normaliser) | [`sum_exp_scalar`] (`libm::exp`) | bits |
 //! | [`row_codes`] (the head's `int8` copy) | [`row_codes_scalar`] | bits |
 //! | [`finish_tokens`] (prefill) | `rusty_ternary::kernel::finish` | bits |
 //! | [`finish_rows`], [`relu2_mul`], [`add_assign`], [`rope_neox`] | [`num`]'s elementwise fns | bits |
@@ -1027,6 +1028,25 @@ pub fn finish_rows(isa: Isa, sum: &[i32], act_scale: f32, weight_scale: f32, out
         Tier::Simd128 => unsafe { wasm::finish(sum, act_scale, weight_scale, out) },
         _ => num::finish_rows(sum, act_scale, weight_scale, out),
     }
+}
+
+/// `Σ exp(l - max)` over the logits in order, `exp` being [`libm::exp`] to the bit; `max` is their
+/// largest.
+#[must_use]
+pub fn sum_exp(isa: Isa, l: &[f32], max: f64) -> f64 {
+    census::add(Kernel::Elementwise, isa, l.len());
+    match isa.0 {
+        // SAFETY: tier detected (it includes FMA).
+        #[cfg(target_arch = "x86_64")]
+        Tier::Avx2 | Tier::Avx2Vnni => unsafe { x86::sum_exp_avx2(l, max) },
+        _ => sum_exp_scalar(0.0, l, max),
+    }
+}
+
+/// The oracle of [`sum_exp`], added to `z`.
+#[must_use]
+pub fn sum_exp_scalar(z: f64, l: &[f32], max: f64) -> f64 {
+    l.iter().fold(z, |z, &l| z + libm::exp(f64::from(l) - max))
 }
 
 /// The `int8` codes `q[i] = round(w[i] / s)` of a row, and in eight lanes (element `i` in lane

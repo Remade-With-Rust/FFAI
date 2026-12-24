@@ -834,3 +834,77 @@ fn row_codes_match_the_oracle() {
         }
     }
 }
+
+/// `x`'s exponential in every lane, alone: beside `e^-700` it is the whole sum.
+fn same_exp_in_every_lane(x: f32) {
+    for isa in simd_tiers() {
+        for lane in 0..4 {
+            let mut l = [-700f32; 4];
+            l[lane] = x;
+            let got = sum_exp(isa, &l, 0.0);
+            let want = sum_exp_scalar(0.0, &l, 0.0);
+            assert_eq!(got.to_bits(), want.to_bits(), "{} {x:e}", isa.name());
+        }
+    }
+}
+
+#[test]
+fn sum_exp_is_libms_to_the_bit() {
+    for b in (0..=720f32.to_bits()).step_by(4099) {
+        same_exp_in_every_lane(-f32::from_bits(b));
+    }
+    // Around each place where libm changes its way: 2^-28, ln2 / 2, 3 ln2 / 2, the underflow, and
+    // where k steps.
+    let ln2 = std::f32::consts::LN_2;
+    let steps = (1..1022).map(|k| (k as f32 + 0.5) * ln2);
+    for at in [2f32.powi(-28), 0.5 * ln2, 1.5 * ln2, 708.396_4, 745.133]
+        .into_iter()
+        .chain(steps)
+    {
+        for b in at.to_bits() - 8..=at.to_bits() + 8 {
+            same_exp_in_every_lane(-f32::from_bits(b));
+        }
+    }
+    // Logits: a difference has more bits than a float; every length, and the odd ones out.
+    let mut rng = Rng(53);
+    for n in 0..=67 {
+        for case in 0..6 {
+            let mut l: Vec<f32> = (0..n)
+                .map(|_| rng.f32([2.0, 30.0, 900.0][case % 3]))
+                .collect();
+            if case >= 3 && n > 0 {
+                l[rng.next() as usize % n] = f32::NEG_INFINITY;
+            }
+            let max = f64::from(l.iter().copied().fold(f32::NEG_INFINITY, f32::max));
+            let want = l
+                .iter()
+                .fold(0f64, |z, &v| z + libm::exp(f64::from(v) - max));
+            for isa in simd_tiers() {
+                let got = sum_exp(isa, &l, max);
+                assert!(
+                    got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
+                    "{} {n} case {case}: {got:e}, not {want:e}",
+                    isa.name()
+                );
+            }
+            if n > 0 {
+                l[n / 2] = f32::NAN;
+                for isa in simd_tiers() {
+                    assert!(sum_exp(isa, &l, max).is_nan());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "every f32 down to -720: minutes"]
+fn sum_exp_is_libms_to_the_bit_everywhere() {
+    for b in (0..=720f32.to_bits()).step_by(4) {
+        let l = [0, 1, 2, 3].map(|i| -f32::from_bits(b + i));
+        let want = sum_exp_scalar(0.0, &l, 0.0);
+        for isa in simd_tiers() {
+            assert_eq!(sum_exp(isa, &l, 0.0).to_bits(), want.to_bits(), "{l:?}");
+        }
+    }
+}
