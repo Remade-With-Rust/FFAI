@@ -1178,10 +1178,31 @@ pub(crate) fn top_k_ids(v: &[f32], k: usize) -> Vec<u32> {
     // Ids only rise from here, so an id whose value equals the root's never enters: the test is
     // the value alone, against the root's value held in a local.
     let mut root = v[h[0] as usize];
-    for (id, x) in (0..n).zip(v).skip(k) {
-        if x.total_cmp(&root).is_gt() {
-            root = replace_root(v, &mut h, id);
+    let mut offer = |root: &mut f32, id: u32, x: &f32| {
+        if x.total_cmp(root).is_gt() {
+            *root = replace_root(v, &mut h, id);
         }
+    };
+    // Most stretches hold nothing for the heap, so ask 32 values at once and branch once. The
+    // question is wider than the order (ties, both zeros and NaN answer yes), never narrower:
+    // a value below the root is below it in `total_cmp` too.
+    let (chunks, tail) = v[k..n as usize].as_chunks::<32>();
+    let mut id = u32::try_from(k).unwrap_or(u32::MAX);
+    for c in chunks {
+        #[allow(
+            clippy::neg_cmp_op_on_partial_ord,
+            reason = "NaN must answer yes: only a value surely below the root is passed over"
+        )]
+        let any = c.iter().fold(0, |a, &x| a | u32::from(!(x < root)));
+        if any != 0 {
+            for (i, x) in (id..).zip(c) {
+                offer(&mut root, i, x);
+            }
+        }
+        id += 32;
+    }
+    for (i, x) in (id..).zip(tail) {
+        offer(&mut root, i, x);
     }
     h.sort_unstable_by(ord);
     h
@@ -1409,6 +1430,20 @@ mod top_k_ids_tests {
         }
         let v = vec![1.0f32; 50];
         assert_eq!(top_k_ids(&v, 5), vec![0, 1, 2, 3, 4]);
+    }
+
+    /// The one value that enters the heap, at every place of a chunk and of the tail.
+    #[test]
+    fn a_lone_winner_is_found_wherever_it_lies() {
+        for at in 0..100 {
+            for (low, high) in [(-1.0f32, 2.0f32), (-0.0, 0.0), (1.0, f32::NAN)] {
+                let mut v = vec![low; 100];
+                v[at] = high;
+                for k in [1, 3] {
+                    assert_eq!(top_k_ids(&v, k), by_select(&v, k), "at {at} k {k} {high}");
+                }
+            }
+        }
     }
 
     /// Values an ordinary comparison gets wrong (NaN of both signs, both zeros, infinities) at
