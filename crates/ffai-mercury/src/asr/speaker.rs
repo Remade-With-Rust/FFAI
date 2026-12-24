@@ -180,6 +180,84 @@ fn im2col_rows(
 struct TdnnBlock {
     conv: Conv1d,
     norm: BatchNorm,
+    /// The numbers of `norm`, for [`relu_norm_rows`].
+    channels: Vec<ChannelNorm>,
+}
+
+/// One channel of a `BatchNorm` in evaluation: `(x - mean) / std * weight + bias`.
+#[derive(Clone, Copy)]
+struct ChannelNorm {
+    mean: f32,
+    /// `sqrt(var + eps)`.
+    std: f32,
+    weight: f32,
+    bias: f32,
+}
+
+impl ChannelNorm {
+    fn of(norm: &BatchNorm) -> CandleResult<Vec<Self>> {
+        let Some((weight, bias)) = norm.weight_and_bias() else {
+            ffai_core::candle::bail!("the network's batch norms are affine")
+        };
+        let mean = norm.running_mean().to_vec1::<f32>()?;
+        let std = (norm.running_var() + norm.eps())?
+            .sqrt()?
+            .to_vec1::<f32>()?;
+        let (weight, bias) = (weight.to_vec1::<f32>()?, bias.to_vec1::<f32>()?);
+        let scale = weight.into_iter().zip(bias);
+        Ok(mean
+            .into_iter()
+            .zip(std)
+            .zip(scale)
+            .map(|((mean, std), (weight, bias))| Self {
+                mean,
+                std,
+                weight,
+                bias,
+            })
+            .collect())
+    }
+}
+
+/// `ReLU`, then batch norm, over rows of one channel each, in one pass.
+///
+/// The framework makes five: the `ReLU` and one broadcast per step of the
+/// formula, each into a new tensor. The steps here are the same four rounded
+/// operations per element, in that order.
+fn relu_norm_rows(x: &[f32], channels: &[ChannelNorm], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the one feature the function asks for, probed above.
+        #[allow(unsafe_code)]
+        unsafe {
+            relu_norm_rows_avx2(x, channels, out);
+        }
+        return;
+    }
+    relu_norm_span(x, channels, out);
+}
+
+/// [`relu_norm_span`] in eight lanes: the same operations, the same bits.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn relu_norm_rows_avx2(x: &[f32], channels: &[ChannelNorm], out: &mut [f32]) {
+    relu_norm_span(x, channels, out);
+}
+
+/// The body for every architecture, laid out by the compiler in the lanes the
+/// caller's features give (four with NEON, wasm SIMD or SSE2).
+#[inline(always)]
+fn relu_norm_span(x: &[f32], channels: &[ChannelNorm], out: &mut [f32]) {
+    let t = x.len() / channels.len().max(1);
+    if t == 0 {
+        return;
+    }
+    let rows = x.chunks_exact(t).zip(out.chunks_exact_mut(t));
+    for ((x, out), n) in rows.zip(channels) {
+        for (o, &v) in out.iter_mut().zip(x) {
+            *o = (v.max(0.0) - n.mean) / n.std * n.weight + n.bias;
+        }
+    }
 }
 
 impl TdnnBlock {
@@ -207,9 +285,12 @@ impl TdnnBlock {
             vb.pp("conv").pp("conv"),
         )
         .map_err(|e| model_err("tdnn conv", e))?;
+        let norm = batch_norm_1d(out_ch, vb.pp("norm").pp("norm"))?;
+        let channels = ChannelNorm::of(&norm).map_err(|e| model_err("batch_norm", e))?;
         Ok(Self {
             conv,
-            norm: batch_norm_1d(out_ch, vb.pp("norm").pp("norm"))?,
+            norm,
+            channels,
         })
     }
 
@@ -219,7 +300,19 @@ impl TdnnBlock {
 
     /// `ReLU` and `BatchNorm`, for a caller that ran the convolution itself.
     fn finish(&self, y: &Tensor) -> CandleResult<Tensor> {
-        self.norm.forward_t(&y.relu()?, false)
+        let (batch, channels, _) = y.dims3()?;
+        if batch != 1
+            || channels != self.channels.len()
+            || y.dtype() != DType::F32
+            || !y.is_contiguous()
+            || !matches!(y.device(), Device::Cpu)
+        {
+            return self.norm.forward_t(&y.relu()?, false);
+        }
+        let out = crate::buf::with_f32(y, |x| {
+            crate::buf::filled_f32(x.len(), |out| relu_norm_rows(x, &self.channels, out))
+        })?;
+        Tensor::from_vec(out, y.shape(), y.device())
     }
 }
 
@@ -618,6 +711,41 @@ mod tests {
             let l_in = 100;
             let l_out = (l_in + 2 * pad - d * (k - 1) - 1) + 1;
             assert_eq!(l_out, l_in, "kernel {k} dilation {d} changed length");
+        }
+    }
+
+    /// `ReLU` and batch norm in one pass: the framework's bits, with every
+    /// constant of the norm at work, and with the plain loop.
+    #[test]
+    fn relu_norm_matches_the_five_ops() {
+        let dev = Device::Cpu;
+        for (c, t) in [(1usize, 1usize), (3, 7), (24, 8), (128, 151), (40, 33)] {
+            let random = |mean: f32, std: f32| Tensor::randn(mean, std, c, &dev).expect("random");
+            // `finish` does not read the convolution.
+            let unused = Tensor::zeros((c, 1, 1), DType::F32, &dev).expect("weight");
+            let var = random(0.0, 1.0).sqr().expect("variance");
+            let (weight, bias) = (random(1.0, 0.5), random(0.0, 1.0));
+            let norm =
+                BatchNorm::new(c, random(0.3, 0.4), var, weight, bias, 1e-5).expect("batch norm");
+            let block = TdnnBlock {
+                conv: Conv1d::new(unused, None, Conv1dConfig::default()),
+                channels: ChannelNorm::of(&norm).expect("constants"),
+                norm,
+            };
+            let y = Tensor::randn(0f32, 1.5, (1, c, t), &dev).expect("input");
+            let bits = |y: Tensor| -> Vec<u32> {
+                let y = y.flatten_all().and_then(|y| y.to_vec1::<f32>());
+                y.expect("values").into_iter().map(f32::to_bits).collect()
+            };
+            let got = bits(block.finish(&y).expect("one pass"));
+            let relu = y.relu().expect("relu");
+            let want = bits(block.norm.forward_t(&relu, false).expect("five ops"));
+            assert_eq!(got, want, "{c} channels, {t} frames");
+            let mut plain = vec![0f32; c * t];
+            let x: Vec<f32> = y.flatten_all().and_then(|y| y.to_vec1()).expect("values");
+            relu_norm_span(&x, &block.channels, &mut plain);
+            let plain: Vec<u32> = plain.into_iter().map(f32::to_bits).collect();
+            assert_eq!(plain, want);
         }
     }
 
