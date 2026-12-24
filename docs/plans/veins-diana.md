@@ -242,7 +242,7 @@ candidates rests on the old one.
 | v09b | V09 reductions | the row maximum of the softmax in lanes | detect -0.8 M | `row_max_avx2_matches_scalar` |
 | v03b | V03 per-call allocation | tracker lists allocated once at their bound | track -0.8 M | the tracker tests, the track anchors |
 | v15b | V15 control plane | matched tracks filtered out once, not once per match | track -0.3 M | the tracker tests, the track anchors |
-| v13b | V13 phantom work | three list copies a frame that nobody read again | track -0.2 M | the tracker tests, the track anchors |
+| v13b | V13 phantom work | three list copies a frame that nobody reads again (the first one only since v15b) | track -0.2 M | the tracker tests, the track anchors |
 | v12d | V12 zero hero | masked cross-class pairs get no overlap computed (v01c of the map) | track -0.4 M | `gate_on_demand_matches_the_full_gate_matrix` |
 | v07b | V07 frame economics | the match update inlined, its never-taken arm cold | track -0.05 M | the tracker tests, the track anchors |
 
@@ -262,14 +262,14 @@ The tracker has no scalar twin to compare with: v03b, v15b, v13b and v07b rest o
 | V04 | v04a, v11b | |
 | V05 | v05c, v05a | |
 | V06 | v06c, v07a | |
-| V07 | v07c, v07b | v07b is close to the 20,000 Ir floor in `track` |
+| V07 | v07c, v07b | v07c only for its memset share, see the review of round 2; v07b is close to the 20,000 Ir floor in `track` |
 | V08 | v08a, v08c, v08b | |
 | V09 | v09a, v09b | v09b is close to the 0.1 % floor |
 | V10 | v10a, v10b | |
 | V11 | v11a | **one**, see below |
 | V12 | v12c with v12a, v12d | |
 | V13 | v13a, v13b | |
-| V14 | v14a, v14c | |
+| V14 | v14a, v14c | v14c waits for a time measurement, see the review of round 2 |
 | V15 | v15c, v15b | |
 
 V11 has no second candidate worth a commit. Letterbox rows with real fractions still convert through the table, but no mode has such a frame (scale 1 and exact 3:1), so a
@@ -277,7 +277,7 @@ kernel there could not be counted. The other conversions are a few hundred per i
 
 ### Fixed after the wins
 
-Bug 1, the forbidden cost: it is now `2^20` and the solver's potentials are `f64`. `forbidden_pairs_do_not_spoil_the_rest_of_the_matching` compares small problems of up
+Bug 1, the forbidden cost: it became `2^20` (a mark since the review below) and the solver's potentials are `f64`. `forbidden_pairs_do_not_spoil_the_rest_of_the_matching` compares small problems of up
 to three classes with every possible matching. **This moves the anchors of `track` and `track04`** where classes mix, and costs the solver a conversion per cell. A
 second branch takes the fix back and keeps the test.
 
@@ -286,6 +286,38 @@ second branch takes the fix back and keeps the test.
 - Bug 2 (class filter after the limit) waits for a decision.
 - Bug 4 (depth without the latency pool): not visible in the output or in an instruction count of the serial path, and a test needs the depth weights. It wants the clock.
 - Bug 5 (weight caches never emptied): they are keyed by tensor, and an engine that goes away does not say which keys were its own. It needs an owner for the caches.
-- New: a cost of infinity. When a row can reach no free column the solver stops and still walks its path back, which takes the match from a row that had one. The
-  tracker never passes infinity; a caller of `assign` can.
 - Not built: v02c, v15a, v04b, v06a, v03a, v09c, v02d, v06d, v06e, v01d, v05b.
+
+## Review of round 2: rulings and repairs
+
+All seven findings hold. **Still nothing is counted, tested or timed.** The repairs type-check on x86_64 with tests and examples; `tests-r3`, `clippy-r3` and
+`clippy-all-r3` are queued at the tip.
+
+### Conditions on a credit (no code changed)
+
+- **v14c is not credited before it is timed.** The inverse now reads twelve planes for every eight tiles where the old form read four. At many model shapes the
+  planes lie a multiple of 4,096 bytes apart, so all of them share one L1 set. A simulation of a 32 KB 8-way L1 gives 2.2 to 2.5 times the misses there (6.0 to 13.0
+  per eight-lane output step at 32x56x80, 6.3 to 15.9 at 128x28x40), no difference with 48 KB 12-way, and slightly fewer at shapes that do not alias (64x28x40).
+  The instruction count sees none of this. Asked for: old inverse against new, at 32x56x80 and 64x48x80, on a core with an 8-way L1. If it loses, the forward half and
+  the direct interleave stay, and the inverse forms its column sums plane group by plane group into the small scratch, both output rows in one walk.
+- **v07c counts only for its memset calls.** The call per row, its slice checks and its `vzeroupper` came in with v08a; before that the split was a loop inside
+  `input_transform`. Taking them out again belongs to v08a. The memset calls for one or two pad cells are older. v07c is a win if the census edge from the split to
+  memset, in the count before it (`v14c`), passes 0.1 % of the mode and 20,000 Ir; otherwise V07 has v07b only.
+- **v13b, a wrong sentence in its commit message.** The first of the three copies was read: pass 1 indexed the old list while the copy was being shortened. It became
+  unnecessary through v15b, which moved the filter behind the loop. The other two were never needed. The change itself is right.
+- Pairs that stay two wins: v15b and v13b, v14a and v08c, v01b and v01a, v10a and v10b, v12a and v11a, v13a and v12d, v04a and v05a. v06c, v08a and v14c are three,
+  if v14c passes its timing.
+
+### Repairs
+
+| of | what changed | test |
+|---|---|---|
+| v11a | the byte reader's test builds its input from an inclusive range (`clippy::range_plus_one`; CI lints with `--all-targets`, which `clippy-r2` did not) | none, `clippy-all-r3` looks |
+| fixforbid | `FORBIDDEN` is infinity, a mark; any cost that is not finite means "never", and such a pair is never returned | `a_row_without_a_finite_cost_takes_nobodys_match`, `a_forbidden_pair_loses_to_an_ordinary_one_of_any_cost`, and `forbidden_pairs_do_not_spoil_the_rest_of_the_matching` with costs that are not finite and of six sizes |
+| v01a, also v08c, v14c, v07c | under `cfg(test)` memory from `uninit_f32` starts as NaN, so an element that a kernel forgets shows; the max-pool uses the same function | every bit-exact test of those kernels |
+
+The two faults of the solver had one cause, so they are one repair. The solver gives a forbidden pair the weight `2 k c` (`k` pairs in a matching, `c` the largest ordinary
+cost in size) instead of a fixed number. That is one more walk over the costs per solve, queued as `fixforbid-fix` to show its price; it is not a win and is not
+set against one. A replica of the solver in Python gave the best matching in 6,000 of 6,000 small problems with several classes, costs that are not finite and
+six cost ranges, and the same pairs as the `2^20` form in 1,500 of 1,500 problems like the tracker's, so the anchors of `track` and `track04` should be those of
+`fixforbid`. The old solver's wrong answers were also seen in a replica only, not in a failing Rust run.
