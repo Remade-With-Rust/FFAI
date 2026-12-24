@@ -165,6 +165,8 @@ struct Model {
     /// forcing every caller to own the engine mutably.
     decoder: Mutex<TextDecoder>,
     tokenizer: tokenizers::Tokenizer,
+    /// The text of every token, if this tokenizer's decoder allows a table.
+    pieces: Option<crate::pieces::Pieces>,
     /// Every id that ends a turn. `<end_of_utterance>` is the one that
     /// actually fires for this checkpoint; the config's `eos_token_id` is kept
     /// beside it because a checkpoint that disagreed with its own tokenizer
@@ -743,10 +745,10 @@ pub fn preprocess_for_probe(img: &ImageBuffer, split: bool) -> Result<crate::pre
 /// Factored out of `caption_traced` so `examples/ir_argus text` counts exactly
 /// the code a caption runs.
 fn detokenise(m: &Model, out: &[u32], stops: &[String]) -> Result<String> {
-    let decoded = m
-        .tokenizer
-        .decode(out, true)
-        .map_err(|e| Error::Model(format!("detokenize: {e}")))?;
+    let decoded = match m.pieces.as_ref().and_then(|p| p.text(out)) {
+        Some(text) => text,
+        None => m.tokenizer.decode(out, true).map_err(|e| Error::Model(format!("detokenize: {e}")))?,
+    };
     Ok(truncate_at_stop(&decoded, stops).trim().to_string())
 }
 
@@ -1133,6 +1135,7 @@ fn build(
         vision,
         turn: Turn::new(&tokenizer, layout, image_token_id)?,
         decoder: Mutex::new(decoder),
+        pieces: crate::pieces::Pieces::new(&tokenizer),
         tokenizer,
         stop_ids,
         max_positions,
@@ -1141,7 +1144,7 @@ fn build(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ffai_core::engine::Decoding;
 
@@ -1157,7 +1160,7 @@ mod tests {
     /// A tokenizer of the checkpoint's shape, small enough to read: digits
     /// split off, bytes, a few merges, and added tokens that neither strip nor
     /// normalise what is beside them.
-    fn mini_tokenizer() -> tokenizers::Tokenizer {
+    pub(crate) fn mini_tokenizer() -> tokenizers::Tokenizer {
         use serde_json::json;
         use tokenizers::pre_tokenizers::byte_level::ByteLevel;
         let mut alphabet: Vec<char> = ByteLevel::alphabet().into_iter().collect();

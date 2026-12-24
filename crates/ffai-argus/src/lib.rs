@@ -26,6 +26,7 @@ pub mod engine;
 mod kern;
 pub mod mm;
 pub mod par;
+mod pieces;
 pub mod preprocess;
 pub mod prompt;
 mod rows;
