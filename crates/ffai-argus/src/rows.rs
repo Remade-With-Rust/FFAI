@@ -144,11 +144,26 @@ impl Exp {
         // SAFETY: eight lanes from `8 - left` on, below 16.
         let lanes = unsafe { _mm256_castsi256_ps(_mm256_loadu_si256(LANES.as_ptr().add(8 - left).cast())) };
         let floor = _mm256_set1_ps(f32::NEG_INFINITY);
-        let mut top = floor;
-        for i in 0..whole {
-            // SAFETY: `8 * i + 8 <= live`.
-            top = unsafe { _mm256_max_ps(top, _mm256_loadu_ps(p.add(8 * i))) };
+        // Four maxima side by side: one would wait on itself at every vector.
+        let (mut top, mut b, mut c, mut d) = (floor, floor, floor, floor);
+        // SAFETY: vectors `[0, whole)`.
+        unsafe {
+            for i in 0..whole / 8 {
+                let at = p.add(64 * i);
+                top = _mm256_max_ps(top, _mm256_loadu_ps(at));
+                b = _mm256_max_ps(b, _mm256_loadu_ps(at.add(8)));
+                c = _mm256_max_ps(c, _mm256_loadu_ps(at.add(16)));
+                d = _mm256_max_ps(d, _mm256_loadu_ps(at.add(24)));
+                top = _mm256_max_ps(top, _mm256_loadu_ps(at.add(32)));
+                b = _mm256_max_ps(b, _mm256_loadu_ps(at.add(40)));
+                c = _mm256_max_ps(c, _mm256_loadu_ps(at.add(48)));
+                d = _mm256_max_ps(d, _mm256_loadu_ps(at.add(56)));
+            }
+            for i in whole / 8 * 8..whole {
+                top = _mm256_max_ps(top, _mm256_loadu_ps(p.add(8 * i)));
+            }
         }
+        top = _mm256_max_ps(_mm256_max_ps(top, b), _mm256_max_ps(c, d));
         if left > 0 {
             // SAFETY: the last vector of `row`.
             top = unsafe { _mm256_max_ps(top, _mm256_blendv_ps(floor, _mm256_loadu_ps(p.add(8 * whole)), lanes)) };
