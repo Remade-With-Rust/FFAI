@@ -280,13 +280,19 @@ pub fn matmul_heads(a: Operand, b: Operand) -> Result<Tensor> {
 /// A `Vec<f32>` of length `n` left UNINITIALISED, for a buffer the caller
 /// writes in full before reading. `f32` has no invalid bit patterns.
 ///
+/// In the unit tests every element starts as a NaN instead. An allocator likes
+/// to hand back the block just freed, and after a run of the scalar twin that
+/// block holds the right answer, which would hide an element a kernel forgot.
+///
 /// # Safety
 ///
 /// Every element must be written before it is read.
 #[allow(unsafe_code, clippy::uninit_vec)]
 pub unsafe fn uninit_f32(n: usize) -> Vec<f32> {
     let mut v: Vec<f32> = Vec::with_capacity(n);
-    // SAFETY: the caller's contract above.
+    #[cfg(test)]
+    v.resize(n, f32::from_bits(0x7fc0_dead));
+    // SAFETY: the capacity is `n`; the contents are the caller's contract above.
     unsafe {
         v.set_len(n);
     }
