@@ -27,6 +27,7 @@ pub mod mm;
 pub mod par;
 pub mod preprocess;
 pub mod prompt;
+mod rows;
 pub mod siglip;
 pub mod text;
 pub mod vision;

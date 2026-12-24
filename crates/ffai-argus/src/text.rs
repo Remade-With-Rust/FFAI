@@ -1318,14 +1318,14 @@ impl candle_core::CustomOp1 for SwiGluOut {
         {
             let spare = out.spare_capacity_mut();
             // SAFETY: exactly `n` contiguous `MaybeUninit<f32>`; each of the
-            // `rows` chunks of `inter` is fully written by `silu_mul_into`
+            // `rows` chunks of `inter` is fully written by `silu_mul`
             // before `set_len`.
             #[allow(unsafe_code)]
             let dst: &mut [f32] =
                 unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<f32>(), n) };
             let row = |(o, r): (&mut [f32], &[f32])| {
                 let (g, u) = r.split_at(inter);
-                ffai_core::fastmath::silu_mul_into(o, g, u);
+                crate::rows::silu_mul(o, g, u);
             };
             // Serial when already on a pool thread: a nested rayon region inside a
         // tile worker costs more than the work.
