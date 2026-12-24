@@ -229,3 +229,38 @@ Thin otherwise: the model code is a handful of large functions called tens of ti
   `suppress.rs:1149` (`join_fluency`'s text sits on `is_cjk`), the `mobiledet_input` text on `DET_MAX_SHORT`.
 - Citations of files that do not exist: `mobiledet.rs:40`, `craft.rs:18` and the head of `crnn.rs` name oracle tests now
   in `tests/oracles.rs`; `conv3x3.rs:211` and `:410` cite the wasm plan under `docs/plans`, now in `docs/finished`.
+
+## Round 1: built, queued, not counted
+
+One commit each, in this order, on top of the instrument. Every row type-checks (library, tests and examples on
+x86-64; the library up to v11a on aarch64). **Nothing here has been counted, and none of the new tests had been run
+when this was written.**
+
+| vein | label | what | status |
+|---|---|---|---|
+| V08 | v08a | stride-2 depthwise rows take a vector kernel (de-interleaving loads) | queued, not counted |
+| V02 | v02a | the transposed convolutions' weight matrix laid out at load, and the interleave of their output written directly (v04d folded in) | queued, not counted |
+| V15 | v15a | a blob's hull is built from its row ends instead of every pixel; the skew estimate shares them | queued, not counted |
+| V04 | v04a | the `u8` bilinear resize finds each column's samples once | queued, not counted |
+| V02 | v02f | im2col and output copies by row for CRAFT's odd-shaped convolutions and the CRNN's last (`FFAI_IM2COL=0` restores candle) | queued, not counted |
+| V09 | v09e | max pooling by whole rows, in CRAFT and the CRNN | queued, not counted |
+| V14 | v14a | the white-corridor test reads its box by row, not by column | queued, not counted |
+| V06 | v06a | a framed mask, so the flood fill needs no range tests, and neighbours are read a word at a time | queued, not counted |
+| V05 | v05c | the neck's upsample and add in one pass | queued, not counted |
+| V13 | v13a | the unused median width is no longer sorted for | queued, not counted |
+| V12 | v12a | the search for the next blob skips 32 blank cells at a time | queued, not counted |
+| V01 | v01a | both epilogues write into uninitialised buffers | queued, not counted |
+| V11 | v11a | a resize widens each source row once, in lanes, and keeps the row it will need again | queued, not counted |
+| V07 | v07a | the bounding box of a one-box line is the box | queued, not counted |
+| V03 | v03a | the SVTR graph is resolved once per model, not once per crop | queued, not counted |
+| V10 | v10a | the SVTR head's softmax is one in-place pass per row. **Float-close**: `examples/svtr_oracle.rs`, 8.857e-5 of a 1e-4 bar when last recorded, must be run on this commit. Last in the chain because it is the only one that moves bits | queued, not counted |
+
+Every vein has one candidate in this round, V02 has two.
+
+Left out on review: v01d, v02e, v10d, v12d, v13d. v04d is part of v02a. v13b is a fix below, not a win.
+
+Fixes after the wins, each its own commit: `to_gray_f32` takes its pixel count in 64 bits and refuses a buffer shorter
+than the size claims; the content class is measured only for the PARSeq arm; the CRNN's clocks run only when profiling;
+`force_scalar` exists only where it is called; the misplaced and stale comments and the four dead citations listed
+above. Still open: `conv3x3`'s scalar tail multiplies then adds while its tiles fuse. Fixing it moves output bits, so
+it belongs with v14d and its oracles.
