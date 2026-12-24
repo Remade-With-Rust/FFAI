@@ -1149,7 +1149,7 @@ impl Attention {
                 super::adaptive::attention_kv_dtype(k.dim(1)?, k.dim(3)?, k.dim(2)?, k.device())
             };
             let (k, v) = if kv_dtype == DType::F16 {
-                (k.to_dtype(DType::F16)?, v.to_dtype(DType::F16)?)
+                (super::f16_gemv::to_f16(&k)?, super::f16_gemv::to_f16(&v)?)
             } else {
                 (k, v)
             };
@@ -1982,7 +1982,9 @@ mod flat_kv_tests {
 
     #[test]
     fn gelu_span_matches_scalar() {
-        let mut x: Vec<f32> = (0..20_003).map(|i| (i as f32 - 10_000.0) * 1.1e-3).collect();
+        let mut x: Vec<f32> = (0..20_003)
+            .map(|i| (i as f32 - 10_000.0) * 1.1e-3)
+            .collect();
         x.extend([0.0, -0.0, 1e-42, 80.0, -80.0, 1e20, -1e20, f32::NAN]);
         assert_ne!(x.len() % 8, 0, "the length must leave a tail");
         let mut fast = vec![0f32; x.len()];
