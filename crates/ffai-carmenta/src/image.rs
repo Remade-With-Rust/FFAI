@@ -42,19 +42,19 @@ pub fn checked_pixels(img: &ImageBuffer) -> Result<usize> {
 pub fn to_gray_f32(img: &ImageBuffer) -> Result<Vec<f32>> {
     let data = &img.data;
     let n = checked_pixels(img)?;
+    // Whole pixels, not three indices per pixel: `chunks_exact` with the
+    // format's own size leaves nothing to compare against the buffer's length.
     Ok(match img.format {
         PixelFormat::Gray8 => data.iter().map(|&p| f32::from(p)).collect(),
-        PixelFormat::Rgb8 => (0..n)
-            .map(|i| {
-                0.299 * f32::from(data[3 * i]) + 0.587 * f32::from(data[3 * i + 1]) + 0.114 * f32::from(data[3 * i + 2])
-            })
-            .collect(),
-        PixelFormat::Rgba8 => (0..n)
-            .map(|i| {
-                0.299 * f32::from(data[4 * i]) + 0.587 * f32::from(data[4 * i + 1]) + 0.114 * f32::from(data[4 * i + 2])
-            })
-            .collect(),
+        PixelFormat::Rgb8 => data[..3 * n].chunks_exact(3).map(|p| luma(p[0], p[1], p[2])).collect(),
+        PixelFormat::Rgba8 => data[..4 * n].chunks_exact(4).map(|p| luma(p[0], p[1], p[2])).collect(),
     })
+}
+
+/// ITU-R 601 luma of one pixel, 0..255.
+#[inline(always)]
+pub(crate) fn luma(r: u8, g: u8, b: u8) -> f32 {
+    0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b)
 }
 
 /// Bilinear resize of a single-channel plane, `align_corners=false` semantics
@@ -971,6 +971,25 @@ mod tests {
 
     /// A size the buffer does not back is an error in every format, also when
     /// the number of pixels does not fit 32 bits (this one wraps to zero).
+    #[test]
+    fn gray_matches_the_indexed_loop() {
+        let (w, h) = (13u32, 7u32);
+        let n = (w * h) as usize;
+        for (format, bpp) in [(PixelFormat::Rgb8, 3), (PixelFormat::Rgba8, 4)] {
+            // One spare byte: a longer buffer than the size claims is legal.
+            let data: Vec<u8> = (0..n * bpp + 1).map(|i| (i * 167 + i / 5) as u8).collect();
+            let img = ImageBuffer { width: w, height: h, format, data: data.clone() };
+            let got = to_gray_f32(&img).unwrap();
+            assert_eq!(got.len(), n);
+            for (i, g) in got.iter().enumerate() {
+                let want = 0.299 * f32::from(data[bpp * i])
+                    + 0.587 * f32::from(data[bpp * i + 1])
+                    + 0.114 * f32::from(data[bpp * i + 2]);
+                assert_eq!(g.to_bits(), want.to_bits(), "{format:?} pixel {i}");
+            }
+        }
+    }
+
     #[test]
     fn gray_refuses_a_size_the_buffer_does_not_back() {
         for format in [PixelFormat::Gray8, PixelFormat::Rgb8, PixelFormat::Rgba8] {
