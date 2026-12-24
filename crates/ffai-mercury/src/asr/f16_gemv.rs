@@ -236,26 +236,17 @@ impl CustomOp1 for F16GemvOp {
         }
         let (d, o) = (self.in_dim, self.out_dim);
         let x = &xf[l.start_offset()..l.start_offset() + d];
+        let bias = self.bias.as_ref().map(|b| b.as_slice());
+        if let Some(b) = bias
+            && b.len() != o
+        {
+            ffai_core::candle::bail!("f16-gemv: bias has {} rows, weight {o}", b.len());
+        }
         let mut out = vec![0f32; o];
-        match &self.bias {
-            None => {
-                for (i, slot) in out.iter_mut().enumerate() {
-                    // SAFETY: avx2+fma+f16c - the op is only constructed when `have_f16c()` passes
-                    // (see the guard above), so this call cannot be reached on a CPU without them.
-                    // Pointer bounds: `w` holds out_dim*in_dim f16 weights and `i < out_dim`, so
-                    // `w.add(i*d)` addresses a full `d`-element row inside the allocation.
-                    *slot = unsafe { dot_f16(self.w.as_ptr().add(i * d), x, d) };
-                }
-            }
-            Some(b) => {
-                if b.len() != o {
-                    ffai_core::candle::bail!("f16-gemv: bias has {} rows, weight {o}", b.len());
-                }
-                for (i, (slot, &bias)) in out.iter_mut().zip(b.iter()).enumerate() {
-                    // SAFETY: as above.
-                    *slot = unsafe { dot_f16(self.w.as_ptr().add(i * d), x, d) } + bias;
-                }
-            }
+        // SAFETY: avx2+fma+f16c - the op is only constructed when `have_f16c()` passes
+        // (see the guard above), so this call cannot be reached on a CPU without them.
+        unsafe {
+            rows_f16(&self.w, x, bias, &mut out);
         }
         let shape = match &self.dims {
             Some(dims) => Shape::from_dims(dims),
@@ -265,15 +256,41 @@ impl CustomOp1 for F16GemvOp {
     }
 }
 
+/// Every row of the product, bias added as it lands.
+///
+/// The loop over the rows lives in here, with the features of the kernel, so
+/// that the kernel is part of it and not a call (and a `vzeroupper`) per row.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+fn rows_f16(w: &[u16], x: &[f32], bias: Option<&[f32]>, out: &mut [f32]) {
+    let d = x.len();
+    let rows = w.chunks_exact(d).zip(out);
+    match bias {
+        None => {
+            for (row, slot) in rows {
+                // SAFETY: `row` holds `d` weights; the features are this
+                // function's own.
+                *slot = unsafe { dot_f16(row.as_ptr(), x, d) };
+            }
+        }
+        Some(bias) => {
+            for ((row, slot), &b) in rows.zip(bias) {
+                // SAFETY: as above.
+                *slot = unsafe { dot_f16(row.as_ptr(), x, d) } + b;
+            }
+        }
+    }
+}
+
 /// Widen f16 weights to f32 as they stream and accumulate in f32.
 ///
 /// Two accumulator chains so the dependent adds overlap; the horizontal
 /// reduction happens once per output row, amortized over `d` contractions.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
 // SAFETY: caller must ensure avx2+fma+f16c, and that `w` points at `d` readable
-// f16 values. The only call site is guarded by `have_f16c()` and slices a
-// single weight row.
+// f16 values. `rows_f16` slices a single weight row for each call.
 unsafe fn dot_f16(w: *const u16, x: &[f32], d: usize) -> f32 {
     unsafe {
         let mut acc0 = _mm256_setzero_ps();
@@ -305,7 +322,7 @@ unsafe fn dot_f16(w: *const u16, x: &[f32], d: usize) -> f32 {
 // x86 kernel it stands in for, and its body is `unreachable!` - the runtime
 // feature check that guards every call site can never pass on this target,
 // so there is no reachable code here to be unsound.
-unsafe fn dot_f16(_w: *const u16, _x: &[f32], _d: usize) -> f32 {
+unsafe fn rows_f16(_w: &[u16], _x: &[f32], _bias: Option<&[f32]>, _out: &mut [f32]) {
     unreachable!("guarded by have_f16c()")
 }
 
@@ -337,6 +354,48 @@ mod tests {
         // f16 has ~11 bits of mantissa; over a 384-term sum this is the
         // expected band.
         assert!(err < 5e-3, "relative error {err:e} exceeds f16's band");
+        Ok(())
+    }
+
+    /// The kernel written out: two chains of eight fused sums each, added up
+    /// pairwise at the end, then the bias. Lengths with and without the odd
+    /// block of eight.
+    #[test]
+    fn rows_match_scalar_bitwise() -> CandleResult<()> {
+        let dev = Device::Cpu;
+        for in_dim in [8usize, 16, 24, 384] {
+            let out_dim = 13usize;
+            let w = Tensor::randn(0f32, 1., (out_dim, in_dim), &dev)?;
+            let x = Tensor::randn(0f32, 1., (1, in_dim), &dev)?;
+            let bias: Vec<f32> = (0..out_dim).map(|i| (i as f32 * 0.7).sin()).collect();
+            let Some(k) = F16Gemv::new(&w)? else {
+                return Ok(());
+            };
+            let (xv, bias) = (
+                x.flatten_all()?.to_vec1::<f32>()?,
+                std::sync::Arc::new(bias),
+            );
+            let plain: Vec<f32> = k.forward(&x)?.flatten_all()?.to_vec1()?;
+            let fused: Vec<f32> = k
+                .forward_fused(&x, Some(&bias), &[1, 1, in_dim])?
+                .flatten_all()?
+                .to_vec1()?;
+            for i in 0..out_dim {
+                let row = &k.w[i * in_dim..(i + 1) * in_dim];
+                let mut acc = [[0f32; 8]; 2];
+                for (at, (&w, &x)) in row.iter().zip(&xv).enumerate() {
+                    // The last block of eight alone goes to the first chain.
+                    let chain = at / 8 % 2;
+                    let sum = &mut acc[chain][at % 8];
+                    *sum = half::f16::from_bits(w).to_f32().mul_add(x, *sum);
+                }
+                let eight: [f32; 8] = std::array::from_fn(|l| acc[0][l] + acc[1][l]);
+                let four: [f32; 4] = std::array::from_fn(|l| eight[l] + eight[l + 4]);
+                let want = (four[0] + four[2]) + (four[1] + four[3]);
+                assert_eq!(plain[i].to_bits(), want.to_bits(), "{in_dim} row {i}");
+                assert_eq!(fused[i].to_bits(), (want + bias[i]).to_bits());
+            }
+        }
         Ok(())
     }
 
