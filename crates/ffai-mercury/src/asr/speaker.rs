@@ -432,6 +432,15 @@ impl AttentiveStatsPooling {
     }
 
     fn forward(&self, x: &Tensor) -> CandleResult<Tensor> {
+        self.pool(x, Self::with_context)
+    }
+
+    /// The pooling, over whichever form of the context convolution is given.
+    fn pool(
+        &self,
+        x: &Tensor,
+        context: fn(&Self, &Tensor, &Tensor, &Tensor) -> CandleResult<Tensor>,
+    ) -> CandleResult<Tensor> {
         let eps = 1e-12f64;
 
         let mean = x.mean_keepdim(2)?;
@@ -439,7 +448,7 @@ impl AttentiveStatsPooling {
         let std = (var + eps)?.sqrt()?;
 
         // Global context: every frame sees the utterance-level statistics.
-        let ctx = self.with_context(x, &mean, &std)?;
+        let ctx = context(self, x, &mean, &std)?;
         let attn = conv1d_rows(
             &self.conv,
             &ffai_core::fastops::tanh(&self.tdnn.finish(&ctx)?)?,
@@ -647,9 +656,16 @@ mod tests {
                     t.flatten_all().expect("flat").to_vec1().expect("vec")
                 };
                 let (got, want) = (flat(got), flat(want));
-                // The products and their order are the same; how the product
-                // blocks its tiles is the library's business, so this allows
-                // rounding and the embedding hash checks the bits.
+                // The same products in the same order are the same bits. Only
+                // outputs of 256 elements or fewer reach a path of the matrix
+                // product that depends on the orientation.
+                if c_out * t > 256 {
+                    let same = |(a, b): (&f32, &f32)| a.to_bits() == b.to_bits();
+                    assert!(
+                        got.iter().zip(&want).all(same),
+                        "{c_in} -> {c_out} k{k} d{dil} p{pad} t{t}: not the same bits"
+                    );
+                }
                 let worst = got
                     .iter()
                     .zip(&want)
@@ -689,6 +705,37 @@ mod tests {
                 worst <= 2e-5 * scale,
                 "t {t}: off by {worst:e} of {scale:e}"
             );
+        }
+    }
+
+    /// What the split does to the pooled vector, through the attention's norm,
+    /// tanh, second convolution, softmax and the weighted statistics. After the
+    /// pooling come only a batch norm and one product, both linear.
+    #[test]
+    fn pooling_is_the_same_vector_with_either_context() {
+        let dev = Device::Cpu;
+        let (c, att) = (3072usize, 128usize);
+        let vb = VarBuilder::from_varmap(&VarMap::new(), DType::F32, &dev);
+        let asp = AttentiveStatsPooling::load(c, att, vb).expect("loads");
+        for t in [9usize, 151] {
+            let x = Tensor::randn(0.2f32, 1.0, (1, c, t), &dev).expect("x");
+            let flat = |t: Tensor| -> Vec<f64> {
+                let v: Vec<f32> = t.flatten_all().expect("flat").to_vec1().expect("vec");
+                v.into_iter().map(f64::from).collect()
+            };
+            let got = flat(asp.forward(&x).expect("split"));
+            let want = flat(
+                asp.pool(&x, AttentiveStatsPooling::with_context_by_cat)
+                    .expect("cat"),
+            );
+            assert_eq!(got.len(), 2 * c);
+            let dot = |a: &[f64], b: &[f64]| -> f64 { a.iter().zip(b).map(|(a, b)| a * b).sum() };
+            let apart: Vec<f64> = got.iter().zip(&want).map(|(a, b)| a - b).collect();
+            let off = (dot(&apart, &apart) / dot(&want, &want)).sqrt();
+            assert!(off < 1e-5, "t {t}: {off:e} of the vector's length apart");
+            // The clustering compares embeddings by cosine distance.
+            let cos = dot(&got, &want) / (dot(&got, &got) * dot(&want, &want)).sqrt();
+            assert!(1.0 - cos < 1e-9, "t {t}: cosine {cos}");
         }
     }
 
