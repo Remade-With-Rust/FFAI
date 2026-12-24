@@ -15,7 +15,7 @@
 
 use candle_core::{Result, Tensor};
 use candle_nn::rnn::{lstm, Direction, LSTMConfig, LSTM, RNN};
-use candle_nn::{batch_norm, conv2d, linear, BatchNorm, Conv2d, Conv2dConfig, Linear, Module, ModuleT, VarBuilder};
+use candle_nn::{batch_norm, conv2d, linear, BatchNorm, Conv2d, Conv2dConfig, Linear, ModuleT, VarBuilder};
 
 /// Index i in CTC output = charset[i-1]; index 0 is the CTC blank.
 ///
@@ -228,7 +228,7 @@ impl Crnn {
             .forward_t(&crate::conv3x3::apply(&x, &self.convs[5])?, false)?
             .relu()?
             .max_pool2d_with_stride((2, 1), (2, 1))?;
-        let x = self.convs[6].forward(&x)?.relu()?; // (1, 256, H', W')
+        let x = crate::columns::apply(&x, &self.convs[6])?.relu()?; // (1, 256, H', W')
 
         // AdaptiveAvgPool2d((None, 1)) after permute(0,3,1,2) == mean over
         // the height axis, sequence along width: (1, C, H, W) -> (1, W, C).

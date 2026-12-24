@@ -47,10 +47,11 @@ fn relu(x: &Tensor) -> Result<Tensor> {
     x.relu()
 }
 
-/// Route a detector convolution through our kernel or candle's.
+/// Route a detector convolution through candle's matmul (with [`crate::columns`]
+/// doing the copies around it) or our direct 3x3 kernel.
 ///
-/// **Off by default, and the default is the measured answer.** CRAFT is
-/// VGG16-BN, so every 3x3 here matches `crate::conv3x3`'s preconditions
+/// **The direct kernel is off by default, and the default is the measured
+/// answer.** CRAFT is VGG16-BN, so every 3x3 here matches `crate::conv3x3`'s preconditions
 /// exactly, and that kernel measured 1.65x candle on the CRNN (§8.101) — which
 /// makes wiring it into the detector look free, and is why it is worth writing
 /// down that it is not. Measured here, interleaved, min-of-rounds: the kernel
@@ -70,7 +71,7 @@ fn det_conv(x: &Tensor, conv: &Conv2d) -> Result<Tensor> {
     if std::env::var("FFAI_CONV3X3_DET").as_deref() == Ok("1") {
         crate::conv3x3::apply(x, conv)
     } else {
-        conv.forward(x)
+        crate::columns::apply(x, conv)
     }
 }
 
@@ -187,7 +188,7 @@ impl Craft {
         // straight to pooling in the original too — values may be negative,
         // so pad with the tensor's own replicated edge instead of zeros).
         let x = pad_same_2d(&relu5_3)?.max_pool2d_with_stride(3, 1)?;
-        let x = self.conv6.forward(&x)?;
+        let x = crate::columns::apply(&x, &self.conv6)?;
         let fc7 = self.conv7.forward(&x)?;
 
         // ---- decoder ----
