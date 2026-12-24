@@ -304,7 +304,7 @@ fn build_fixed_taps(src: usize, dst: usize) -> FixedTaps {
 
         // A window cut off at an edge is like no other.
         let whole = lo >= 0.0 && hi as usize <= src;
-        let mut repeat = seen.get_mut(xx % period).filter(|_| whole);
+        let repeat = seen.get_mut(xx % period).filter(|_| whole);
         if let Some(Some((at, row))) = repeat.as_deref() {
             wins.push(Win {
                 start: xmin,
@@ -329,7 +329,7 @@ fn build_fixed_taps(src: usize, dst: usize) -> FixedTaps {
         }
         let at = k.len();
         k.extend(w.iter().map(|&v| quantise(v)));
-        if let Some(slot) = repeat.as_deref_mut() {
+        if let Some(slot) = repeat {
             *slot = Some((at, rows));
         }
         wins.push(Win {

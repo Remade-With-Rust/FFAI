@@ -357,8 +357,11 @@ impl Kv {
     }
 }
 
+/// Floats still to be written.
+type Room<'a> = &'a mut [MaybeUninit<f32>];
+
 /// `len` floats to be written, from a cache line on.
-fn room(buf: &mut Vec<f32>, len: usize) -> &mut [MaybeUninit<f32>] {
+fn room(buf: &mut Vec<f32>, len: usize) -> Room<'_> {
     buf.reserve(len + 16);
     let spare = buf.spare_capacity_mut();
     let from = spare.as_ptr().align_offset(64).min(16);
@@ -480,7 +483,7 @@ pub fn attend_all(x: &[f32], bias: &[f32], seq: usize, heads: usize, hd: usize) 
     let (mut keys_buf, mut values_buf) = (Vec::new(), Vec::new());
     for (x, out) in x.chunks_exact(seq * wide).zip(out.spare_capacity_mut()[..len].chunks_exact_mut(seq * hidden)) {
         let (all_keys, all_values) = (room(&mut keys_buf, heads * keys * hd), room(&mut values_buf, heads * seq * hd));
-        let pack = |(h, (k, v)): (usize, (&mut [MaybeUninit<f32>], &mut [MaybeUninit<f32>]))| {
+        let pack = |(h, (k, v)): (usize, (Room<'_>, Room<'_>))| {
             let (ka, va) = (hidden + h * hd, 2 * hidden + h * hd);
             // SAFETY: the features are there (asserted).
             #[allow(unsafe_code)]
