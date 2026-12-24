@@ -241,7 +241,7 @@ impl Crnn {
 
         // AdaptiveAvgPool2d((None, 1)) after permute(0,3,1,2) == mean over
         // the height axis, sequence along width: (1, C, H, W) -> (1, W, C).
-        x.mean(2)?.transpose(1, 2)?.contiguous()
+        crate::mean::mean_height(&x)?.squeeze(2)?.transpose(1, 2)?.contiguous()
     }
 }
 

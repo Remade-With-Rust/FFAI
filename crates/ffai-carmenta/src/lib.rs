@@ -65,6 +65,7 @@ pub mod suppress;
 pub mod svtr;
 mod best;
 mod columns;
+mod mean;
 mod pool;
 mod uninit;
 pub mod words;

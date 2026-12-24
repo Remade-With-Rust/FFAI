@@ -695,7 +695,7 @@ impl Svtr {
                     };
                 }
                 Step::Se(reduce, expand) => {
-                    let s = x.mean_keepdim(2)?.mean_keepdim(3)?;
+                    let s = crate::mean::mean_height(&x)?.mean_keepdim(3)?;
                     let s = Self::conv(&s, reduce)?.relu()?;
                     let s = Self::conv(&s, expand)?;
                     x = x.broadcast_mul(&hardsigmoid(&s)?)?;
