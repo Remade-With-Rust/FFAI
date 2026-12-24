@@ -107,17 +107,32 @@ fn ternary_gemv_matches_the_oracle() {
             }
         }
     }
-    // The extremes, every weight +1 and -1: the sums that would wrap a 16-bit accumulator.
-    for t in [1i8, -1] {
-        let cols = 6912;
-        let packed = pack(&vec![t; cols], 1, cols, 1.0).unwrap();
-        for v in [-128i8, 127] {
-            let a = vec![v; cols];
-            for isa in simd_tiers() {
-                let mut y = [0i32];
-                ternary_gemv(isa, &packed[..cols / 4], &a, act_sum(&a), &mut y);
-                assert_eq!(y[0], i32::from(t) * i32::from(v) * 6912, "{}", isa.name());
+    // The extremes, every weight +1 and -1: the sums that would wrap a 16-bit accumulator. At
+    // every block count up to two of the longest batches, so each batch and each tail is met.
+    for blocks in (1..=33).chain([54]) {
+        let cols = 128 * blocks;
+        for t in [1i8, -1] {
+            let packed = pack(&vec![t; cols], 1, cols, 1.0).unwrap();
+            for v in [-128i8, 127] {
+                let a = vec![v; cols];
+                let want = i32::from(t) * i32::from(v) * i32::try_from(cols).unwrap();
+                for isa in simd_tiers() {
+                    let mut y = [0i32];
+                    ternary_gemv(isa, &packed[..cols / 4], &a, act_sum(&a), &mut y);
+                    assert_eq!(y[0], want, "{} {blocks} blocks", isa.name());
+                }
             }
+        }
+        // Random codes and activations at the same block counts.
+        let trits: Vec<i8> = (0..2 * cols).map(|_| (rng.next() % 3) as i8 - 1).collect();
+        let packed = pack(&trits, 2, cols, 1.0).unwrap();
+        let a: Vec<i8> = (0..cols).map(|_| (rng.next() % 256) as i8).collect();
+        let mut want = [0i32; 2];
+        rusty_ternary::kernel::gemv_codes(&packed[..cols / 2], cols, &a, &mut want).unwrap();
+        for isa in simd_tiers() {
+            let mut y = [0i32; 2];
+            ternary_gemv(isa, &packed[..cols / 2], &a, act_sum(&a), &mut y);
+            assert_eq!(y, want, "{} {blocks} blocks, random", isa.name());
         }
     }
 }

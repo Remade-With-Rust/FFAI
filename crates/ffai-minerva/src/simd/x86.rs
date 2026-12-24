@@ -172,8 +172,9 @@ fn exp8(v: __m256) -> __m256 {
 
 // ---------------------------------------------------------------------------------------------
 // I2_S GEMV: codes 0/1/2 times int8 activations by `pmaddubsw` (a pair is at most 2·2·128 =
-// 512, or 768 for an invalid code 3; eight pairs per 16-bit lane per block stay under 6,144),
-// widened to i32 by `pmaddwd` once a block, then `Σ code·a − Σ a = Σ trit·a`.
+// 512, or 768 for an invalid code 3; four pairs per 16-bit lane per block stay under 3,072),
+// widened to i32 by `pmaddwd` (once a block in the SSSE3 twin, once a batch of blocks in the AVX2
+// one), then `Σ code·a − Σ a = Σ trit·a`.
 
 /// # Safety
 /// SSSE3; `codes.len() == y.len() * a.len() / 4`, `a.len() % 128 == 0`.
@@ -219,45 +220,60 @@ pub(super) unsafe fn gemv_ssse3(codes: &[u8], a: &[i8], a_sum: i32, y: &mut [i32
     }
 }
 
+/// Blocks [`gemv_avx2`] sums in i16 before widening: three trips of four. With codes <= 2 (code 3
+/// is refused at load) a block adds at most 4 x 512 = 2,048 to a lane, and 12 x 2,048 < 32,767.
+const GEMV_BATCH: usize = 12;
+
+/// Four blocks a trip: the loop's own step is a sixth of a one-block trip's instructions, and
+/// with i16 sums alone (one widening a batch, still one block a trip) the compiler spent what the
+/// widening saved on the second loop.
+///
 /// # Safety
-/// AVX2; `codes.len() == y.len() * a.len() / 4`, `a.len() % 128 == 0`.
+/// AVX2; `codes.len() == y.len() * a.len() / 4`, `a.len() % 128 == 0`, every code <= 2.
 #[target_feature(enable = "avx2")]
 pub(super) unsafe fn gemv_avx2(codes: &[u8], a: &[i8], a_sum: i32, y: &mut [i32]) {
     let cols = a.len();
     let rpc = cols / 4;
+    let blocks = cols / 128;
     let mask = _mm256_set1_epi8(3);
     let ones = _mm256_set1_epi16(1);
     for (r, out) in y.iter_mut().enumerate() {
-        // SAFETY: as `gemv_ssse3`: every read is inside row `r` and the activations.
+        // SAFETY: as `gemv_ssse3`: every read is inside row `r` and the activations (`block!`
+        // takes blocks below `blocks` only).
         unsafe {
             let row = codes.as_ptr().add(r * rpc);
+            macro_rules! block {
+                ($s:ident, $b:expr) => {
+                    let b = $b;
+                    let c = _mm256_loadu_si256(row.add(b * 32).cast());
+                    let ab = a.as_ptr().add(b * 128);
+                    block!($s, _mm256_srli_epi16::<6>(c), ab);
+                    block!($s, _mm256_srli_epi16::<4>(c), ab.add(32));
+                    block!($s, _mm256_srli_epi16::<2>(c), ab.add(64));
+                    block!($s, c, ab.add(96));
+                };
+                ($s:ident, $c:expr, $a:expr) => {
+                    let q = _mm256_and_si256($c, mask);
+                    let p = _mm256_maddubs_epi16(q, _mm256_loadu_si256($a.cast()));
+                    $s = _mm256_add_epi16($s, p);
+                };
+            }
             let mut acc = _mm256_setzero_si256();
-            for b in 0..cols / 128 {
-                let c = _mm256_loadu_si256(row.add(b * 32).cast());
-                let ab = a.as_ptr().add(b * 128);
-                let q = |v: __m256i| _mm256_and_si256(v, mask);
-                let mut s = _mm256_maddubs_epi16(
-                    q(_mm256_srli_epi16::<6>(c)),
-                    _mm256_loadu_si256(ab.cast()),
-                );
-                s = _mm256_add_epi16(
-                    s,
-                    _mm256_maddubs_epi16(
-                        q(_mm256_srli_epi16::<4>(c)),
-                        _mm256_loadu_si256(ab.add(32).cast()),
-                    ),
-                );
-                s = _mm256_add_epi16(
-                    s,
-                    _mm256_maddubs_epi16(
-                        q(_mm256_srli_epi16::<2>(c)),
-                        _mm256_loadu_si256(ab.add(64).cast()),
-                    ),
-                );
-                s = _mm256_add_epi16(
-                    s,
-                    _mm256_maddubs_epi16(q(c), _mm256_loadu_si256(ab.add(96).cast())),
-                );
+            let mut b = 0;
+            while b < blocks {
+                let end = (b + GEMV_BATCH).min(blocks);
+                let mut s = _mm256_setzero_si256();
+                while b + 4 <= end {
+                    block!(s, b);
+                    block!(s, b + 1);
+                    block!(s, b + 2);
+                    block!(s, b + 3);
+                    b += 4;
+                }
+                while b < end {
+                    block!(s, b);
+                    b += 1;
+                }
                 acc = _mm256_add_epi32(acc, _mm256_madd_epi16(s, ones));
             }
             let h = _mm_add_epi32(
@@ -651,7 +667,7 @@ unsafe fn gemm_tile_avx2<const T: usize>(
     let mut acc = [_mm256_setzero_si256(); T];
     let mut b0 = 0;
     while b0 < blocks {
-        // As `gemv_avx2`: up to I16_BLOCKS blocks summed in i16 before one widen.
+        // Up to I16_BLOCKS blocks summed in i16 before one widen.
         let b1 = (b0 + I16_BLOCKS).min(blocks);
         let mut s = [_mm256_setzero_si256(); T];
         for b in b0..b1 {

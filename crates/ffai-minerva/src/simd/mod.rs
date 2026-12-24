@@ -311,7 +311,8 @@ pub fn act_sum(a: &[i8]) -> i32 {
 }
 
 /// `y[r] = Σ_j W[r, j] · a[j]` over `y.len()` whole rows of I2_S codes; `a_sum` is
-/// [`act_sum`]`(a)`.
+/// [`act_sum`]`(a)`. Every code must be a weight (0, 1 or 2), as a loaded model's are: a 3 gives
+/// a wrong sum.
 ///
 /// # Panics
 /// When `a.len()` is not a whole number of 128-weight blocks or `codes` is not `y.len()` rows.
