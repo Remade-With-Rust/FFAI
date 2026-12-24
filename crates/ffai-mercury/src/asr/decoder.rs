@@ -1045,9 +1045,12 @@ fn timestamp_rule(logits: &mut [f32], ts: usize) -> Option<Filtered> {
         let best_text = ffai_core::fastmath::max_f32(&logits[..ts]);
         if timestamp_mass > best_text {
             // All text is suppressed, so the mass of what is left is the one
-            // just formed. Summing the whole vocabulary again would add 50,000
-            // times the least value `exp` returns, about 1e-33 in all, to a sum
-            // of at least 1.
+            // just formed. Summing the whole vocabulary again would begin with
+            // 50,000 times the least value `exp` returns, about 1e-33 in all,
+            // and then add the timestamps. That start is lost in the rounding,
+            // except through a chain of exact ties, which can move the last
+            // bits of the sum. They reach the log probability only: the token
+            // is chosen by the maximum.
             logits[..ts].fill(f32::NEG_INFINITY);
             return Some(Filtered {
                 max: best_ts,
@@ -1064,7 +1067,7 @@ fn timestamp_rule(logits: &mut [f32], ts: usize) -> Option<Filtered> {
 
 /// Numerically stable `log(sum(exp(xs)))`. A suppressed (-inf) entry is not
 /// skipped: it adds the smallest value `fastmath::exp` returns, about 2e-38,
-/// to a sum that is at least 1.
+/// to a sum that ends at 1 or more.
 fn logsumexp(xs: &[f32]) -> f32 {
     // Work census (vein 2): a max pass before the exp-sum pass.
     super::profile::counters().vocab_passes.add(1);
