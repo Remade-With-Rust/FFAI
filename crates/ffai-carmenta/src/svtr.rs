@@ -1230,14 +1230,34 @@ mod tests {
         }
     }
 
-    /// Decoding from logits against decoding from the probabilities of every
-    /// step: the same text, the same confidence and emissions to the bit, with
-    /// repeats, blanks, exact ties, near ties on both sides of the margin, and
-    /// a step that is not a number.
+    /// Decodes `rows`, one step of `n` logits after the other, from the logits
+    /// and from the probabilities of every step, and holds the two to the same
+    /// text, confidence and emissions, to the bit. Class `k` reads as `<k>`.
+    fn decode_both_ways(rows: &[f32], n: usize, what: &str) -> String {
+        let charset: Vec<String> = (1..n - 1).map(|i| format!("<{i}>")).collect();
+        let logits = Tensor::from_slice(rows, (1, rows.len() / n, n), &Device::Cpu).unwrap();
+        // A deep copy: the softmax below works in place.
+        let probs = softmax_rows(logits.copy().unwrap()).unwrap();
+        let want = super::ctc_greedy_emits(&probs, &charset, None).unwrap();
+        let got = super::ctc_greedy_logits(&logits, &charset, None).unwrap();
+        assert_eq!(got.0, want.0, "{what}");
+        assert_eq!(got.1.map(f32::to_bits), want.1.map(f32::to_bits), "{what}");
+        assert_eq!(got.3, want.3, "{what}");
+        let flat = |e: &[crate::words::Emit]| {
+            e.iter().map(|e| (e.text.clone(), e.t0, e.t1, e.p.to_bits())).collect::<Vec<_>>()
+        };
+        assert_eq!(flat(&got.2), flat(&want.2), "{what}");
+        got.0
+    }
+
+    /// Decoding from logits against decoding from probabilities, with repeats,
+    /// blanks, exact ties, a second class on both sides of the margin, and a
+    /// step that is not a number. The peaks are too large for the softmax to
+    /// round two of them together; the next test is the one that needs the
+    /// margin.
     #[test]
     fn logits_decode_as_their_probabilities_do() {
         let n = 101usize;
-        let charset: Vec<String> = (1..n - 1).map(|i| format!("<{i}>")).collect();
         for seed in 0..40usize {
             let t = 23;
             let mut rows: Vec<f32> =
@@ -1254,18 +1274,28 @@ mod tests {
                     row[n / 2] = [f32::NAN, f32::INFINITY][seed % 2];
                 }
             }
-            let logits = Tensor::from_vec(rows, (1, t, n), &Device::Cpu).unwrap();
-            // A deep copy: the softmax below works in place.
-            let probs = softmax_rows(logits.copy().unwrap()).unwrap();
-            let want = super::ctc_greedy_emits(&probs, &charset, None).unwrap();
-            let got = super::ctc_greedy_logits(&logits, &charset, None).unwrap();
-            assert_eq!(got.0, want.0, "seed {seed}");
-            assert_eq!(got.1.map(f32::to_bits), want.1.map(f32::to_bits), "seed {seed}");
-            assert_eq!(got.3, want.3);
-            let flat = |e: &[crate::words::Emit]| {
-                e.iter().map(|e| (e.text.clone(), e.t0, e.t1, e.p.to_bits())).collect::<Vec<_>>()
-            };
-            assert_eq!(flat(&got.2), flat(&want.2), "seed {seed}");
+            decode_both_ways(&rows, n, &format!("seed {seed}"));
+        }
+    }
+
+    /// Two small logits one `f32` apart have the same probability, and the
+    /// first of equal classes wins. By its logits the second step repeats the
+    /// first and would be dropped; by its probabilities it is another class,
+    /// and emits. Only the margin in `pick_steps` keeps the two alike.
+    #[test]
+    fn a_near_tie_is_not_dropped_as_a_repeat() {
+        let n = 101usize;
+        for top in [0.1f32, 0.01, -0.05] {
+            let mut rows = vec![-9f32; 2 * n];
+            rows[7] = 5.0;
+            rows[n + 7] = top;
+            rows[n + 3] = top.next_down();
+            assert_eq!(crate::best::of_row(&rows[n..]).0, 7);
+            // Without this the test would say nothing.
+            let logits = Tensor::from_slice(&rows, (1, 2, n), &Device::Cpu).unwrap();
+            let (best, _) = crate::best::per_row(&softmax_rows(logits).unwrap()).unwrap();
+            assert_eq!(best, [7, 3], "{top}: the softmax no longer rounds these two together");
+            assert_eq!(decode_both_ways(&rows, n, &format!("top {top}")), "<7><3>");
         }
     }
 
