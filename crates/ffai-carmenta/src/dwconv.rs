@@ -45,6 +45,8 @@ fn out_len(n: usize, k: usize, s: usize, p: usize) -> usize {
 /// One output plane. `inp` is one `h x w` input plane, `wt` its `kh x kw`
 /// kernel, `out` the `ho x wo` result (overwritten). `madd(w, x, acc)` is the
 /// accumulation step: see [`plane_fma`] for why it is a parameter.
+/// `axpy2(out, src, w)` is the same step over a whole row at stride 2,
+/// `out[i] = madd(w, src[2 * i], out[i])`.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn plane_with(
@@ -59,6 +61,7 @@ fn plane_with(
     out: &mut [f32],
     wo: usize,
     madd: impl Fn(f32, f32, f32) -> f32,
+    axpy2: impl Fn(&mut [f32], &[f32], f32),
 ) {
     out.fill(0.0);
     for (oy, orow) in out.chunks_exact_mut(wo).enumerate() {
@@ -84,6 +87,10 @@ fn plane_with(
                     for (o, &v) in orow[lo..hi].iter_mut().zip(src) {
                         *o = madd(wv, v, *o);
                     }
+                } else if sw == 2 {
+                    // Every downsampling layer: the source is every other
+                    // sample from the first valid one on.
+                    axpy2(&mut orow[lo..hi], &irow[lo * 2 + kx - pw..], wv);
                 } else {
                     for ox in lo..hi {
                         orow[ox] = madd(wv, irow[ox * sw + kx - pw], orow[ox]);
@@ -108,7 +115,24 @@ fn plane(
     out: &mut [f32],
     wo: usize,
 ) {
-    plane_with(inp, h, w, wt, kh, kw, stride, pad, out, wo, |w, x, acc| acc + w * x);
+    plane_with(
+        inp,
+        h,
+        w,
+        wt,
+        kh,
+        kw,
+        stride,
+        pad,
+        out,
+        wo,
+        |w, x, acc| acc + w * x,
+        |o, s, w| {
+            for (o, &v) in o.iter_mut().zip(s.iter().step_by(2)) {
+                *o += w * v;
+            }
+        },
+    );
 }
 
 /// The same plane accumulated with FUSED multiply-adds, which is what makes it
@@ -139,7 +163,71 @@ unsafe fn plane_fma(
     out: &mut [f32],
     wo: usize,
 ) {
-    plane_with(inp, h, w, wt, kh, kw, stride, pad, out, wo, |w, x, acc| w.mul_add(x, acc));
+    plane_with(
+        inp,
+        h,
+        w,
+        wt,
+        kh,
+        kw,
+        stride,
+        pad,
+        out,
+        wo,
+        |w, x, acc| w.mul_add(x, acc),
+        |o, s, w| axpy2_fma(o, s, w),
+    );
+}
+
+/// `out[i] = fma(w, src[2 * i], out[i])`: the row step of a stride-2 layer.
+///
+/// The compiler will not vectorise that loop by itself (the load has a gap of
+/// one), so the even samples are picked out of two overlapping loads: `src[2i..]`
+/// gives lanes 0 and 2 of each half, `src[2i + 7..]` lanes 1 and 3, and one
+/// `vpermpd` puts the pairs in order. The second load starts at `+7`, not
+/// `+8`, so eight outputs touch exactly the fifteen samples they span and the
+/// last block of a row needs no slack behind it.
+///
+/// One fused step per output, as in the scalar loop, so the bits are the same.
+/// aarch64 and wasm32 keep the portable loop.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+#[allow(unsafe_code)]
+fn axpy2_fma(out: &mut [f32], src: &[f32], w: f32) {
+    use std::arch::x86_64::*;
+    let n = out.len();
+    if n == 0 {
+        return;
+    }
+    assert!(src.len() >= 2 * n - 1, "stride-2 row: {} samples for {n} outputs", src.len());
+    let vw = _mm256_set1_ps(w);
+    let (op, sp) = (out.as_mut_ptr(), src.as_ptr());
+    let step = |i: usize| {
+        // SAFETY: called with `i + 8 <= n` only. The loads end at `2 * i + 14`,
+        // which is at most `2 * n - 2` and so inside `src` by the assertion
+        // above; the read and write of `out[i..i + 8]` are inside `out`.
+        unsafe {
+            let a = _mm256_loadu_ps(sp.add(2 * i));
+            let b = _mm256_loadu_ps(sp.add(2 * i + 7));
+            let pairs = _mm256_shuffle_ps::<0b11_01_10_00>(a, b);
+            let x = _mm256_castpd_ps(_mm256_permute4x64_pd::<0b11_01_10_00>(_mm256_castps_pd(pairs)));
+            _mm256_storeu_ps(op.add(i), _mm256_fmadd_ps(vw, x, _mm256_loadu_ps(op.add(i))));
+        }
+    };
+    let mut i = 0;
+    while i + 16 <= n {
+        step(i);
+        step(i + 8);
+        i += 16;
+    }
+    if i + 8 <= n {
+        step(i);
+        i += 8;
+    }
+    for (o, &v) in out[i..].iter_mut().zip(src[2 * i..].iter().step_by(2)) {
+        *o = w.mul_add(v, *o);
+    }
 }
 
 fn has_fma() -> bool {
@@ -263,6 +351,29 @@ mod tests {
         pick(pick(y, 2, stride.0), 3, stride.1)
     }
 
+    /// The stride-2 row step against its scalar loop, to the bit, at every
+    /// length across three blocks and with no sample behind the last one.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn axpy2_matches_scalar() {
+        if !has_fma() {
+            return;
+        }
+        for n in 0..52usize {
+            let src: Vec<f32> =
+                (0..(2 * n).saturating_sub(1)).map(|i| ((i * 37 + 5) % 97) as f32 / 31.0 - 1.4).collect();
+            let start: Vec<f32> = (0..n).map(|i| ((i * 53) % 89) as f32 / 17.0 - 2.5).collect();
+            let w = 0.371_234_5f32;
+            let want: Vec<u32> =
+                start.iter().enumerate().map(|(i, &o)| w.mul_add(src[2 * i], o).to_bits()).collect();
+            let mut got = start;
+            // SAFETY: `has_fma` confirmed AVX2 and FMA.
+            #[allow(unsafe_code)]
+            unsafe { axpy2_fma(&mut got, &src, w) };
+            assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want, "n = {n}");
+        }
+    }
+
     #[test]
     fn matches_candle_grouped() {
         let d = Device::Cpu;
@@ -276,6 +387,14 @@ mod tests {
             (1, 240, 12, 81, 5, (2, 1), (2, 2)),
             (1, 480, 6, 81, 5, (2, 1), (2, 2)),
             (1, 32, 37, 53, 3, (2, 2), (1, 1)),
+            // The detector's four downsampling layers, and the widths around a
+            // whole number of eight-lane blocks.
+            (1, 32, 28, 368, 3, (2, 2), (1, 1)),
+            (1, 192, 14, 46, 5, (2, 2), (2, 2)),
+            (1, 4, 9, 31, 3, (2, 2), (1, 1)),
+            (1, 4, 9, 32, 5, (1, 2), (2, 2)),
+            (1, 4, 9, 33, 5, (2, 2), (2, 2)),
+            (1, 4, 7, 2, 3, (2, 2), (1, 1)),
             (1, 192, 19, 23, 5, (1, 1), (2, 2)),
             (3, 48, 9, 17, 3, (1, 1), (1, 1)),
             (2, 8, 5, 4, 5, (1, 1), (2, 2)),
