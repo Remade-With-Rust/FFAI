@@ -48,6 +48,17 @@ struct HeadTail {
     out_b: Option<Tensor>,
 }
 
+/// The bare 1x1 to one channel, as the matrix product it is.
+///
+/// candle's `conv2d` sees the 1x1 too and makes the same `gemm` call, but
+/// around it it copies the input into a flattened tensor, zero-fills the
+/// output and adds the bias in a third buffer. `pointwise_matmul` borrows the
+/// input, leaves the output uninitialised for `gemm` to write and adds the
+/// bias in place. Same product, same sum, same bits.
+fn to_logit(y: &Tensor, w: &Tensor, b: Option<&Tensor>) -> Result<Tensor> {
+    crate::blocks::pointwise_matmul(y, w, b, false)
+}
+
 pub struct DepthHead {
     proj: Vec<ConvAct>,
     refine: Vec<Vec<ConvAct>>,
@@ -133,10 +144,7 @@ impl DepthHead {
         let mut y = t.c0.forward(&out)?;
         y = convtranspose2x(&y, &t.up_w, t.up_b.as_ref())?;
         y = t.c2.forward(&y)?;
-        y = y.conv2d(&t.out_w, 0, 1, 1, 1)?;
-        if let Some(b) = &t.out_b {
-            y = y.broadcast_add(&b.reshape((1, 1, 1, 1))?)?;
-        }
+        y = to_logit(&y, &t.out_w, t.out_b.as_ref())?;
 
         // exp of a CLAMPED logit. The clamp is not defensive tidying — it is
         // what bounds an otherwise unbounded head, and the reference applies
@@ -153,5 +161,32 @@ impl DepthHead {
             depth
         };
         depth.affine(f64::from(self.cal_b.exp()), 0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::Device;
+
+    /// The logit is candle's own convolution and bias add, to the bit.
+    #[test]
+    fn logit_matches_conv2d() {
+        let dev = Device::Cpu;
+        for (c, h, w) in [(64usize, 60usize, 80usize), (64, 13, 21), (3, 1, 5)] {
+            let y = Tensor::randn(0f32, 1.0, (1, c, h, w), &dev).unwrap();
+            let wt = Tensor::randn(0f32, 0.2, (1, c, 1, 1), &dev).unwrap();
+            let b = Tensor::new(&[0.37f32], &dev).unwrap();
+            let plain = y.conv2d(&wt, 0, 1, 1, 1).unwrap();
+            let biased = plain.broadcast_add(&b.reshape((1, 1, 1, 1)).unwrap()).unwrap();
+            for (bias, want) in [(None, plain), (Some(&b), biased)] {
+                let got = to_logit(&y, &wt, bias).unwrap();
+                assert_eq!(got.dims(), want.dims());
+                let bits = |t: &Tensor| -> Vec<u32> {
+                    t.flatten_all().unwrap().to_vec1::<f32>().unwrap().iter().map(|v| v.to_bits()).collect()
+                };
+                assert_eq!(bits(&got), bits(&want), "{c}x{h}x{w} bias={}", bias.is_some());
+            }
+        }
     }
 }
