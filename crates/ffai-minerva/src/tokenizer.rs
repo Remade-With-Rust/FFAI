@@ -72,7 +72,12 @@ struct WordBuf {
     mapped: String,
     /// Its tokens as pairs merge.
     syms: Vec<u32>,
+    /// What each token and the next merge to: (rank, id), [`NO_MERGE`] where they do not.
+    pairs: Vec<(u32, u32)>,
 }
+
+/// Above every rank.
+const NO_MERGE: (u32, u32) = (u32::MAX, 0);
 
 /// GPT-2's map from bytes to printable chars: printable Latin-1 bytes map to themselves, the
 /// rest to U+0100 onwards in byte order.
@@ -292,38 +297,54 @@ impl Tokenizer {
     }
 
     fn encode_word(&self, word: &str, buf: &mut WordBuf, out: &mut Vec<u32>) {
-        let WordBuf { mapped, syms } = buf;
+        let WordBuf {
+            mapped,
+            syms,
+            pairs,
+        } = buf;
         mapped.clear();
         mapped.extend(word.bytes().map(|b| self.byte_char[b as usize]));
         if let Some(&id) = self.vocab.get(mapped.as_str()) {
             out.push(id);
         } else {
-            self.merge_word(mapped, syms, out);
+            self.merge_word(mapped, syms, pairs, out);
         }
     }
 
     /// The tokens of a word that is not one itself. Out of line, as [`Self::special_at_start`] is:
     /// most words are one token, and their path keeps only its own registers.
     #[inline(never)]
-    fn merge_word(&self, mapped: &str, syms: &mut Vec<u32>, out: &mut Vec<u32>) {
+    fn merge_word(
+        &self,
+        mapped: &str,
+        syms: &mut Vec<u32>,
+        pairs: &mut Vec<(u32, u32)>,
+        out: &mut Vec<u32>,
+    ) {
         syms.clear();
         syms.extend(
             mapped
                 .chars()
                 .filter_map(|c| self.vocab.get(c.encode_utf8(&mut [0; 4]) as &str).copied()),
         );
-        loop {
-            let mut best: Option<(u32, usize, u32)> = None;
-            for i in 0..syms.len().saturating_sub(1) {
-                if let Some(&(rank, merged)) = self.merges.get(&(syms[i], syms[i + 1]))
-                    && best.is_none_or(|b| rank < b.0)
-                {
-                    best = Some((rank, i, merged));
-                }
-            }
-            let Some((_, i, merged)) = best else { break };
+        // Each pair is looked up once, and again only when a merge beside it changes a half.
+        let look = |a: u32, b: u32| self.merges.get(&(a, b)).copied().unwrap_or(NO_MERGE);
+        pairs.clear();
+        pairs.extend(syms.windows(2).map(|p| look(p[0], p[1])));
+        // The lowest rank, the leftmost of equals.
+        while let Some((i, &(rank, merged))) =
+            pairs.iter().enumerate().min_by_key(|(_, pair)| pair.0)
+            && rank < NO_MERGE.0
+        {
             syms[i] = merged;
             syms.remove(i + 1);
+            pairs.remove(i);
+            if i > 0 {
+                pairs[i - 1] = look(syms[i - 1], merged);
+            }
+            if i < pairs.len() {
+                pairs[i] = look(merged, syms[i + 1]);
+            }
         }
         out.extend_from_slice(syms);
     }
