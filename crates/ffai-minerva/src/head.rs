@@ -422,10 +422,43 @@ impl Scratch {
     }
 }
 
-/// Every row's interval around its exact logit: the upper bounds into `sc.hi`, and with
-/// `keep_lo` the lower bounds into `sc.dots`. Returns the largest lower bound, or `None` when `x`
-/// is all zero or not finite.
-fn intervals(isa: Isa, h8: &HeadQ8, x: &[f32], sc: &mut Scratch, keep_lo: bool) -> Option<f32> {
+/// A chunk's intervals: `dots` (the rows' products) become the lower bounds, `hi` takes the upper
+/// ones, for `(‖x‖₂, ‖e‖₂)`. Returns the largest lower bound; a NaN one is not a bound.
+///
+/// Two passes over slices that cannot overlap, and the second's maximum in fixed lanes, so both
+/// are vector loops on every target. A maximum carried through the first in row order is neither.
+fn bounds(
+    dots: &mut [f32],
+    hi: &mut [f32],
+    scale: &[f32],
+    c: &[f32],
+    sq: &[f32],
+    (xn, en): (f32, f32),
+) -> f32 {
+    let of_row = scale.iter().zip(c.iter().zip(sq));
+    for ((d, h), (&s, (&c, &sq))) in dots.iter_mut().zip(hi).zip(of_row) {
+        let av = *d * s;
+        let b = (c * xn + sq * en) * 1.0001 + 1e-6 * av.abs();
+        *h = av + b;
+        *d = av - b;
+    }
+    let mut most = [f32::NEG_INFINITY; W];
+    let (whole, rest) = dots.as_chunks::<W>();
+    for lo in whole {
+        for (m, &v) in most.iter_mut().zip(lo) {
+            // `f32::max` without its NaN handling, which no single instruction has: a comparison
+            // with a NaN is false, so it is passed over here too.
+            *m = if v > *m { v } else { *m };
+        }
+    }
+    most.iter()
+        .chain(rest)
+        .fold(f32::NEG_INFINITY, |m, &v| m.max(v))
+}
+
+/// Every row's interval around its exact logit: the upper bounds into `sc.hi`, the lower ones into
+/// `sc.dots`. Returns the largest lower bound, or `None` when `x` is all zero or not finite.
+fn intervals(isa: Isa, h8: &HeadQ8, x: &[f32], sc: &mut Scratch) -> Option<f32> {
     let cols = h8.cols;
     assert_eq!(x.len(), cols);
     let x2: f64 = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
@@ -464,18 +497,7 @@ fn intervals(isa: Isa, h8: &HeadQ8, x: &[f32], sc: &mut Scratch, keep_lo: bool) 
             } else {
                 simd::i8f_matvec(isa, q, x, dots);
             }
-            let mut lo_max = f32::NEG_INFINITY;
-            let bounds = scale.iter().zip(c.iter().zip(sq));
-            for ((d, h), (&s, (&c, &sq))) in dots.iter_mut().zip(hi).zip(bounds) {
-                let av = *d * s;
-                let b = (c * xn + sq * en) * 1.0001 + 1e-6 * av.abs();
-                *h = av + b;
-                lo_max = lo_max.max(av - b);
-                if keep_lo {
-                    *d = av - b;
-                }
-            }
-            lo_max
+            bounds(dots, hi, scale, c, sq, (xn, en))
         })
         .reduce(|| f32::NEG_INFINITY, f32::max);
 
@@ -493,7 +515,7 @@ pub fn argmax(
     sc: &mut Scratch,
 ) -> Option<(u32, usize)> {
     let cols = h8.cols;
-    let lo_max = intervals(isa, h8, x, sc, false)?;
+    let lo_max = intervals(isa, h8, x, sc)?;
     sc.survivors.clear();
     for (r, &h) in sc.hi.iter().enumerate() {
         // A NaN bound keeps its row.
@@ -535,7 +557,7 @@ pub fn top_k(
     if k == 0 || k >= rows {
         return None;
     }
-    intervals(isa, h8, x, sc, true)?;
+    intervals(isa, h8, x, sc)?;
     // The k-th largest lower bound (a heap pass for small k: no copy of the 128 K bounds).
     let kth = crate::engine::top_k_ids(&sc.dots, k)[k - 1];
     let t = sc.dots[kth as usize];
@@ -649,6 +671,44 @@ mod tests {
                         assert_eq!(run(isa), want, "{} cols {cols} {odd:?}", isa.name());
                     }
                 }
+            }
+        }
+    }
+
+    /// A chunk's intervals are those of the formula a row at a time, at every length and with the
+    /// largest at every place, a NaN passed over.
+    #[test]
+    fn a_chunks_bounds_are_its_rows_bounds() {
+        let noise = |i: usize, s: f32| ((i * 7919 + 13) % 1009) as f32 / 1009.0 * s;
+        let (xn, en) = (37.5f32, 0.25f32);
+        for n in 0..=40 {
+            let scale: Vec<f32> = (0..n).map(|i| 1e-3 + noise(i, 1e-2)).collect();
+            let c: Vec<f32> = (0..n).map(|i| noise(i + 3, 1e-3)).collect();
+            let sq: Vec<f32> = (0..n).map(|i| noise(i + 5, 0.1)).collect();
+            for top in 0..=n {
+                let mut dots: Vec<f32> = (0..n).map(|i| noise(i + 9, 2e3) - 1e3).collect();
+                if top < n {
+                    dots[top] = 9e6;
+                    dots[(top + 1) % n] = f32::NAN;
+                }
+                let (mut lo, mut want) = (Vec::new(), f32::NEG_INFINITY);
+                let mut up = Vec::new();
+                for r in 0..n {
+                    let av = dots[r] * scale[r];
+                    let b = (c[r] * xn + sq[r] * en) * 1.0001 + 1e-6 * av.abs();
+                    up.push((av + b).to_bits());
+                    lo.push((av - b).to_bits());
+                    want = want.max(av - b);
+                }
+                let mut hi = vec![0f32; n];
+                let got = bounds(&mut dots, &mut hi, &scale, &c, &sq, (xn, en));
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "{n} rows, the largest at {top}"
+                );
+                assert_eq!(hi.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), up);
+                assert_eq!(dots.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), lo);
             }
         }
     }
