@@ -244,7 +244,7 @@ mod tests {
         };
         let mut row = vec![0f32; 4096];
         let mut at = 0u64;
-        while at <= u64::from(u32::MAX) {
+        while u32::try_from(at).is_ok() {
             for d in &mut row {
                 *d = f32::from_bits((at & u64::from(u32::MAX)) as u32);
                 at += 257;
