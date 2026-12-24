@@ -25,7 +25,12 @@ the commonest and costliest defect, so the census comes before any new twin.
 | `vocab_int8::Int8Vocab` (vein 2 `forward_into`, vein 8 grouped reduce) | x86_64 + avx2; `d % blk == 0`, `blk % 32 == 0` | vocabulary projection 51 865 × 384 | `VocabProj::Half` / `Full` / `Quant` |
 | `decoder_kernels::conv_quad_avx2` (vein 6 direct stores) | x86_64 + avx2+fma, interior columns only | every HiFi-GAN conv quad | scalar quad loops in the same function |
 | `ffai_core::fastmath::exp_sub_sum_inplace` | avx2+fma / NEON (baseline) / simd128 (baseline) | `FastSoftmax` rows | scalar oracle |
-| `FastGelu`, `FastSoftmax`, mel STFT, fbank, VAD, aligner, clustering | portable (auto-vectorised or scalar) | all | — |
+| `FastGelu`; the aligner's exact GELU | avx2+fma, one body for every target | encoder and decoder MLPs; every wav2vec2 GELU | the same body, where `mul_add` is a library call without the feature |
+| `layer_norm` over eight rows | avx2 | encoder rows, aligner rows | candle's `LayerNorm` |
+| mel filter projection | avx2+fma | all mel rows | the same loop with a product and a sum |
+| VAD frame energies, eight frames | avx2 | every full group of eight frames | the scalar sum, frame by frame |
+| transposed convolutions; speaker relu + batch norm | avx2, one body for every target | the three upsamplers; every speaker block | the same body, the same bits |
+| `FastSoftmax`, mel STFT, fbank, clustering | portable (auto-vectorised or scalar) | all | — |
 
 ## Where the campaign stands on non-x86
 

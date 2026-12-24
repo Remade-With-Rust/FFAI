@@ -379,5 +379,81 @@ Fixed after the wins, each in its own commit: `fast_gelu` read a strided tensor 
 if it were dense and now refuses it; the stale comments and dead statements listed
 above, all but the one in `ffai-core`, whose file other crates share.
 
-Not built, next in order: v08b, v04c, v02g, v09a, v14c, v11b, v13a, v05a, v03b,
-v12b.
+Not built in this batch, next in order: v08b, v04c, v02g, v09a, v14c, v11b, v13a,
+v05a, v03b, v12b.
+
+## Round 2: queued, not counted
+
+Status: **queued, not counted**. No instruction count, no test run and no lint run
+stands behind this section yet. Every commit is type-checked for x86-64; for aarch64
+and wasm32 only the last of the changes is, library alone, wasm32 without the default
+features (their download client does not build there). No kernel has run on either. A
+line here is a candidate until the instrument has counted it alone and the anchors
+have been compared.
+
+### Repairs of the first batch
+
+| Id | Repairs | What |
+|---|---|---|
+| v05c-fix | v05c | a tie in the clustering update no longer compares floats with `==`, which the lints refuse |
+| (docs) | the comment fix | the gate's tanh is off by less than 2e-6, not 3.6e-5; the test's bounds are ten times tighter |
+| v04a-fix | v04a, v02a | a test takes both forms of the pooling context to the pooled vector at the real width: under 1e-5 of its length apart, cosine distance under 1e-9; the speaker convolutions are asked for the bits, not for 2e-5 |
+
+### New changes
+
+One commit each, in this order. All claim the same bits.
+
+| Id | Vein | What changed | Mode | Estimate | Test |
+|---|---|---|---|---|---|
+| v08b | V08 | the transposed convolutions' multiply-add loop in eight lanes | tts | 13 % | `transpose_channel_matches_scalar` |
+| v04b | V04 | the taps of a phase are stepped to, not tested for | tts | 1.6 % | `the_taps_of_a_phase_are_every_stride_th_one` and the tests against the framework |
+| v09a | V09 | frame energies of eight frames, one per lane | vad | 55 % | `square_sums_matches_scalar` |
+| v04c | V04 | a phone's symbol from two tables by letter, no binary search | lex | 20 % | `parse_matches_the_search` |
+| v03b | V03 | the dictionary's phones in one list, the map sized up front | lex | 10 % | `load_matches_word_by_word` |
+| v11b | V11 | the dictionary's text read in place when it is ASCII | lex | 10 % | `load_matches_word_by_word` (both forms) |
+| v15a | V15 | a short hash for the word tables, whose keys are the crate's own | lex, phon | 5-10 % | `different_words_hash_apart`, `pairs_keep_their_boundary_and_order` |
+| v13b | V13 | a word of the sentence is looked up once, not twice | phon | 3 % | `a_function_word_always_has_a_form` and the phonemizer's own tests |
+| v14c | V14 | encoder self-attention in tiles of six rows | asr30, asr | 2-3 % | `tiles_match_scalar_bitwise` |
+| v06b | V06 | the mel frame loop walks slices of known length | mel | 8 % | `tests/oracle_mel.rs` |
+| v07b | V07 | the half precision product loops over its rows inside the kernel | asr | 0.2 % | `rows_match_scalar_bitwise` |
+| v12c | V12 | no second sum over text entries that are all suppressed | asr | 0.3 % | `mass_after_the_timestamp_rule_matches_the_whole_sum` |
+| v02c | V02 | the aligner's positional convolution copies its windows as slices | align | 2 % | `pos_conv_by_slices_matches_the_convolution` |
+| v05a | V05 | relu and batch norm of the speaker blocks in one pass | diarize | 2 % | `relu_norm_matches_the_five_ops` |
+| v01c | V01 | stage buffers of the voice decoder and the flow are not cleared first | tts | 0.03-0.9 % | `refill_writes_a_new_buffer_and_then_the_same_one` |
+
+The estimates are the map's, made by reading; the census of the baseline was not in
+when these were built, so none of them could be ranked by it.
+
+What aarch64 and wasm32 do: v08b and v05a run the same body in their own four
+lanes; v09a, v14c and v07b keep the paths they had.
+
+### Coverage of the veins
+
+| Vein | Changes on the chain | Weak point |
+|---|---|---|
+| V01 | v01e, v01c | both depend on what the count charges for clearing memory; v01e also takes away a copy, so the census has to say which vein it belongs to |
+| V02 | v02a, v02c | one mechanism (windows gathered element by element) in two networks |
+| V03 | v03c, v03b | |
+| V04 | v04a, v04b, v04c | v04a is float-close |
+| V05 | v05c, v05a | |
+| V06 | v06c, v06b | v06c is overtaken by v14b |
+| V07 | v07a, v07b | v07a is overtaken by v14b; v07b is thin |
+| V08 | v08a, v08b | |
+| V09 | v09b, v09a | |
+| V10 | v10a, v10b | one mechanism (fused multiply-add as a library call) in two kernels |
+| V11 | v11a, v11b | |
+| V12 | v12a, v12c | v12c pays only on tokens where a timestamp is forced |
+| V13 | v13d, v13b | v13d has to be read on the anchors of `voice` and `tts` together |
+| V14 | v14b, v14c | |
+| V15 | v15b, v15a | v15b used up v04d |
+
+v06c, v07a and v14b replace one another in one kernel: report them as a chain, and
+never add v14b against the first baseline to the other two.
+
+Fixed after the wins, with a test that fails without it: a typographic apostrophe
+split the word, so the voice read `don’t` as "don" and the letter t; and a sentence
+opening with a typographic quote was not cut from the one before. The three
+tests are queued on a branch with the fix taken back, where they must fail.
+
+Not built, next in order: v02b, v10c, v09c, v10h (the speaker pooling's softmax),
+v13a, v02g, v05b, v06a, v12b.
