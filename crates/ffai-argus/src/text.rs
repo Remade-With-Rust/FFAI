@@ -1402,16 +1402,23 @@ impl TextTower {
                 down: f.pp("down_proj").get((cfg.hidden, cfg.inter), "weight")?,
             });
         }
+        // The vocabulary is the table's own height: a checkpoint with another
+        // one is another checkpoint, not a broken one.
+        let embed = m.pp("embed_tokens").get_unchecked("weight")?;
+        let (vocab, width) = embed.dims2()?;
+        if width != cfg.hidden {
+            candle_core::bail!("embedding table is {vocab}x{width}, config says {} wide", cfg.hidden);
+        }
         let (cos, sin) = rope_tables(&cfg, device)?;
         let cos_host: Vec<f32> = cos.flatten_all()?.to_vec1()?;
         let sin_host: Vec<f32> = sin.flatten_all()?.to_vec1()?;
         Ok(Self {
             cos_host: cos_host.into(),
             sin_host: sin_host.into(),
-            embed: m.pp("embed_tokens").get((49280, cfg.hidden), "weight")?,
+            embed,
             blocks,
             norm: m.pp("norm").get(cfg.hidden, "weight")?,
-            lm_head: vb.pp("lm_head").get((49280, cfg.hidden), "weight")?,
+            lm_head: vb.pp("lm_head").get((vocab, cfg.hidden), "weight")?,
             cfg,
             kv: (0..cfg.layers).map(|_| None).collect(),
             kv_len: 0,
@@ -1451,7 +1458,7 @@ impl TextTower {
         let x = x.i((.., seq - 1, ..))?.unsqueeze(1)?.contiguous()?;
         let x = rms_norm(&x, &self.norm, c.eps)?.squeeze(1)?;
         let logits = crate::mm::matmul(&x, &self.lm_head.t()?)?;
-        crate::cost::matmul(1, 1, c.hidden as u64, 49280);
+        crate::cost::matmul(1, 1, c.hidden as u64, self.lm_head.dim(0)? as u64);
         Ok(logits)
     }
 
@@ -2147,6 +2154,61 @@ fn rope_tables(cfg: &Cfg, device: &Device) -> CandleResult<(Tensor, Tensor)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A two-layer tower with every weight made up, small enough to run whole
+    /// generations through in a test.
+    fn tiny_tower(vocab: usize) -> CandleResult<TextTower> {
+        let d = Device::Cpu;
+        let cfg = Cfg {
+            layers: 2,
+            hidden: 32,
+            heads: 4,
+            kv_heads: 2,
+            head_dim: 8,
+            inter: 48,
+            eps: 1e-5,
+            rope_theta: 10_000.0,
+            max_pos: 1024,
+        };
+        let mut weights = std::collections::HashMap::new();
+        let mut seed = 0x9E37_79B9_u32;
+        let mut put = |name: String, shape: &[usize]| {
+            let data: Vec<f32> = (0..shape.iter().product())
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    (seed >> 16) as f32 / 65536.0 - 0.5
+                })
+                .collect();
+            weights.insert(name, Tensor::from_vec(data, shape, &d).expect("weight"));
+        };
+        let m = "model.text_model";
+        for i in 0..cfg.layers {
+            let l = format!("{m}.layers.{i}");
+            put(format!("{l}.input_layernorm.weight"), &[32]);
+            put(format!("{l}.post_attention_layernorm.weight"), &[32]);
+            put(format!("{l}.self_attn.q_proj.weight"), &[32, 32]);
+            put(format!("{l}.self_attn.k_proj.weight"), &[16, 32]);
+            put(format!("{l}.self_attn.v_proj.weight"), &[16, 32]);
+            put(format!("{l}.self_attn.o_proj.weight"), &[32, 32]);
+            put(format!("{l}.mlp.gate_proj.weight"), &[48, 32]);
+            put(format!("{l}.mlp.up_proj.weight"), &[48, 32]);
+            put(format!("{l}.mlp.down_proj.weight"), &[32, 48]);
+        }
+        put(format!("{m}.embed_tokens.weight"), &[vocab, 32]);
+        put(format!("{m}.norm.weight"), &[32]);
+        put("lm_head.weight".into(), &[vocab, 32]);
+        TextTower::load(&VarBuilder::from_tensors(weights, DType::F32, &d), cfg, &d)
+    }
+
+    #[test]
+    fn a_checkpoint_with_another_vocabulary_loads() {
+        let mut t = tiny_tower(37).expect("load");
+        let ids = Tensor::new(&[0u32, 36, 5], &Device::Cpu).expect("ids");
+        let x = t.embed(&ids).expect("embed");
+        assert_eq!(t.forward(&x, 0).expect("forward").dims(), &[1, 37]);
+    }
 
     /// The claim the whole module rests on: skipping a masked column gives
     /// EXACTLY what materialising `-inf` and running softmax gives.
