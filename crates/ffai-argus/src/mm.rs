@@ -305,19 +305,24 @@ impl Weight {
     /// The two arms add the same products in different orders, so they are
     /// float-close to each other and not bit-identical.
     pub(crate) fn mul(&self, x: &Tensor) -> Result<Tensor> {
+        self.mul_some(x, 0, self.outs())
+    }
+
+    /// Outputs `[from, from + n)` of [`Weight::mul`] alone.
+    pub(crate) fn mul_some(&self, x: &Tensor, from: usize, n: usize) -> Result<Tensor> {
         let mut shape = x.dims().to_vec();
         let Some(last) = shape.last_mut() else {
             candle_core::bail!("a linear layer takes no scalar")
         };
-        let ins = std::mem::replace(last, self.outs());
+        let ins = std::mem::replace(last, n);
         match self {
             Self::Panels(p) => {
                 if ins != p.ins() {
                     candle_core::bail!("{ins} inputs for a weight of {}", p.ins());
                 }
-                Tensor::from_vec(with_floats(&x.contiguous()?, |x| p.mul(x))?, shape, x.device())
+                Tensor::from_vec(with_floats(&x.contiguous()?, |x| p.mul_some(x, from, n))?, shape, x.device())
             }
-            Self::Dense(w) => matmul(&x.reshape(((), ins))?, &w.t()?)?.reshape(shape),
+            Self::Dense(w) => matmul(&x.reshape(((), ins))?, &w.narrow(0, from, n)?.t()?)?.reshape(shape),
         }
     }
 

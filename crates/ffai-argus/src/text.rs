@@ -1482,7 +1482,7 @@ impl TextTower {
         // normalising just the surviving row is the identical arithmetic with
         // 1141 rows of it deleted: 7.9 MB of traffic per forward, on every one
         // of the 33 forwards a caption runs.
-        let x = x.i((.., seq - 1, ..))?.unsqueeze(1)?.contiguous()?;
+        let x = x.i((.., x.dim(1)? - 1, ..))?.unsqueeze(1)?.contiguous()?;
         let x = rms_norm(&x, &self.norm, c.eps)?.squeeze(1)?;
         let logits = self.lm_head.mul(&x)?;
         crate::cost::matmul(1, 1, c.hidden as u64, self.lm_head.outs() as u64);
@@ -1507,18 +1507,31 @@ impl TextTower {
     }
 
     /// q, k, v and attention for layer `i`, on the cache of [`crate::attn`]:
-    /// `(1, seq, hidden)` in, the same shape out.
-    fn attend_own(&mut self, i: usize, normed: &Tensor, pos: usize) -> CandleResult<Tensor> {
+    /// `(1, seq, hidden)` in, and the output of the last `rows` of them.
+    ///
+    /// Keys and values are always made for all of them: later tokens look back at
+    /// them.
+    fn attend_own(&mut self, i: usize, normed: &Tensor, pos: usize, rows: usize) -> CandleResult<Tensor> {
         let c = self.cfg;
         let (_, seq, _) = normed.dims3()?;
         if (pos + seq) * (c.head_dim / 2) > self.cos_host.len() {
             candle_core::bail!("positions {pos}+{seq} are past the {} the tables hold", c.max_pos);
         }
         let t = prof::now();
-        let qkv = self.blocks[i].qkv.mul(normed)?;
+        let (qw, kw) = (c.heads * c.head_dim, 2 * c.kv_heads * c.head_dim);
+        let weight = &self.blocks[i].qkv;
+        // One product for all three, unless fewer queries than keys are wanted.
+        let (q, kv, at) = if rows == seq {
+            let qkv = weight.mul(normed)?;
+            (qkv.clone(), qkv, qw)
+        } else {
+            let last = normed.narrow(1, seq - rows, rows)?;
+            (weight.mul_some(&last, 0, qw)?, weight.mul_some(normed, qw, kw)?, 0)
+        };
         prof::add("qkv proj", t);
-        let (sq, hd) = (seq as u64, c.head_dim as u64);
-        crate::cost::matmul(1, sq, c.hidden as u64, (c.heads + 2 * c.kv_heads) as u64 * hd);
+        let (sq, rq, hd) = (seq as u64, rows as u64, c.head_dim as u64);
+        crate::cost::matmul(1, rq, c.hidden as u64, qw as u64);
+        crate::cost::matmul(1, sq, c.hidden as u64, kw as u64);
         let t = prof::now();
         if self.own_kv.first().is_none_or(|kv| kv.cap() < pos + seq) {
             // Headroom as in `attend_tensors`.
@@ -1530,20 +1543,17 @@ impl TextTower {
             };
         }
         let turns = crate::attn::Turns { cos: &self.cos_host, sin: &self.sin_host };
-        let (wide, kv) = ((c.heads + 2 * c.kv_heads) * c.head_dim, &mut self.own_kv[i]);
-        let y = crate::mm::with_floats(&qkv, |rows| {
-            kv.append(rows, wide, c.heads * c.head_dim, pos, turns);
-            prof::add("kv cache", t);
-            let t = prof::now();
-            let y = kv.attend(rows, wide, c.heads, pos, turns);
-            prof::add("attention", t);
-            y
-        })?;
+        let (cache, q_wide, kv_wide) = (&mut self.own_kv[i], q.dim(2)?, kv.dim(2)?);
+        crate::mm::with_floats(&kv, |x| cache.append(x, kv_wide, at, pos, turns))?;
+        prof::add("kv cache", t);
+        let t = prof::now();
+        let y = crate::mm::with_floats(&q, |x| cache.attend(x, q_wide, c.heads, pos + seq - rows, turns))?;
+        prof::add("attention", t);
         self.kv_len = pos + seq;
         let keys = (pos + seq) as u64;
-        crate::cost::matmul(c.heads as u64, sq, hd, keys);
-        crate::cost::matmul(c.heads as u64, sq, keys, hd);
-        Tensor::from_vec(y, (1, seq, c.heads * c.head_dim), qkv.device())
+        crate::cost::matmul(c.heads as u64, rq, hd, keys);
+        crate::cost::matmul(c.heads as u64, rq, keys, hd);
+        Tensor::from_vec(y, (1, rows, qw), q.device())
     }
 
     /// The same on candle tensors and gemm: machines without the kernels of
@@ -1691,17 +1701,29 @@ impl TextTower {
         seq: usize,
     ) -> CandleResult<Tensor> {
         let c = self.cfg;
-        let (bu, sq, hd) = (b as u64, seq as u64, c.hidden as u64);
+        let (bu, hd) = (b as u64, c.hidden as u64);
 
         // ---- attention ----------------------------------------------------
         let t = prof::now();
         let normed = rms_norm(xs, &self.blocks[i].ln1, c.eps)?;
         prof::add("rms_norm", t);
-        let y = if self.own_attention && b == 1 {
-            self.attend_own(i, &normed, index_pos)?
+        let own = self.own_attention && b == 1;
+        // What leaves the tower is the last row. The last layer still owes the
+        // cache every row's key and value, but no other row anything.
+        let rows = if own && i + 1 == c.layers { 1 } else { seq };
+        let y = if own {
+            self.attend_own(i, &normed, index_pos, rows)?
         } else {
             self.attend_tensors(i, &normed, index_pos)?
         };
+        let tail;
+        let xs = if rows == seq {
+            xs
+        } else {
+            tail = xs.narrow(1, seq - rows, rows)?;
+            &tail
+        };
+        let (seq, sq) = (rows, rows as u64);
         let blk = &self.blocks[i];
         let t = prof::now();
         let y = blk.o.mul(&y)?;

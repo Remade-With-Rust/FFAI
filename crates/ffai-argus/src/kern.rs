@@ -103,10 +103,16 @@ impl Panels {
     }
 
     /// `x @ w^T`: as many rows of `outs` as `x` has rows of `ins`.
+    #[cfg(test)]
     pub(crate) fn mul(&self, x: &[f32]) -> Vec<f32> {
-        let len = x.len() / self.ins * self.outs;
+        self.mul_some(x, 0, self.outs)
+    }
+
+    /// Outputs `[from, from + n)` alone. Both ends are a panel's, or the last.
+    pub(crate) fn mul_some(&self, x: &[f32], from: usize, n: usize) -> Vec<f32> {
+        let len = x.len() / self.ins * n;
         let mut out = Vec::with_capacity(len);
-        self.write(x, &mut out.spare_capacity_mut()[..len], false);
+        self.write(x, from, n, &mut out.spare_capacity_mut()[..len], false);
         // SAFETY: `write` fills every element of the `len` it is handed.
         #[allow(unsafe_code)]
         unsafe {
@@ -121,17 +127,22 @@ impl Panels {
         // stores nothing but floats there.
         #[allow(unsafe_code)]
         let dst = unsafe { &mut *(std::ptr::from_mut(dst) as *mut [MaybeUninit<f32>]) };
-        self.write(x, dst, true);
+        self.write(x, 0, self.outs, dst, true);
     }
 
     /// Writes every element of `dst`, and reads none unless `add`, for which all
     /// of it must hold floats.
-    fn write(&self, x: &[f32], dst: &mut [MaybeUninit<f32>], add: bool) {
-        let (rows, n) = (x.len() / self.ins, self.outs);
+    fn write(&self, x: &[f32], from: usize, n: usize, dst: &mut [MaybeUninit<f32>], add: bool) {
+        let rows = x.len() / self.ins;
         assert!(
-            x.len() == rows * self.ins && dst.len() == rows * n,
-            "{} floats by {n}x{} into {}",
+            x.len() == rows * self.ins
+                && dst.len() == rows * n
+                && from.is_multiple_of(WIDE)
+                && from + n <= self.outs
+                && (n.is_multiple_of(WIDE) || from + n == self.outs),
+            "{} floats by outputs {from}+{n} of {}x{} into {}",
             x.len(),
+            self.outs,
             self.ins,
             dst.len()
         );
@@ -154,17 +165,17 @@ impl Panels {
         };
         let threads = crate::par::current_num_threads();
         if threads == 1 || rows * n * self.ins < SERIAL_BELOW {
-            part(x, 0, n, dst);
+            part(x, from, n, dst);
         } else if rows == 1 {
             // One row of a large weight waits for memory, so the panels are
             // shared out, in pairs.
             let share = n.div_ceil(threads).next_multiple_of(2 * WIDE);
-            dst.par_chunks_mut(share).enumerate().for_each(|(i, d)| part(x, i * share, d.len(), d));
+            dst.par_chunks_mut(share).enumerate().for_each(|(i, d)| part(x, from + i * share, d.len(), d));
         } else {
             let share = task_rows(rows, threads);
             dst.par_chunks_mut(share * n)
                 .zip(x.par_chunks(share * self.ins))
-                .for_each(|(d, x)| part(x, 0, n, d));
+                .for_each(|(d, x)| part(x, from, n, d));
         }
     }
 }
@@ -522,6 +533,21 @@ pub(crate) mod tests {
                     close(&sum, &plus, &format!("{what}, added"));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn some_outputs_are_that_part_of_the_product() {
+        if !have_fma() {
+            return;
+        }
+        let (rows, ins, outs) = (5, 40, 130);
+        let (x, w) = (noise(rows * ins, 3), noise(outs * ins, 5));
+        let p = Panels::new(&w, outs, ins);
+        let whole = p.mul(&x);
+        for (from, n) in [(0, 32), (32, 64), (96, 34), (128, 2)] {
+            let want: Vec<f32> = whole.chunks(outs).flat_map(|r| r[from..from + n].to_vec()).collect();
+            assert_eq!(p.mul_some(&x, from, n), want, "{from}+{n}");
         }
     }
 
