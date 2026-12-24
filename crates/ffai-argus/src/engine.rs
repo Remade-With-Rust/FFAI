@@ -161,19 +161,13 @@ struct Model {
     /// forcing every caller to own the engine mutably.
     decoder: Mutex<TextDecoder>,
     tokenizer: tokenizers::Tokenizer,
-    layout: PromptLayout,
-    image_token_id: u32,
     /// Every id that ends a turn. `<end_of_utterance>` is the one that
     /// actually fires for this checkpoint; the config's `eos_token_id` is kept
     /// beside it because a checkpoint that disagreed with its own tokenizer
     /// would otherwise run to the token budget every time.
     stop_ids: Vec<u32>,
-    /// Tokens of each `(rows, cols)` image block, tokenized once.
-    ///
-    /// A 17-tile still's block is 1088 `<image>` tokens and 34 markers — an
-    /// 8.5 KB string of nothing but added special tokens and newlines, whose
-    /// ids depend only on the grid. See [`assemble`].
-    block_ids: Mutex<BlockIds>,
+    /// The chat turn around an image: see [`Turn`].
+    turn: Turn,
     /// The text tower's position budget. Read from the checkpoint so the
     /// overflow error can name the real number rather than a guess, and so a
     /// larger SmolVLM raises the ceiling without a code change.
@@ -624,13 +618,13 @@ impl SmolVlm {
                 crate::preprocess::tile_geometry(i.width as usize, i.height as usize, split).0
             })
             .sum();
-        let planned_tokens = planned * m.layout.tokens_per_tile;
+        let planned_tokens = planned * m.turn.layout.tokens_per_tile;
         if planned_tokens >= m.max_positions {
             return Err(Error::Other(format!(
                 "argus: {} image(s) would contribute {planned_tokens} image tokens \
                  ({planned} tiles x {}), and the text tower holds {}. {}",
                 images.len(),
-                m.layout.tokens_per_tile,
+                m.turn.layout.tokens_per_tile,
                 m.max_positions,
                 if split {
                     "Stills are split into 17 tiles each; pass fewer images."
@@ -748,6 +742,133 @@ fn detokenise(m: &Model, out: &[u32], stops: &[String]) -> Result<String> {
     Ok(truncate_at_stop(&decoded, stops).trim().to_string())
 }
 
+/// What a user turn opens with. The first text of the prompt follows the colon
+/// directly, so with a text first the two are tokenized as one string.
+const TURN_OPEN: &str = "<|im_start|>User:";
+/// What closes the user turn and opens the answer.
+const TURN_CLOSE: &str = "<end_of_utterance>\nAssistant:";
+
+/// The chat template with everything tokenized that does not change between
+/// captions: the opening, the closing and every image block seen so far.
+///
+/// Every token an image block is made of is an ADDED special token with no
+/// strip or normalise flags, and this tokenizer has no post-processor, so the
+/// tokenizer splits added tokens out before it looks at anything else:
+/// tokenizing `text | block | text` as one string and as three gives the same
+/// ids. The closing starts with such a token too, and an image block starts and
+/// ends with one, so only the user's own text is left to tokenize per caption.
+struct Turn {
+    layout: PromptLayout,
+    image_token_id: u32,
+    /// [`TURN_OPEN`], for a prompt that starts with an image.
+    open: Vec<Slot>,
+    /// [`TURN_CLOSE`].
+    close: Vec<Slot>,
+    /// Tokens of each `(rows, cols)` image block, tokenized once.
+    ///
+    /// A 17-tile still's block is 1088 `<image>` tokens and 34 markers — an
+    /// 8.5 KB string of nothing but added special tokens and newlines, whose
+    /// ids depend only on the grid.
+    block_ids: Mutex<BlockIds>,
+}
+
+/// Append the tokens of `s` to `slots`.
+fn tokenize(
+    tokenizer: &tokenizers::Tokenizer,
+    image_token_id: u32,
+    s: &str,
+    slots: &mut Vec<Slot>,
+) -> Result<()> {
+    if !s.is_empty() {
+        // Ids only: `encode` also maps every token back to its place in the
+        // text, which nothing here reads.
+        let enc = tokenizer
+            .encode_fast(s, true)
+            .map_err(|e| Error::Model(format!("tokenize: {e}")))?;
+        push_ids(slots, enc.get_ids(), image_token_id);
+    }
+    Ok(())
+}
+
+impl Turn {
+    fn new(
+        tokenizer: &tokenizers::Tokenizer,
+        layout: PromptLayout,
+        image_token_id: u32,
+    ) -> Result<Self> {
+        let (mut open, mut close) = (Vec::new(), Vec::new());
+        tokenize(tokenizer, image_token_id, TURN_OPEN, &mut open)?;
+        tokenize(tokenizer, image_token_id, TURN_CLOSE, &mut close)?;
+        Ok(Self {
+            layout,
+            image_token_id,
+            open,
+            close,
+            block_ids: Mutex::new(std::collections::HashMap::new()),
+        })
+    }
+
+    /// The memoised tokens of a `(rows, cols)` image block.
+    fn block(
+        &self,
+        tokenizer: &tokenizers::Tokenizer,
+        rows: usize,
+        cols: usize,
+    ) -> Result<std::sync::Arc<[Slot]>> {
+        let cached = self
+            .block_ids
+            .lock()
+            .map_err(|_| Error::Other("argus: block-id cache poisoned".into()))?
+            .get(&(rows, cols))
+            .cloned();
+        if let Some(b) = cached {
+            return Ok(b);
+        }
+        let mut b = Vec::new();
+        let text = self.layout.image_block(rows, cols);
+        tokenize(tokenizer, self.image_token_id, &text, &mut b)?;
+        let b: std::sync::Arc<[Slot]> = b.into();
+        if let Ok(mut g) = self.block_ids.lock() {
+            g.insert((rows, cols), b.clone());
+        }
+        Ok(b)
+    }
+
+    /// The whole turn for `segs`.
+    fn slots(&self, tokenizer: &tokenizers::Tokenizer, segs: &[Seg<'_>]) -> Result<Vec<Slot>> {
+        let mut slots: Vec<Slot> = Vec::with_capacity(128);
+        // Text not yet tokenized. `open` is set until something follows the
+        // opening, because what follows decides how the opening is tokenized.
+        let mut buf = String::new();
+        let mut open = true;
+        for seg in segs {
+            match seg {
+                Seg::Text("") => {}
+                Seg::Text(t) => {
+                    if std::mem::take(&mut open) {
+                        buf.push_str(TURN_OPEN);
+                    }
+                    buf.push_str(t);
+                }
+                Seg::Block(r, c) => {
+                    if std::mem::take(&mut open) {
+                        slots.extend_from_slice(&self.open);
+                    }
+                    tokenize(tokenizer, self.image_token_id, &buf, &mut slots)?;
+                    buf.clear();
+                    slots.extend_from_slice(&self.block(tokenizer, *r, *c)?);
+                }
+            }
+        }
+        if open {
+            slots.extend_from_slice(&self.open);
+        }
+        tokenize(tokenizer, self.image_token_id, &buf, &mut slots)?;
+        slots.extend_from_slice(&self.close);
+        Ok(slots)
+    }
+}
+
 /// Chat template, tokenize, embed, splice: the assembled `inputs_embeds` and
 /// how many positions it holds.
 ///
@@ -760,58 +881,7 @@ fn assemble(
     blocks: &[Tensor],
     planned_tokens: usize,
 ) -> Result<(usize, Tensor)> {
-    // The chat turn, tokenized a segment at a time.
-    //
-    // Every token an image block is made of is an ADDED special token with no
-    // strip or normalise flags, and this tokenizer has no post-processor, so
-    // the tokenizer splits added tokens out before it looks at anything else:
-    // tokenizing `text | block | text` as one string and as three gives the
-    // same ids. That makes a block's ids a function of `(rows, cols)` alone,
-    // computed once ([`Model::block_ids`]), and leaves only the user's text and
-    // the template to tokenize per caption -- ~100 bytes instead of 8.5 KB.
-    let tokenize = |s: &str, slots: &mut Vec<Slot>| -> Result<()> {
-        if !s.is_empty() {
-            let enc = m
-                .tokenizer
-                // Ids only: `encode` also maps every token back to its place
-                // in the text, which nothing here reads.
-                .encode_fast(s, true)
-                .map_err(|e| Error::Model(format!("tokenize: {e}")))?;
-            push_ids(slots, enc.get_ids(), m.image_token_id);
-        }
-        Ok(())
-    };
-    let mut slots: Vec<Slot> = Vec::with_capacity(128);
-    let mut buf = String::from("<|im_start|>User:");
-    for seg in segs {
-        match seg {
-            Seg::Text(t) => buf.push_str(t),
-            Seg::Block(r, c) => {
-                tokenize(&buf, &mut slots)?;
-                buf.clear();
-                let cached = m
-                    .block_ids
-                    .lock()
-                    .map_err(|_| Error::Other("argus: block-id cache poisoned".into()))?
-                    .get(&(*r, *c))
-                    .cloned();
-                let block = if let Some(b) = cached {
-                    b
-                } else {
-                    let mut b = Vec::new();
-                    tokenize(&m.layout.image_block(*r, *c), &mut b)?;
-                    let b: std::sync::Arc<[Slot]> = b.into();
-                    if let Ok(mut g) = m.block_ids.lock() {
-                        g.insert((*r, *c), b.clone());
-                    }
-                    b
-                };
-                slots.extend_from_slice(&block);
-            }
-        }
-    }
-    buf.push_str("<end_of_utterance>\nAssistant:");
-    tokenize(&buf, &mut slots)?;
+    let slots = m.turn.slots(&m.tokenizer, segs)?;
     let (n_text, n_image) = count_slots(&slots);
     let positions = n_text + n_image;
     // Backstop. The geometry check bounds the IMAGE tokens; this catches a
@@ -858,7 +928,7 @@ impl SmolVlm {
     ) -> Result<Tensor> {
         let m = self.model()?;
         let segs = [Seg::Block(rows, cols), Seg::Text(question)];
-        let planned = (rows * cols + 1) * m.layout.tokens_per_tile;
+        let planned = (rows * cols + 1) * m.turn.layout.tokens_per_tile;
         let dec = m
             .decoder
             .lock()
@@ -1056,11 +1126,9 @@ fn build(
 
     Ok(Model {
         vision,
-        block_ids: Mutex::new(std::collections::HashMap::new()),
+        turn: Turn::new(&tokenizer, layout, image_token_id)?,
         decoder: Mutex::new(decoder),
         tokenizer,
-        layout,
-        image_token_id,
         stop_ids,
         max_positions,
         device,
@@ -1152,6 +1220,35 @@ mod tests {
             let s = format!("<|im_start|>User:{q}<end_of_utterance>\nAssistant:");
             let (with, without) = (tk.encode(&*s, true).unwrap(), tk.encode_fast(&*s, true).unwrap());
             assert_eq!(with.get_ids(), without.get_ids(), "{q:?}");
+        }
+    }
+
+    #[test]
+    fn a_turn_in_pieces_has_the_ids_of_the_whole_string() {
+        let tk = mini_tokenizer();
+        let image = tk.token_to_id("<image>").unwrap();
+        let layout = PromptLayout::default().with_geometry(64, 16, 2);
+        let turn = Turn::new(&tk, layout.clone(), image).unwrap();
+        let check = |segs: &[Seg<'_>]| {
+            let mut whole = String::from(TURN_OPEN);
+            for seg in segs {
+                match seg {
+                    Seg::Text(t) => whole.push_str(t),
+                    Seg::Block(r, c) => whole.push_str(&layout.image_block(*r, *c)),
+                }
+            }
+            whole.push_str(TURN_CLOSE);
+            let mut want = Vec::new();
+            push_ids(&mut want, tk.encode(&*whole, true).unwrap().get_ids(), image);
+            assert_eq!(turn.slots(&tk, segs).unwrap(), want, "{whole:?}");
+        };
+        check(&[]);
+        for q in QUESTIONS {
+            check(&[Seg::Text(q)]);
+            check(&[Seg::Block(1, 1), Seg::Text(q)]);
+            check(&[Seg::Text(q), Seg::Block(1, 1)]);
+            check(&[Seg::Block(1, 1), Seg::Text(q), Seg::Block(1, 1), Seg::Text(q)]);
+            check(&[Seg::Text(q), Seg::Text(q), Seg::Block(1, 1), Seg::Block(1, 1)]);
         }
     }
 
