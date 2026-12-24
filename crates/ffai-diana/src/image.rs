@@ -502,7 +502,7 @@ mod tests {
         for stride in 0..16usize {
             for at in [0usize, 1, 2] {
                 for n in [0usize, 7, 8, 9, 31, 256, 300] {
-                    let line: Vec<u8> = (0..at + n.max(1) * stride + 1).map(|i| (i * 167 + i / 256) as u8).collect();
+                    let line: Vec<u8> = (0..=at + n.max(1) * stride).map(|i| (i * 167 + i / 256) as u8).collect();
                     let mut got = vec![f32::NAN; n];
                     // SAFETY: AVX2 checked above.
                     #[allow(unsafe_code)]
