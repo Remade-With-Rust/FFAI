@@ -65,6 +65,15 @@ pub struct Tokenizer {
     pub chat_template: Option<String>,
 }
 
+/// One word's work space, kept across the words of a text.
+#[derive(Default)]
+struct WordBuf {
+    /// The word in the byte alphabet.
+    mapped: String,
+    /// Its tokens as pairs merge.
+    syms: Vec<u32>,
+}
+
 /// GPT-2's map from bytes to printable chars: printable Latin-1 bytes map to themselves, the
 /// rest to U+0100 onwards in byte order.
 fn byte_alphabet() -> [char; 256] {
@@ -228,16 +237,17 @@ impl Tokenizer {
         if bos && let Some(b) = self.bos {
             out.push(b);
         }
+        let mut buf = WordBuf::default();
         let mut rest = text;
         while !rest.is_empty() {
             match self.next_special(rest) {
                 Some((at, len, id)) => {
-                    self.encode_plain(&rest[..at], &mut out);
+                    self.encode_plain(&rest[..at], &mut buf, &mut out);
                     out.push(id);
                     rest = &rest[at + len..];
                 }
                 None => {
-                    self.encode_plain(rest, &mut out);
+                    self.encode_plain(rest, &mut buf, &mut out);
                     break;
                 }
             }
@@ -271,22 +281,26 @@ impl Tokenizer {
         None
     }
 
-    fn encode_plain(&self, text: &str, out: &mut Vec<u32>) {
+    fn encode_plain(&self, text: &str, buf: &mut WordBuf, out: &mut Vec<u32>) {
         for word in split_llama3(text) {
-            self.encode_word(word, out);
+            self.encode_word(word, buf, out);
         }
     }
 
-    fn encode_word(&self, word: &str, out: &mut Vec<u32>) {
-        let mapped: String = word.bytes().map(|b| self.byte_char[b as usize]).collect();
-        if let Some(&id) = self.vocab.get(&mapped) {
+    fn encode_word(&self, word: &str, buf: &mut WordBuf, out: &mut Vec<u32>) {
+        let WordBuf { mapped, syms } = buf;
+        mapped.clear();
+        mapped.extend(word.bytes().map(|b| self.byte_char[b as usize]));
+        if let Some(&id) = self.vocab.get(mapped.as_str()) {
             out.push(id);
             return;
         }
-        let mut syms: Vec<u32> = mapped
-            .chars()
-            .filter_map(|c| self.vocab.get(c.encode_utf8(&mut [0; 4]) as &str).copied())
-            .collect();
+        syms.clear();
+        syms.extend(
+            mapped
+                .chars()
+                .filter_map(|c| self.vocab.get(c.encode_utf8(&mut [0; 4]) as &str).copied()),
+        );
         loop {
             let mut best: Option<(u32, usize, u32)> = None;
             for i in 0..syms.len().saturating_sub(1) {
@@ -300,7 +314,7 @@ impl Tokenizer {
             syms[i] = merged;
             syms.remove(i + 1);
         }
-        out.extend(syms);
+        out.extend_from_slice(syms);
     }
 
     /// The bytes `id` decodes to (a special's own text); empty for an unknown id.
