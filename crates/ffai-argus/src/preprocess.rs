@@ -457,8 +457,8 @@ pub fn resize_lanczos_u8(
     out.par_chunks_mut(wide)
         .enumerate()
         .for_each_init(
-            || vec![0i32; wide],
-            |acc, (y, orow)| {
+            || (vec![0i32; wide], Vec::<(usize, i32)>::new()),
+            |(acc, rows), (y, orow)| {
                 let win = &t.wins[y];
                 let (start, row) = (win.start, t.weights(win));
                 #[cfg(target_arch = "x86_64")]
@@ -466,10 +466,11 @@ pub fn resize_lanczos_u8(
                     // SAFETY: `avx2` was probed by `have_avx2()` above.
                     #[allow(unsafe_code)]
                     unsafe {
-                        vertical_row_avx2(acc, orow, &mid, start, row, wide);
+                        vertical_row_avx2(rows, acc, orow, &mid, start, row, wide);
                     }
                     return;
                 }
+                let _ = rows;
                 vertical_row(acc, orow, &mid, start, row, wide);
             },
         );
@@ -551,17 +552,91 @@ fn horizontal_row(orow: &mut [u8], srow: &[u8], t: &FixedTaps, channels: usize) 
     }
 }
 
-/// [`vertical_row`] compiled for AVX2: the same integer arithmetic, so the
-/// bytes are identical; `vpmulld` makes the i32 AXPY eight lanes wide where the
-/// SSE2 baseline (no `pmulld`) has to emulate the multiply.
+/// [`vertical_row`] with AVX2: the same integers, so the same bytes.
+///
+/// 64 samples of the output row sit in eight registers while every tap is added
+/// to them, so the sums never travel through memory between two taps. `rows` is
+/// scratch: where each tap's source row begins, and its weight.
+///
+/// aarch64 and wasm32 run [`vertical_row`], whose loop their baseline vectors
+/// already widen.
 ///
 /// # Safety
 /// The caller must have verified `avx2`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(unsafe_code)]
-unsafe fn vertical_row_avx2(acc: &mut [i32], orow: &mut [u8], mid: &[u8], start: usize, taps: &[i32], wide: usize) {
-    vertical_row(acc, orow, mid, start, taps, wide);
+unsafe fn vertical_row_avx2(
+    rows: &mut Vec<(usize, i32)>,
+    acc: &mut [i32],
+    orow: &mut [u8],
+    mid: &[u8],
+    start: usize,
+    taps: &[i32],
+    wide: usize,
+) {
+    use std::arch::x86_64::{
+        __m256i, _mm_loadl_epi64, _mm256_add_epi32, _mm256_cvtepu8_epi32, _mm256_mullo_epi32,
+        _mm256_set1_epi32, _mm256_storeu_si256,
+    };
+    rows.clear();
+    let taps = taps.iter().enumerate().filter(|&(_, &w)| w != 0);
+    rows.extend(taps.map(|(kk, &w)| ((start + kk) * wide, w)));
+    assert!(
+        acc.len() == wide && rows.iter().all(|&(at, _)| at + wide <= mid.len()),
+        "a tap outside the image"
+    );
+
+    let seed = 1 << (PRECISION_BITS - 1);
+    // `$sum += $w * the eight samples $at bytes into this tap's tile`.
+    macro_rules! add {
+        ($sum:ident, $p:expr, $at:expr, $w:expr) => {
+            // SAFETY: the caller's tile keeps `$at + 8` samples inside the row.
+            let s = unsafe { _mm256_cvtepu8_epi32(_mm_loadl_epi64($p.add($at).cast())) };
+            $sum = _mm256_add_epi32($sum, _mm256_mullo_epi32(s, $w));
+        };
+    }
+    let mut x = 0;
+    while x + 64 <= wide {
+        let s = _mm256_set1_epi32(seed);
+        let (mut a, mut b, mut c, mut d) = (s, s, s, s);
+        let (mut e, mut f, mut g, mut h) = (s, s, s, s);
+        for &(at, w) in rows.iter() {
+            // SAFETY: `at + wide <= mid.len()` (asserted) and `x + 64 <= wide`.
+            let p = unsafe { mid.as_ptr().add(at + x) };
+            let w = _mm256_set1_epi32(w);
+            add!(a, p, 0, w);
+            add!(b, p, 8, w);
+            add!(c, p, 16, w);
+            add!(d, p, 24, w);
+            add!(e, p, 32, w);
+            add!(f, p, 40, w);
+            add!(g, p, 48, w);
+            add!(h, p, 56, w);
+        }
+        for (i, v) in [a, b, c, d, e, f, g, h].into_iter().enumerate() {
+            // SAFETY: `x + 64 <= wide == acc.len()`.
+            unsafe { _mm256_storeu_si256(acc.as_mut_ptr().add(x + 8 * i).cast::<__m256i>(), v) };
+        }
+        x += 64;
+    }
+    while x + 8 <= wide {
+        let mut a = _mm256_set1_epi32(seed);
+        for &(at, w) in rows.iter() {
+            // SAFETY: as above, with `x + 8 <= wide`.
+            let p = unsafe { mid.as_ptr().add(at + x) };
+            add!(a, p, 0, _mm256_set1_epi32(w));
+        }
+        // SAFETY: `x + 8 <= wide == acc.len()`.
+        unsafe { _mm256_storeu_si256(acc.as_mut_ptr().add(x).cast::<__m256i>(), a) };
+        x += 8;
+    }
+    for (x, a) in acc.iter_mut().enumerate().skip(x) {
+        *a = rows.iter().fold(seed, |a, &(at, w)| a + i32::from(mid[at + x]) * w);
+    }
+    for (o, &a) in orow.iter_mut().zip(acc.iter()) {
+        *o = clip8(a);
+    }
 }
 
 /// [`horizontal_row`] compiled for AVX2 -- same arithmetic, byte-identical.
@@ -995,6 +1070,33 @@ mod tests {
         let t = build_fixed_taps(1536, 512);
         let w = t.weights(&t.wins[256]);
         assert_eq!((w.len(), w.iter().filter(|&&w| w == 0).count()), (18, 5));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_avx2_vertical_row_matches_scalar() {
+        if !have_avx2() {
+            return;
+        }
+        let (mut rows, taps) = (Vec::new(), [90_000, -400_000, 0, 5_000_000, 0, -495_696]);
+        for wide in [1, 7, 8, 9, 63, 64, 65, 72, 127, 128, 191, 200] {
+            let mid = noise(wide * 9);
+            for n in 0..=taps.len() {
+                for start in 0..=9 - n {
+                    let (mut acc, mut want, mut got) =
+                        (vec![7; wide], vec![0; wide], vec![0; wide]);
+                    vertical_row(&mut acc, &mut want, &mid, start, &taps[..n], wide);
+                    // SAFETY: AVX2 was probed above.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        vertical_row_avx2(
+                            &mut rows, &mut acc, &mut got, &mid, start, &taps[..n], wide,
+                        );
+                    }
+                    assert_eq!(got, want, "{wide} samples, {n} taps from row {start}");
+                }
+            }
+        }
     }
 
     #[test]
