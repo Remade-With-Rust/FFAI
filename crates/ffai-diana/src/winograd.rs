@@ -219,14 +219,13 @@ fn input_transform(xs: &[f32], c_in: usize, h: usize, w: usize, avx2: bool) -> V
     // The last row stays zero: it stands for the rows above and below.
     let mut odd = vec![0f32; (h + 1) * pw];
     let mut even = vec![0f32; (h + 1) * pw];
-    let mut tmp = vec![0f32; 16 * tw];
     let out = v.as_mut_ptr();
     for (ci, plane) in xs[..c_in * h * w].chunks_exact(h * w).enumerate() {
         for ((row, e), o) in plane.chunks_exact(w).zip(even.chunks_exact_mut(pw)).zip(odd.chunks_exact_mut(pw)) {
             split_row(row, e, o, avx2);
         }
-        // SAFETY: `odd`, `even` and `tmp` are sized just above as `Forward`
-        // asks; output plane `k` of channel `ci` is `k * c_in * t + ci * t ..`
+        // SAFETY: `odd` and `even` are sized just above as `Forward` asks;
+        // output plane `k` of channel `ci` is `k * c_in * t + ci * t ..`
         // `+ t`, inside `v` for `k < 16`; SSE2 is part of `x86_64`
         // and `avx2` was checked by the caller.
         #[allow(unsafe_code)]
@@ -234,7 +233,6 @@ fn input_transform(xs: &[f32], c_in: usize, h: usize, w: usize, avx2: bool) -> V
             let p = Forward {
                 odd: odd.as_ptr(),
                 even: even.as_ptr(),
-                tmp: tmp.as_mut_ptr(),
                 out: out.add(ci * t),
                 stride: c_in * t,
                 h,
@@ -264,18 +262,15 @@ fn output_transform(ms: &[f32], c_out: usize, h: usize, w: usize, out: &mut [f32
     if out.is_empty() {
         return;
     }
-    let mut tmp = vec![0f32; 10 * tw];
     for (co, plane) in out.chunks_exact_mut(h * w).enumerate() {
         // SAFETY: input plane `k` of channel `co` is `k * c_out * t + co * t ..`
-        // `+ t`, inside `ms` for `k < 16`; `tmp` is sized just above; `plane`
-        // is exactly `h * w`; SSE2 is part of `x86_64` and `avx2` was checked
-        // by the caller.
+        // `+ t`, inside `ms` for `k < 16`; `plane` is exactly `h * w`; SSE2 is
+        // part of `x86_64` and `avx2` was checked by the caller.
         #[allow(unsafe_code)]
         unsafe {
             let p = Inverse {
                 m: ms.as_ptr().add(co * t),
                 stride: c_out * t,
-                tmp: tmp.as_mut_ptr(),
                 out: plane.as_mut_ptr(),
                 h,
                 w,

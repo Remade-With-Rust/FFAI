@@ -24,8 +24,6 @@ pub struct Forward {
     pub odd: *const f32,
     /// Even samples of each source row, zero padded; same shape as `odd`.
     pub even: *const f32,
-    /// Scratch of `16 * tw` floats.
-    pub tmp: *mut f32,
     /// First of the sixteen `th * tw` output planes, `stride` floats apart.
     pub out: *mut f32,
     pub stride: usize,
@@ -40,8 +38,6 @@ pub struct Inverse {
     /// First of the sixteen `th * tw` input planes, `stride` floats apart.
     pub m: *const f32,
     pub stride: usize,
-    /// Scratch of `10 * tw` floats.
-    pub tmp: *mut f32,
     /// The `h * w` output plane.
     pub out: *mut f32,
     pub h: usize,
@@ -63,131 +59,128 @@ macro_rules! plane_transforms {
             /// Two registers of `y0` and `y1` to `y0[0], y1[0], y0[1], ..`.
             $interleave
 
-            /// `o = (d0 - d2, d1 + d2, d2 - d1, d1 - d3)` over `n` elements.
+            /// Four output rows of the forward transform, `tw` tiles long.
+            ///
+            /// The four columns of a tile are `odd[x], even[x], odd[x + 1],
+            /// even[x + 1]`. `a` and `b` are the `(odd, even)` halves of two
+            /// source rows; `t = a - b` (`a + b` without `SUB`) is one row of
+            /// tiles combined over their rows, and the result is
+            /// `o = (t0 - t2, t1 + t2, t2 - t1, t1 - t3)`.
             ///
             /// # Safety
             ///
-            /// Every pointer is valid for `n` floats and no `o` overlaps a `d`
-            /// or another `o`.
+            /// `a` and `b` are valid for `tw + 1` floats, `o` for `tw`, and no
+            /// `o` overlaps a source or another `o`.
             #[inline]
             #[target_feature(enable = $feature)]
-            unsafe fn forward_row(n: usize, d: [*const f32; 4], o: [*mut f32; 4]) {
+            unsafe fn forward_row<const SUB: bool>(tw: usize, a: [*const f32; 2], b: [*const f32; 2], o: [*mut f32; 4]) {
+                if tw < LANES {
+                    for x in 0..tw {
+                        // SAFETY: `x < tw`, and a column reads at most one
+                        // float further.
+                        unsafe {
+                            let column = |c: usize| {
+                                let (p, q) = (*a[c % 2].add(x + c / 2), *b[c % 2].add(x + c / 2));
+                                if SUB { p - q } else { p + q }
+                            };
+                            let (t0, t1, t2, t3) = (column(0), column(1), column(2), column(3));
+                            *o[0].add(x) = t0 - t2;
+                            *o[1].add(x) = t1 + t2;
+                            *o[2].add(x) = t2 - t1;
+                            *o[3].add(x) = t1 - t3;
+                        }
+                    }
+                    return;
+                }
                 let step = |x: usize| {
-                    // SAFETY: every use has `x + LANES <= n`.
+                    // SAFETY: every use has `x + LANES <= tw`, and a column
+                    // reads at most one float further.
                     unsafe {
-                        let (d0, d1) = ($load(d[0].add(x)), $load(d[1].add(x)));
-                        let (d2, d3) = ($load(d[2].add(x)), $load(d[3].add(x)));
-                        $store(o[0].add(x), $sub(d0, d2));
-                        $store(o[1].add(x), $add(d1, d2));
-                        $store(o[2].add(x), $sub(d2, d1));
-                        $store(o[3].add(x), $sub(d1, d3));
+                        let column = |c: usize| {
+                            let (p, q) = ($load(a[c % 2].add(x + c / 2)), $load(b[c % 2].add(x + c / 2)));
+                            if SUB { $sub(p, q) } else { $add(p, q) }
+                        };
+                        let (t0, t1, t2, t3) = (column(0), column(1), column(2), column(3));
+                        $store(o[0].add(x), $sub(t0, t2));
+                        $store(o[1].add(x), $add(t1, t2));
+                        $store(o[2].add(x), $sub(t2, t1));
+                        $store(o[3].add(x), $sub(t1, t3));
                     }
                 };
                 let mut x = 0;
-                while x + LANES <= n {
+                while x + LANES <= tw {
                     step(x);
                     x += LANES;
                 }
-                if x < n {
-                    if n >= LANES {
-                        step(n - LANES);
-                    } else {
-                        for x in 0..n {
-                            // SAFETY: `x < n`.
-                            unsafe {
-                                let (d0, d1) = (*d[0].add(x), *d[1].add(x));
-                                let (d2, d3) = (*d[2].add(x), *d[3].add(x));
-                                *o[0].add(x) = d0 - d2;
-                                *o[1].add(x) = d1 + d2;
-                                *o[2].add(x) = d2 - d1;
-                                *o[3].add(x) = d1 - d3;
-                            }
-                        }
-                    }
+                if x < tw {
+                    step(tw - LANES);
                 }
             }
 
-            /// `o = (m0 + m1 + m2, m1 - m2 - m3)` over `n` elements.
+            /// One output row of the inverse transform, `w` floats long.
+            ///
+            /// Plane `k * 4 + c` holds `m[k][c]` of every tile. For the first
+            /// row of a tile the columns are `t = m0 + m1 + m2` over `k`, for
+            /// the `SECOND` `t = m1 - m2 - m3`; two neighbours of the row are
+            /// `t0 + t1 + t2` and `t1 - t2 - t3`.
             ///
             /// # Safety
             ///
-            /// As [`forward_row`].
+            /// `m + p * s` is valid for `w.div_ceil(2)` floats for all sixteen
+            /// `p`, `row` for `w`, and `row` overlaps none of them.
             #[inline]
             #[target_feature(enable = $feature)]
-            unsafe fn inverse_row(n: usize, m: [*const f32; 4], o: [*mut f32; 2]) {
-                let step = |x: usize| {
-                    // SAFETY: every use has `x + LANES <= n`.
-                    unsafe {
-                        let (m1, m2) = ($load(m[1].add(x)), $load(m[2].add(x)));
-                        let a = $add($add($load(m[0].add(x)), m1), m2);
-                        let b = $sub($sub(m1, m2), $load(m[3].add(x)));
-                        $store(o[0].add(x), a);
-                        $store(o[1].add(x), b);
-                    }
-                };
-                let mut x = 0;
-                while x + LANES <= n {
-                    step(x);
-                    x += LANES;
-                }
-                if x < n {
-                    if n >= LANES {
-                        step(n - LANES);
-                    } else {
-                        for x in 0..n {
-                            // SAFETY: `x < n`.
-                            unsafe {
-                                let (m0, m1) = (*m[0].add(x), *m[1].add(x));
-                                let (m2, m3) = (*m[2].add(x), *m[3].add(x));
-                                *o[0].add(x) = m0 + m1 + m2;
-                                *o[1].add(x) = m1 - m2 - m3;
-                            }
-                        }
-                    }
-                }
-            }
-
-            /// `row[2x] = y0[x]`, `row[2x + 1] = y1[x]` for `2x + 1 < w`, and
-            /// the lone last `y0` of an odd `w`.
-            ///
-            /// # Safety
-            ///
-            /// `y0` is valid for `w.div_ceil(2)` floats, `y1` for `w / 2`,
-            /// `row` for `w`, and `row` overlaps neither.
-            #[inline]
-            #[target_feature(enable = $feature)]
-            unsafe fn interleave_row(w: usize, y0: *const f32, y1: *const f32, row: *mut f32) {
+            unsafe fn inverse_row<const SECOND: bool>(w: usize, m: *const f32, s: usize, row: *mut f32) {
                 let n = w / 2;
-                let step = |x: usize| {
-                    // SAFETY: every use has `x + LANES <= n`, so the two
-                    // stores end at `2 * n <= w`.
+                let pair = |x: usize| {
+                    // SAFETY: every use has `x < w.div_ceil(2)`.
                     unsafe {
-                        let (lo, hi) = interleave($load(y0.add(x)), $load(y1.add(x)));
-                        $store(row.add(2 * x), lo);
-                        $store(row.add(2 * x + LANES), hi);
+                        let column = |c: usize| {
+                            let at = |k: usize| *m.add((4 * k + c) * s + x);
+                            if SECOND { at(1) - at(2) - at(3) } else { at(0) + at(1) + at(2) }
+                        };
+                        let (t0, t1, t2, t3) = (column(0), column(1), column(2), column(3));
+                        (t0 + t1 + t2, t1 - t2 - t3)
                     }
                 };
-                let mut x = 0;
-                while x + LANES <= n {
-                    step(x);
-                    x += LANES;
-                }
-                if x < n {
-                    if n >= LANES {
-                        step(n - LANES);
-                    } else {
-                        for x in 0..n {
-                            // SAFETY: `x < n`, so `2 * x + 1 < w`.
-                            unsafe {
-                                *row.add(2 * x) = *y0.add(x);
-                                *row.add(2 * x + 1) = *y1.add(x);
-                            }
+                if n < LANES {
+                    for x in 0..n {
+                        let (y0, y1) = pair(x);
+                        // SAFETY: `x < n`, so `2 * x + 1 < w`.
+                        unsafe {
+                            *row.add(2 * x) = y0;
+                            *row.add(2 * x + 1) = y1;
                         }
+                    }
+                } else {
+                    let step = |x: usize| {
+                        // SAFETY: every use has `x + LANES <= n`, so the loads
+                        // stay in their plane rows and the two stores end at
+                        // `2 * n <= w`.
+                        unsafe {
+                            let column = |c: usize| {
+                                let at = |k: usize| $load(m.add((4 * k + c) * s + x));
+                                if SECOND { $sub($sub(at(1), at(2)), at(3)) } else { $add($add(at(0), at(1)), at(2)) }
+                            };
+                            let (t0, t1, t2, t3) = (column(0), column(1), column(2), column(3));
+                            let (lo, hi) = interleave($add($add(t0, t1), t2), $sub($sub(t1, t2), t3));
+                            $store(row.add(2 * x), lo);
+                            $store(row.add(2 * x + LANES), hi);
+                        }
+                    };
+                    let mut x = 0;
+                    while x + LANES <= n {
+                        step(x);
+                        x += LANES;
+                    }
+                    if x < n {
+                        step(n - LANES);
                     }
                 }
                 if w % 2 == 1 {
-                    // SAFETY: `y0` holds `n + 1` floats when `w` is odd.
-                    unsafe { *row.add(w - 1) = *y0.add(n) }
+                    // The right half of the last tile lies outside the image.
+                    // SAFETY: `n` is the last tile of an odd `w`.
+                    unsafe { *row.add(w - 1) = pair(n).0 }
                 }
             }
 
@@ -196,8 +189,8 @@ macro_rules! plane_transforms {
             /// # Safety
             ///
             /// The fields of [`Forward`] address what their documentation says,
-            /// `th == h.div_ceil(2)`, the scratch and the output overlap
-            /// nothing else, and the CPU has the feature of this module.
+            /// `th == h.div_ceil(2)`, the output overlaps nothing else, and
+            /// the CPU has the feature of this module.
             #[target_feature(enable = $feature)]
             pub unsafe fn forward(p: &Forward) {
                 let (h, tw, s) = (p.h, p.tw, p.stride);
@@ -205,8 +198,7 @@ macro_rules! plane_transforms {
                     // SAFETY: source rows `2 * ty - 1 ..= 2 * ty + 2` that lie
                     // outside `0..h` read the row of zeros at index `h`. Column
                     // offsets 0 and 1 leave `tw` floats in a row of `tw + 1`.
-                    // The scratch holds sixteen rows of `tw`; the output row is
-                    // `ty < th` of a `th * tw` plane.
+                    // The output row is `ty < th` of a `th * tw` plane.
                     unsafe {
                         let at = |r: usize, base: *const f32| {
                             // Row `2 * ty + r - 1`; above the image it wraps
@@ -216,30 +208,15 @@ macro_rules! plane_transforms {
                         };
                         let odd = [at(0, p.odd), at(1, p.odd), at(2, p.odd), at(3, p.odd)];
                         let even = [at(0, p.even), at(1, p.even), at(2, p.even), at(3, p.even)];
-                        // Rows combined, per tile column `c`: `tmp[k][c]`.
-                        for c in 0..4 {
-                            let (src, off) = (if c % 2 == 0 { &odd } else { &even }, c / 2);
-                            forward_row(
-                                tw,
-                                [src[0].add(off), src[1].add(off), src[2].add(off), src[3].add(off)],
-                                [
-                                    p.tmp.add(c * tw),
-                                    p.tmp.add((4 + c) * tw),
-                                    p.tmp.add((8 + c) * tw),
-                                    p.tmp.add((12 + c) * tw),
-                                ],
-                            );
-                        }
-                        // Columns combined, per row `k`.
-                        for k in 0..4 {
-                            let t = p.tmp.add(k * 4 * tw).cast_const();
+                        let row = |r: usize| [odd[r], even[r]];
+                        let out = |k: usize| {
                             let o = p.out.add(k * 4 * s + ty * tw);
-                            forward_row(
-                                tw,
-                                [t, t.add(tw), t.add(2 * tw), t.add(3 * tw)],
-                                [o, o.add(s), o.add(2 * s), o.add(3 * s)],
-                            );
-                        }
+                            [o, o.add(s), o.add(2 * s), o.add(3 * s)]
+                        };
+                        forward_row::<true>(tw, row(0), row(2), out(0));
+                        forward_row::<false>(tw, row(1), row(2), out(1));
+                        forward_row::<true>(tw, row(2), row(1), out(2));
+                        forward_row::<true>(tw, row(1), row(3), out(3));
                     }
                 }
             }
@@ -249,31 +226,21 @@ macro_rules! plane_transforms {
             /// # Safety
             ///
             /// The fields of [`Inverse`] address what their documentation says,
-            /// `th == h.div_ceil(2)`, `tw == w.div_ceil(2)`, the scratch and
-            /// the output overlap nothing else, and the CPU has the feature of
-            /// this module.
+            /// `th == h.div_ceil(2)`, `tw == w.div_ceil(2)`, the output
+            /// overlaps nothing else, and the CPU has the feature of this
+            /// module.
             #[target_feature(enable = $feature)]
             pub unsafe fn inverse(p: &Inverse) {
                 let (tw, s) = (p.tw, p.stride);
                 for ty in 0..p.th {
-                    // SAFETY: input row `ty < th` of each plane; the scratch
-                    // holds ten rows of `tw`; output rows are
-                    // written only below `h`.
+                    // SAFETY: input row `ty < th` of each plane; output rows
+                    // are written only below `h`.
                     unsafe {
-                        for c in 0..4 {
-                            let m = p.m.add(c * s + ty * tw);
-                            inverse_row(
-                                tw,
-                                [m, m.add(4 * s), m.add(8 * s), m.add(12 * s)],
-                                [p.tmp.add(c * tw), p.tmp.add((4 + c) * tw)],
-                            );
-                        }
+                        let m = p.m.add(ty * tw);
+                        inverse_row::<false>(p.w, m, s, p.out.add(2 * ty * p.w));
                         // The second row of the last tile row may not exist.
-                        for r in 0..(p.h - 2 * ty).min(2) {
-                            let t = p.tmp.add(r * 4 * tw).cast_const();
-                            let (y0, y1) = (p.tmp.add(8 * tw), p.tmp.add(9 * tw));
-                            inverse_row(tw, [t, t.add(tw), t.add(2 * tw), t.add(3 * tw)], [y0, y1]);
-                            interleave_row(p.w, y0, y1, p.out.add((2 * ty + r) * p.w));
+                        if 2 * ty + 1 < p.h {
+                            inverse_row::<true>(p.w, m, s, p.out.add((2 * ty + 1) * p.w));
                         }
                     }
                 }
