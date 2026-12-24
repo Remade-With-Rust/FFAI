@@ -176,6 +176,55 @@ impl Epilogue {
     }
 }
 
+/// Softmax over the last dimension, in place, a row at a time.
+///
+/// The head has 18,385 classes per timestep. Candle's softmax walks them five
+/// times — max, subtract, `exp`, sum, divide — into three buffers of the full
+/// size; here each row gets the house row kernels (max, then `exp` and sum
+/// together) and one division, where it lies. The kernel's `exp` is a
+/// polynomial, about 4e-6 relative off libm's, so this is close to candle's
+/// answer and not bit-equal to it. `FFAI_SVTR_FUSED=0` runs candle's.
+struct SoftmaxRows;
+
+impl candle_core::InplaceOp1 for SoftmaxRows {
+    fn name(&self) -> &'static str {
+        "ffai-svtr-softmax"
+    }
+
+    fn cpu_fwd(
+        &self,
+        s: &mut candle_core::CpuStorage,
+        l: &candle_core::Layout,
+    ) -> Result<()> {
+        let candle_core::CpuStorage::F32(data) = s else {
+            candle_core::bail!("ffai-svtr-softmax: f32 only")
+        };
+        let Some((o0, o1)) = l.contiguous_offsets() else {
+            candle_core::bail!("ffai-svtr-softmax: non-contiguous input")
+        };
+        let n = l.shape().dims().last().copied().unwrap_or(1).max(1);
+        let kernels = ffai_core::fastmath::row_kernels();
+        for row in data[o0..o1].chunks_exact_mut(n) {
+            let max = (kernels.max)(row);
+            // `max` is the row's own, which is this kernel's precondition.
+            let sum = (kernels.exp_sub_rowmax_sum)(row, max);
+            for v in row {
+                *v /= sum;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// [`SoftmaxRows`] on a tensor this module has just computed and holds alone.
+fn softmax_rows(y: Tensor) -> Result<Tensor> {
+    if !(fused() && y.device().is_cpu() && y.dtype() == DType::F32 && y.is_contiguous()) {
+        return softmax(&y, D::Minus1);
+    }
+    y.inplace_op1(&SoftmaxRows)?;
+    Ok(y)
+}
+
 impl candle_core::CustomOp1 for Epilogue {
     fn name(&self) -> &'static str {
         "ffai-svtr-epilogue"
@@ -649,7 +698,9 @@ impl Svtr {
         let x = hd.squeeze(2)?.transpose(1, 2)?.contiguous()?;
         let y = Self::linear(&x, &g.classes)?;
         let _ = self.n_class;
-        softmax(&y, D::Minus1)
+        // `linear` ends in a broadcast add, which allocates: nobody else can
+        // see the logits this overwrites.
+        softmax_rows(y)
     }
 }
 
@@ -986,7 +1037,7 @@ pub fn load(path: &std::path::Path, device: &Device, n_class: usize) -> Result<S
 mod tests {
     use super::{
         ATTN_SCALE, Blk, Epilogue, Graph, HEAD_DIM, HEADS, Se, Stage, Step, Svtr, backbone_spec,
-        hardswish,
+        hardswish, softmax_rows,
     };
     use candle_core::{DType, Device, Result, Shape, Tensor};
     use candle_nn::VarBuilder;
@@ -1022,6 +1073,34 @@ mod tests {
             assert_eq!(got.dims(), want.dims());
             assert_eq!(bits(&got), bits(&want), "affine blocks of {n}");
             assert_eq!(bits(&op.chain(&x).unwrap()), bits(&want), "oracle chain, blocks of {n}");
+        }
+    }
+
+    /// The in-place softmax against candle's: close element by element, rows
+    /// that sum to one, the same winner where the logits have a clear one.
+    /// Lengths on both sides of the kernel's lanes, and the head's own.
+    #[test]
+    fn softmax_rows_matches_candle() {
+        let d = Device::Cpu;
+        for n in [1, 5, 8, 19, 18_385] {
+            let x = (Tensor::randn(0f32, 1.0, (2, 3, n), &d).unwrap() * 6.0).unwrap();
+            let want = candle_nn::ops::softmax(&x, 2).unwrap();
+            let logits = x.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            let got = softmax_rows(x.copy().unwrap()).unwrap();
+            assert_eq!(got.dims(), want.dims());
+            let (got, want) = (
+                got.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+                want.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+            );
+            for (g, w) in got.iter().zip(&want) {
+                assert!((g - w).abs() <= 2e-5 * w + 1e-30, "{n} classes: {g} against {w}");
+            }
+            for (row, logits) in got.chunks(n).zip(logits.chunks(n)) {
+                assert!((row.iter().sum::<f32>() - 1.0).abs() < 1e-3);
+                let top = |v: &[f32]| (0..n).max_by(|&a, &b| v[a].total_cmp(&v[b])).unwrap();
+                let (best, picked) = (top(logits), top(row));
+                assert!(logits[best] - logits[picked] < 1e-4, "{n} classes: {picked} over {best}");
+            }
         }
     }
 
