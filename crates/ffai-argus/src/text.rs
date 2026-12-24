@@ -2227,26 +2227,31 @@ mod tests {
         TextTower::load(&tiny::checkpoint(vocab).0, tiny::CFG, &Device::Cpu)
     }
 
-    /// The cache is made 256 positions longer than the prompt. A generation that
-    /// outlives that must carry everything it has seen into the larger one.
+    /// The cache is made 256 positions longer than what it is first given, and
+    /// then grows. One token at a time it grows when it is full, and a full
+    /// cache is one unbroken run of memory. A block of tokens can outgrow a
+    /// cache that is only part full, where the heads' live rows do not touch.
     #[test]
-    fn a_generation_longer_than_the_first_cache_keeps_its_history() {
+    fn a_cache_outgrown_while_part_full_keeps_its_history() {
         let mut t = tiny_tower(50).expect("load");
         let ids: Vec<u32> = (0..600u32).map(|i| (i * 7 + i / 5) % 50).collect();
         let ids = Tensor::new(ids, &Device::Cpu).expect("ids");
         let x = t.embed(&ids).expect("embed");
-        // Two regrowths: at 259 positions, then at 516.
-        let mut step = t.forward(&x.narrow(1, 0, 3).expect("prompt"), 0).expect("prefill");
-        for pos in 3..600 {
-            let one = x.narrow(1, pos, 1).expect("row").contiguous().expect("row");
-            step = t.forward(&one, pos).unwrap_or_else(|e| panic!("position {pos}: {e}"));
+        // Made for 259 positions; outgrown at 103 of them, then at 304 of 559.
+        let (mut pos, mut last) = (0, None);
+        for n in [3, 100, 200, 1, 270, 26] {
+            let block = x.narrow(1, pos, n).and_then(|b| b.contiguous()).expect("block");
+            last = Some(t.forward(&block, pos).unwrap_or_else(|e| panic!("{n} at {pos}: {e}")));
+            pos += n;
         }
+        assert_eq!(pos, 600);
+        let blocks = last.expect("logits");
         // The same 600 positions in one pass, which never grows a cache.
         t.reset();
         let whole = t.forward(&x, 0).expect("whole");
         let v = |t: &Tensor| t.flatten_all().and_then(|t| t.to_vec1::<f32>()).expect("logits");
-        for (a, b) in v(&step).iter().zip(v(&whole)) {
-            assert!((a - b).abs() < 1e-3, "{a} step by step, {b} in one pass");
+        for (a, b) in v(&blocks).iter().zip(v(&whole)) {
+            assert!((a - b).abs() < 1e-3, "{a} in blocks, {b} in one pass");
         }
     }
 

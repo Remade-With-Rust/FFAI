@@ -262,7 +262,7 @@ fused q\|k\|v at decode (+2 M); per-head and blocked vision attention (wall cloc
 | site | defect |
 |---|---|
 | `examples/ir_argus.rs` | the warm-up was counted (fixed with this map) |
-| `src/text.rs`, KV growth in `block` | the cache grows through `pk.narrow(2, 0, kv_len)`, which is not contiguous for three heads, into `KvAppend`, which refuses anything else: a generation past 256 new tokens should fail. By reading; wants a failing test first |
+| `src/text.rs`, KV growth in `block` | the cache grows through `pk.narrow(2, 0, kv_len)`, which is not contiguous for three heads unless the cache is full, into `KvAppend`, which refuses anything else: a block of positions appended to a part-full cache fails. One token at a time grows a full cache and is safe |
 | `src/decode.rs` `generate_traced` | the extra step (v13b) |
 | `src/engine.rs` `run_tower` | swaps a process-global switch and puts it back: two captions at once can leave the kernels serial for good; an early return on error is safe |
 | `src/decode.rs` `load_vb` | our tower's load error is dropped by `.ok()` and candle's tower runs instead, silently |
@@ -284,7 +284,7 @@ run yet and there is no number here until the counts are in.
 | v05b | V05 | the prompt is a list of runs, not an id a position | assemble |
 | v13d | V13 | ids without character offsets | tokenise, assemble |
 | v04b | V04 | the template's opening and closing are tokenised at load | tokenise, assemble |
-| v13b | V13 | no pass after the last token of the budget | generate; nothing for a caption that stops by itself |
+| v13b | V13 | no pass after the last token of the budget | generate; nothing for a caption that stops by itself. The share is one step in the budget: `generate` has a budget of 4, a caption 256 |
 | v03c | V03 | one scratch row for the resampler's weights | pre, frame |
 | v04a | V04 | one weight table for both axes of a square image | square stills |
 | v06a | V06 | windows checked once a table | pre, frame |
@@ -307,7 +307,9 @@ Dropped before building: v01c, v04c (part of v04b), v06b, v07a, v10c, v13c, v15b
 
 ### Defects fixed at the end of the chain
 
-- The KV cache could not grow: a generation of more than 256 new tokens failed. Test: 600 positions one at a time against one pass.
+- Appending several positions at once to a part-full KV cache failed when it had to grow: the live rows of two heads do not touch,
+  and the copy refused them. Generations were never hit, because one token at a time grows a FULL cache, which is one run. No caller
+  appends that way today. Test: 600 positions in blocks against one pass. (The commit's message says any long generation; it is wrong.)
 - The vocabulary size was written into the loader; another one silently meant the slower tower. It is the table's own height now.
 - The stale comments in the table above.
 
