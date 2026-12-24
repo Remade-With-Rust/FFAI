@@ -358,6 +358,18 @@ pub(super) unsafe fn i8i16_matvec_vnni(q: &[i8], a: &[i16], y: &mut [i64]) {
 // held in `T` i32 accumulators. Codes are <= 2 (refused at load otherwise), so a block's four
 // `pmaddubsw` sums stay under 4·512 = 2,048 per i16 lane before the `pmaddwd` widen.
 
+/// The tokens after the last whole tile, as one tile of exactly that many (a product with that
+/// constant width for each count listed; nothing for a count of 0): every code block is unpacked
+/// once for all of them, not once a token.
+macro_rules! tail_tile {
+    ($left:expr, [$($t:literal)*], $tile:ident $args:tt) => {
+        match $left {
+            $($t => $tile::<$t> $args,)*
+            _ => {}
+        }
+    };
+}
+
 /// AVX-VNNI GEMV: `vpdpbusd` (unsigned codes <= 2 times signed activations, four products summed
 /// straight into each i32 lane, no saturating step) replaces `pmaddubsw` + `paddw` + `pmaddwd` +
 /// `paddd`.
@@ -580,17 +592,8 @@ pub(super) unsafe fn gemm_vnni(
                 );
                 t += 4;
             }
-            while t < m {
-                gemm_tile_vnni_2r::<1>(
-                    p0,
-                    p1,
-                    a.as_ptr().add(t * cols),
-                    cols,
-                    &mut y0[t..=t],
-                    &mut y1[t..=t],
-                );
-                t += 1;
-            }
+            let (at, y0, y1) = (a.as_ptr().add(t * cols), &mut y0[t..], &mut y1[t..]);
+            tail_tile!(m - t, [1 2 3], gemm_tile_vnni_2r(p0, p1, at, cols, y0, y1));
         }
         for (o, &s) in y0
             .iter_mut()
@@ -616,10 +619,8 @@ pub(super) unsafe fn gemm_vnni(
                 );
                 t += GEMM_TILE;
             }
-            while t < m {
-                gemm_tile_vnni::<1>(row, a.as_ptr().add(t * cols), cols, &mut yr[t..=t]);
-                t += 1;
-            }
+            let (at, yt) = (a.as_ptr().add(t * cols), &mut yr[t..]);
+            tail_tile!(m - t, [1 2 3 4 5 6 7], gemm_tile_vnni(row, at, cols, yt));
         }
         for (o, &s) in yr.iter_mut().zip(a_sums) {
             *o -= s;
@@ -721,10 +722,8 @@ pub(super) unsafe fn gemm_avx2(
                 );
                 t += GEMM_TILE;
             }
-            while t < m {
-                gemm_tile_avx2::<1>(row, a.as_ptr().add(t * cols), cols, &mut yr[t..=t]);
-                t += 1;
-            }
+            let (at, yt) = (a.as_ptr().add(t * cols), &mut yr[t..]);
+            tail_tile!(m - t, [1 2 3 4 5 6 7], gemm_tile_avx2(row, at, cols, yt));
         }
         for (o, &s) in yr.iter_mut().zip(a_sums) {
             *o -= s;
@@ -804,10 +803,8 @@ pub(super) unsafe fn gemm_ssse3(
                 );
                 t += GEMM_TILE;
             }
-            while t < m {
-                gemm_tile_ssse3::<1>(row, a.as_ptr().add(t * cols), cols, &mut yr[t..=t]);
-                t += 1;
-            }
+            let (at, yt) = (a.as_ptr().add(t * cols), &mut yr[t..]);
+            tail_tile!(m - t, [1 2 3 4 5 6 7], gemm_tile_ssse3(row, at, cols, yt));
         }
         for (o, &s) in yr.iter_mut().zip(a_sums) {
             *o -= s;
