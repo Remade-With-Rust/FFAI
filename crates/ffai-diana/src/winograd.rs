@@ -32,8 +32,8 @@
 //! ~8 per output element per channel, independent of the other channel count,
 //! while the GEMM saving scales with `Ci * Co`. So there is a width below
 //! which the transforms cost more than the GEMM saves, and convolutions
-//! narrower than [`MIN_CHANNELS`] stay on the GEMM path. The first version,
-//! which gathered its tiles one scalar at a time, broke even only at 64.
+//! narrower than [`MIN_CHANNELS`] stay on the GEMM path. (An early
+//! measurement had the n tier's 64-channel 80x112 convolutions at break-even.)
 
 use candle_core::{Result, Tensor};
 

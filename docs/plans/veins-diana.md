@@ -175,3 +175,38 @@ Considered and not proposed:
    default is the polynomial); `winograd.rs` (35) keeps 64-channel convolutions on the GEMM path (the limit is 16); `track/mod.rs` (123, 166) calls `fuse_mode`
    off by default (it is 1); `live.rs` (357) speaks of a delta of 8 (it is 32).
 7. `winograd.rs` tolerance test covers 96 channels and more, though the path starts at 16.
+
+## Round 1: built
+
+**Status: queued, not counted.** Every row type-checks (x86_64; the library also for aarch64 and wasm32). None has been counted or tested yet, so none is a win
+yet. One commit each, in this order; the estimates above still stand as estimates.
+
+| id | vein | what changed | same bits held by the test |
+|---|---|---|---|
+| v14a | V14 order of the loops | transposed convolution adds whole rows, channels outermost | `rows_match_the_per_pixel_form` |
+| v13a | V13 work nobody reads | the gate is computed for matched pairs only, not as a full matrix | `gate_on_demand_matches_the_full_gate_matrix` |
+| v12c | V12 zero hero | the letterbox row with weight 0 is neither built nor blended | `letterbox_matches_the_per_pixel_formula` |
+| v12a | V12 zero hero | rows without interpolation are read from the source into the canvas | the same test (scale 1, 3:1 and 5:1 sizes) |
+| v06c | V06 bounds proofs | Winograd transforms over pointers, one proof per plane, SSE2 | `transforms_match_scalar` |
+| v08a | V08 AVX2 twins | the same bodies at eight lanes, and an AVX2 input split, from width 16 up | the same test, both arms |
+| v15c | V15 control plane | first step of each solver row is one scan; no scratch unless the column is taken | `first_step_taken_out_matches_the_one_loop_form` |
+| v03c | V03 calls | the depth logit uses the crate's 1x1 product, not candle's general convolution | `logit_matches_conv2d` |
+| v02a | V02 copies | the last convolution of an inner block writes its concatenation slot | `slots_match_the_copying_form`, `residual_into_a_slot_matches_the_separate_form` |
+| v07a | V07 slice cuts | im2col rows from three pointers, lengths checked once a channel | `taps_match_the_checked_form` |
+| v05c | V05 one walk | even and odd columns split in one loop | `one_walk_matches_two` |
+| v10a | V10 transcendentals | softmax exponentials at eight lanes, the subtraction folded in | `exp_row_avx2_matches_scalar` |
+| v11b | V11 conversions | source columns of the full-size depth map converted once an image | `column_table_matches_per_pixel_mapping` |
+| v04a | V04 tables | column table for the corner-pinned upsample | `bilinear_matches_the_per_pixel_form` |
+| v01b | V01 zero fill | attention products into uninitialised memory | `matmul_heads_matches_candle_bit_for_bit` |
+| v09a | V09 reductions | per-anchor maximum as a select, and at eight lanes | `class_maxima_match_the_scalar_rule` |
+
+Order matters for the counts: v12a sits on v12c, v08a on v06c, and v02a on both transforms.
+
+After them, no output moved: `conv3x3_residual` keeps its residual without an activation (bug 3 above, with a test), stale text put right (bug 6), and the
+Winograd tolerance test starts at 16 channels (bug 7).
+
+Not touched, each needs a decision or moves output: bug 1 (forbidden cost in the solver), bug 2 (class filter after the limit), bug 4 (no latency
+pool for depth), bug 5 (weight caches never emptied).
+
+Left for the next round, in the critic's order: v02c, v08c, v08b, v05a, v01a, v02b, v03b, v15a, v15b, v04b, v06a, v03a, v09c, v01c, v13b, v14c, v11a, v10b,
+v06d, v02d, v07b, v05b, v09b, v06e, v01d. Dropped by the critic: v04c, v05d, v06b, v12b, v13c, v14b.
