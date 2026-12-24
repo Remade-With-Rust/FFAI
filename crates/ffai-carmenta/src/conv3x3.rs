@@ -142,8 +142,36 @@ pub(crate) unsafe fn conv3x3_avx2(
     wd: usize,
     out: &mut [MaybeUninit<f32>],
 ) { unsafe {
-    use std::arch::x86_64::*;
     const CO: usize = 4;
+    for co0 in (0..c_out).step_by(CO) {
+        // The block's width is a compile-time constant: with a runtime count
+        // every tap asks, channel by channel, whether there is another one.
+        match c_out - co0 {
+            1 => block_avx2::<1>(in_p, w, c_in, co0, h, wd, out),
+            2 => block_avx2::<2>(in_p, w, c_in, co0, h, wd, out),
+            3 => block_avx2::<3>(in_p, w, c_in, co0, h, wd, out),
+            _ => block_avx2::<CO>(in_p, w, c_in, co0, h, wd, out),
+        }
+    }
+}}
+
+/// `CO` output channels, from `co0` on, over the whole plane.
+///
+/// # Safety
+/// [`conv3x3_avx2`]'s contract, and `co0 + CO <= c_out`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(unsafe_code)]
+unsafe fn block_avx2<const CO: usize>(
+    in_p: &[f32],
+    w: &[f32],
+    c_in: usize,
+    co0: usize,
+    h: usize,
+    wd: usize,
+    out: &mut [MaybeUninit<f32>],
+) { unsafe {
+    use std::arch::x86_64::*;
     let sw = wd + 2;
     let n = h * sw;
     let plane_p = (h + 3) * sw;
@@ -157,57 +185,53 @@ pub(crate) unsafe fn conv3x3_avx2(
     // fits L2 on one core anyway, and neutral on all cores too — 12/24 paired
     // rounds, z = 0.00. The bandwidth story that motivated it was wrong.
 
-    for co0 in (0..c_out).step_by(CO) {
-        let co_n = CO.min(c_out - co0);
-        for tile in (0..n_vec).step_by(24) {
-            let mut a: [[__m256; 3]; CO] = [[_mm256_setzero_ps(); 3]; CO];
-            for ci in 0..c_in {
-                let base = ci * plane_p + tile;
-                for tap in 0..9usize {
-                    let ptr = in_p.as_ptr().add(base + (tap / 3) * sw + tap % 3);
-                    let v0 = _mm256_loadu_ps(ptr);
-                    let v1 = _mm256_loadu_ps(ptr.add(8));
-                    let v2 = _mm256_loadu_ps(ptr.add(16));
-                    for (i, ai) in a.iter_mut().enumerate().take(co_n) {
-                        let wb =
-                            _mm256_set1_ps(*w.get_unchecked(((co0 + i) * c_in + ci) * 9 + tap));
-                        ai[0] = _mm256_fmadd_ps(wb, v0, ai[0]);
-                        ai[1] = _mm256_fmadd_ps(wb, v1, ai[1]);
-                        ai[2] = _mm256_fmadd_ps(wb, v2, ai[2]);
-                    }
-                }
-            }
-            let mut tmp = [0f32; 24];
-            for (i, ai) in a.iter().enumerate().take(co_n) {
-                _mm256_storeu_ps(tmp.as_mut_ptr(), ai[0]);
-                _mm256_storeu_ps(tmp.as_mut_ptr().add(8), ai[1]);
-                _mm256_storeu_ps(tmp.as_mut_ptr().add(16), ai[2]);
-                for (k, t) in tmp.iter().enumerate() {
-                    let pos = tile + k;
-                    let (y, x) = (pos / sw, pos % sw);
-                    // The two padded columns accumulate garbage by design; they
-                    // are simply not written back.
-                    if x < wd && y < h {
-                        *out.get_unchecked_mut((co0 + i) * h * wd + y * wd + x) = MaybeUninit::new(*t);
-                    }
+    for tile in (0..n_vec).step_by(24) {
+        let mut a: [[__m256; 3]; CO] = [[_mm256_setzero_ps(); 3]; CO];
+        for ci in 0..c_in {
+            let base = ci * plane_p + tile;
+            for tap in 0..9usize {
+                let ptr = in_p.as_ptr().add(base + (tap / 3) * sw + tap % 3);
+                let v0 = _mm256_loadu_ps(ptr);
+                let v1 = _mm256_loadu_ps(ptr.add(8));
+                let v2 = _mm256_loadu_ps(ptr.add(16));
+                for (i, ai) in a.iter_mut().enumerate() {
+                    let wb = _mm256_set1_ps(*w.get_unchecked(((co0 + i) * c_in + ci) * 9 + tap));
+                    ai[0] = _mm256_fmadd_ps(wb, v0, ai[0]);
+                    ai[1] = _mm256_fmadd_ps(wb, v1, ai[1]);
+                    ai[2] = _mm256_fmadd_ps(wb, v2, ai[2]);
                 }
             }
         }
-        for pos in n_vec..n {
-            let (y, x) = (pos / sw, pos % sw);
-            if x >= wd || y >= h {
-                continue;
-            }
-            for i in 0..co_n {
-                let mut acc = 0f32;
-                for ci in 0..c_in {
-                    for tap in 0..9usize {
-                        let off = ci * plane_p + pos + (tap / 3) * sw + tap % 3;
-                        acc += w[((co0 + i) * c_in + ci) * 9 + tap] * in_p[off];
-                    }
+        let mut tmp = [0f32; 24];
+        for (i, ai) in a.iter().enumerate() {
+            _mm256_storeu_ps(tmp.as_mut_ptr(), ai[0]);
+            _mm256_storeu_ps(tmp.as_mut_ptr().add(8), ai[1]);
+            _mm256_storeu_ps(tmp.as_mut_ptr().add(16), ai[2]);
+            for (k, t) in tmp.iter().enumerate() {
+                let pos = tile + k;
+                let (y, x) = (pos / sw, pos % sw);
+                // The two padded columns accumulate garbage by design; they
+                // are simply not written back.
+                if x < wd && y < h {
+                    *out.get_unchecked_mut((co0 + i) * h * wd + y * wd + x) = MaybeUninit::new(*t);
                 }
-                out[(co0 + i) * h * wd + y * wd + x] = MaybeUninit::new(acc);
             }
+        }
+    }
+    for pos in n_vec..n {
+        let (y, x) = (pos / sw, pos % sw);
+        if x >= wd || y >= h {
+            continue;
+        }
+        for i in 0..CO {
+            let mut acc = 0f32;
+            for ci in 0..c_in {
+                for tap in 0..9usize {
+                    let off = ci * plane_p + pos + (tap / 3) * sw + tap % 3;
+                    acc += w[((co0 + i) * c_in + ci) * 9 + tap] * in_p[off];
+                }
+            }
+            out[(co0 + i) * h * wd + y * wd + x] = MaybeUninit::new(acc);
         }
     }
 }}
@@ -501,7 +525,17 @@ mod tests {
                 return;
             }
             for (ci, co, h, w) in
-                [(32, 64, 32, 181), (64, 128, 16, 90), (256, 256, 8, 90), (3, 8, 5, 7), (1, 4, 2, 3)]
+                // The last three end on a block of one, two and three channels.
+                [
+                    (32, 64, 32, 181),
+                    (64, 128, 16, 90),
+                    (256, 256, 8, 90),
+                    (3, 8, 5, 7),
+                    (1, 4, 2, 3),
+                    (5, 9, 6, 31),
+                    (4, 6, 9, 22),
+                    (2, 3, 4, 50),
+                ]
             {
                 let inp: Vec<f32> =
                     (0..ci * h * w).map(|i| ((i * 37 % 251) as f32 / 251.0) - 0.5).collect();
