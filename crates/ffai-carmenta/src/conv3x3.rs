@@ -204,6 +204,7 @@ pub(crate) unsafe fn conv3x3_avx2(
 /// is the single number that decides what a wasm build should default to, and
 /// without a switch it cannot be measured on hardware that has AVX2. Diana
 /// carries the same instrument as `FFAI_DIANA_NO_AVX2`.
+#[cfg(target_arch = "x86_64")]
 fn force_scalar() -> bool {
     std::env::var("FFAI_CONV3X3").as_deref() == Ok("scalar")
 }
