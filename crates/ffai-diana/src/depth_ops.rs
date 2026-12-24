@@ -103,32 +103,78 @@ pub fn convtranspose2x(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Re
         None => vec![0f32; c_out],
     };
     let (oh, ow) = (h * 2, w * 2);
-    let mut out = vec![0f32; n * c_out * oh * ow];
+    let out = convtranspose2x_rows(&xs, &ws, &bs, (n, c_in, c_out, h, w));
+    Tensor::from_vec(out, (n, c_out, oh, ow), x.device())
+}
 
+/// [`convtranspose2x`] over plain slices, whole rows at a time.
+///
+/// The four sums of a 2x2 tile are independent, and each is `bias + sum_ic
+/// in[ic] * w[ic]` with `ic` ascending. Written per pixel, the channel loop is
+/// innermost: every step strides one whole plane, checks its bounds, and adds
+/// to four scalars the compiler cannot lane. Here one input ROW is added to
+/// four accumulator rows per channel, so every step is contiguous and
+/// elementwise. Each output element still starts at the bias and takes the
+/// same products in the same channel order, so the bits do not move
+/// (`rows_match_the_per_pixel_form`).
+///
+/// The accumulators are one row long, not one plane: they stay in L1 while
+/// `c_in` rows stream past them.
+fn convtranspose2x_rows(
+    xs: &[f32],
+    ws: &[f32],
+    bs: &[f32],
+    (n, c_in, c_out, h, w): (usize, usize, usize, usize, usize),
+) -> Vec<f32> {
+    let (hw, ow) = (h * w, w * 2);
+    let mut out = vec![0f32; n * c_out * hw * 4];
+    let mut acc = vec![0f32; 4 * w];
     for b in 0..n {
+        let planes = &xs[b * c_in * hw..(b + 1) * c_in * hw];
         for oc in 0..c_out {
-            let dst = &mut out[((b * c_out) + oc) * oh * ow..((b * c_out) + oc + 1) * oh * ow];
+            let at = (b * c_out + oc) * hw * 4;
+            let dst = &mut out[at..at + hw * 4];
             for y in 0..h {
-                for x_ in 0..w {
-                    // One 2x2 tile, four independent sums over c_in.
-                    let mut acc = [bs[oc]; 4];
-                    for ic in 0..c_in {
-                        let v = xs[((b * c_in) + ic) * h * w + y * w + x_];
-                        let wbase = (ic * c_out + oc) * 4;
-                        for (t, a) in acc.iter_mut().enumerate() {
-                            *a += v * ws[wbase + t];
-                        }
-                    }
-                    for ky in 0..2 {
-                        for kx in 0..2 {
-                            dst[(2 * y + ky) * ow + 2 * x_ + kx] = acc[ky * 2 + kx];
-                        }
-                    }
+                acc.fill(bs[oc]);
+                let (a01, a23) = acc.split_at_mut(2 * w);
+                let (a0, a1) = a01.split_at_mut(w);
+                let (a2, a3) = a23.split_at_mut(w);
+                for ic in 0..c_in {
+                    let row = &planes[ic * hw + y * w..][..w];
+                    let k = &ws[(ic * c_out + oc) * 4..][..4];
+                    add_scaled4(row, [k[0], k[1], k[2], k[3]], a0, a1, a2, a3);
                 }
+                let (top, bottom) = dst[2 * y * ow..][..2 * ow].split_at_mut(ow);
+                interleave_pairs(top, a0, a1);
+                interleave_pairs(bottom, a2, a3);
             }
         }
     }
-    Tensor::from_vec(out, (n, c_out, oh, ow), x.device())
+    out
+}
+
+/// `a_t[i] += row[i] * k[t]` for the four taps `t` of one 2x2 kernel.
+///
+/// The accumulators arrive as separate `&mut` parameters because that is what
+/// tells the compiler they cannot overlap each other or the row.
+fn add_scaled4(row: &[f32], k: [f32; 4], a0: &mut [f32], a1: &mut [f32], a2: &mut [f32], a3: &mut [f32]) {
+    let n = row.len();
+    let (a0, a1, a2, a3) = (&mut a0[..n], &mut a1[..n], &mut a2[..n], &mut a3[..n]);
+    for i in 0..n {
+        let v = row[i];
+        a0[i] += v * k[0];
+        a1[i] += v * k[1];
+        a2[i] += v * k[2];
+        a3[i] += v * k[3];
+    }
+}
+
+/// `dst = [a[0], b[0], a[1], b[1], ..]`.
+fn interleave_pairs(dst: &mut [f32], a: &[f32], b: &[f32]) {
+    for (d, (&p, &q)) in dst.chunks_exact_mut(2).zip(a.iter().zip(b)) {
+        d[0] = p;
+        d[1] = q;
+    }
 }
 
 #[cfg(test)]
@@ -203,5 +249,72 @@ mod tests {
         let g = got.flatten_all().unwrap().to_vec1::<f32>().unwrap();
         assert_eq!(&g[..4], &[3.5, 3.5, 3.5, 3.5]);
         assert_eq!(&g[4..], &[-1.25, -1.25, -1.25, -1.25]);
+    }
+
+    /// The per-pixel form the row form replaced, kept as its oracle.
+    fn convtranspose2x_scalar(
+        xs: &[f32],
+        ws: &[f32],
+        bs: &[f32],
+        (n, c_in, c_out, h, w): (usize, usize, usize, usize, usize),
+    ) -> Vec<f32> {
+        let (oh, ow) = (h * 2, w * 2);
+        let mut out = vec![0f32; n * c_out * oh * ow];
+        for b in 0..n {
+            for oc in 0..c_out {
+                let dst = &mut out[((b * c_out) + oc) * oh * ow..((b * c_out) + oc + 1) * oh * ow];
+                for y in 0..h {
+                    for x in 0..w {
+                        let mut acc = [bs[oc]; 4];
+                        for ic in 0..c_in {
+                            let v = xs[((b * c_in) + ic) * h * w + y * w + x];
+                            for (t, a) in acc.iter_mut().enumerate() {
+                                *a += v * ws[(ic * c_out + oc) * 4 + t];
+                            }
+                        }
+                        for (t, a) in acc.iter().enumerate() {
+                            dst[(2 * y + t / 2) * ow + 2 * x + t % 2] = *a;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Values with no structure a wrong index could hide behind.
+    fn noise(n: usize, mut seed: u32) -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as f32 / 8_388_608.0 - 1.0
+            })
+            .collect()
+    }
+
+    fn assert_same_bits(got: &[f32], want: &[f32], what: &str) {
+        assert_eq!(got.len(), want.len(), "{what}: length");
+        for (i, (a, b)) in got.iter().zip(want).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "{what} element {i}: {a} vs {b}");
+        }
+    }
+
+    /// Same products, same order: equal to the bit, at widths with and without
+    /// a vector remainder.
+    #[test]
+    fn rows_match_the_per_pixel_form() {
+        for &(n, c_in, c_out, h, w) in
+            &[(1, 16, 16, 7, 10), (1, 5, 3, 3, 1), (2, 3, 4, 2, 13), (1, 1, 1, 1, 1), (1, 32, 8, 4, 40), (1, 7, 2, 5, 19)]
+        {
+            let xs = noise(n * c_in * h * w, 7);
+            let ws = noise(c_in * c_out * 4, 11);
+            let bs = noise(c_out, 13);
+            let dims = (n, c_in, c_out, h, w);
+            assert_same_bits(
+                &convtranspose2x_rows(&xs, &ws, &bs, dims),
+                &convtranspose2x_scalar(&xs, &ws, &bs, dims),
+                &format!("{dims:?}"),
+            );
+        }
     }
 }
