@@ -35,7 +35,9 @@ pub fn bilinear2x_align_corners(x: &Tensor) -> Result<Tensor> {
     let (n, c, h, w) = x.dims4()?;
     let (oh, ow) = (h * 2, w * 2);
     let xs = x.flatten_all()?.to_vec1::<f32>()?;
-    let mut out = vec![0f32; n * c * oh * ow];
+    // SAFETY: the loops below write every row of every plane.
+    #[allow(unsafe_code)]
+    let mut out = unsafe { crate::cpuop::uninit_f32(n * c * oh * ow) };
 
     // Corner-pinned scale. Guard the degenerate 1-pixel axis, where the
     // formula divides by zero and every output must simply repeat the input.
@@ -161,6 +163,7 @@ const TILE: usize = 16;
 /// aarch64 and wasm32 keep the row form, which vectorizes from source.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
 fn convtranspose2x_tiles(
     xs: &[f32],
     ws: &[f32],
@@ -168,7 +171,9 @@ fn convtranspose2x_tiles(
     (n, c_in, c_out, h, w): (usize, usize, usize, usize, usize),
 ) -> Vec<f32> {
     let (hw, ow) = (h * w, w * 2);
-    let mut out = vec![0f32; n * c_out * hw * 4];
+    // SAFETY: the tiles cover every column of every row of every output
+    // channel, and each writes all of its elements.
+    let mut out = unsafe { crate::cpuop::uninit_f32(n * c_out * hw * 4) };
     if out.is_empty() {
         return out;
     }

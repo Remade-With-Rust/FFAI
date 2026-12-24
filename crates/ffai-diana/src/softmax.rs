@@ -125,7 +125,10 @@ pub fn softmax_last(x: &Tensor) -> Result<Tensor> {
         // over a sized buffer, and `exp` is a libm call either way. What this
         // removes is the four intermediates and candle's strided-broadcast
         // index arithmetic, not the arithmetic.
-        let mut out = vec![0f32; xs.len()];
+        // SAFETY: `n` is the last dimension, so the rows cover the buffer, and
+        // every arm below writes a whole row of `o` before it reads it.
+        #[allow(unsafe_code)]
+        let mut out = unsafe { crate::cpuop::uninit_f32(xs.len()) };
         for (row, o) in xs.chunks_exact(n).zip(out.chunks_exact_mut(n)) {
             let mut m = row[0];
             for &v in &row[1..] {
