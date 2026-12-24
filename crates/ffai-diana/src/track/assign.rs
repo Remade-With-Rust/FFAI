@@ -89,14 +89,33 @@ pub fn cost_matrix_fused_flat(tracks: &[[f32; 4]], dets: &[[f32; 4]], scores: &[
     CostMat { n: tracks.len(), m: dets.len(), d }
 }
 
-/// The cost of a pair that may not match: beyond any usable gate, but finite.
+/// The cost of a pair that may not match.
 ///
-/// The solver has to weigh it against ordinary costs, which are at most 1: it
-/// must exceed their sum over a whole matching, so that a forbidden pair is
-/// the last resort, and it must not drown them. `2^20` does both beside the
-/// `f64` potentials of the solver. `f32::MAX / 4` swamped every cost
-/// that came after it.
-pub const FORBIDDEN: f32 = 1_048_576.0;
+/// A mark, not a number to weigh: every function here that returns pairs reads
+/// any cost that is not finite as "never", works out from the other costs what
+/// such a pair has to weigh in the search, and does not return it. So it holds
+/// beside costs of any size.
+pub const FORBIDDEN: f32 = f32::INFINITY;
+
+/// What the search counts for a pair that may not match: more than a whole
+/// matching of ordinary pairs can save, so that such a pair is the last
+/// resort, and no more than that, so that `f64` potentials keep the digits of
+/// the ordinary costs beside it.
+///
+/// With `k` pairs in a matching and `c` the largest ordinary cost in size, one
+/// pair less that may not match changes the others by `(2 k - 1) c` at most.
+fn forbidden_price(cost: &CostMat) -> f64 {
+    // Sizes compare like their bits, and an integer maximum vectorizes.
+    let bound = f32::INFINITY.to_bits();
+    let largest = cost.d.iter().fold(0, |most: u32, c| {
+        let size = c.abs().to_bits();
+        most.max(if size < bound { size } else { 0 })
+    });
+    if largest == 0 {
+        return 1.0;
+    }
+    2.0 * cost.n.min(cost.m) as f64 * f64::from(f32::from_bits(largest))
+}
 
 /// [`cost_matrix_flat`] or [`cost_matrix_fused_flat`] with
 /// [`forbid_cross_class_flat`] applied: `cost(iou, detection)` where the
@@ -150,7 +169,8 @@ pub fn assign_gated_flat(rank_cost: &CostMat, gate_cost: &CostMat, max_cost: f32
 ///
 /// The solver reads the gate for the pairs it matched and for nothing else:
 /// at most `min(n, m)` cells of `n * m`. A caller that can compute one cell
-/// has no use for the whole matrix.
+/// has no use for the whole matrix. A pair that `rank_cost` forbids is not
+/// asked for.
 #[must_use]
 pub fn assign_gated_by(
     rank_cost: &CostMat,
@@ -198,7 +218,7 @@ pub fn cost_matrix_fused(
         .collect()
 }
 
-/// Raise the cost of every CROSS-CLASS pair beyond any usable gate.
+/// Mark every CROSS-CLASS pair as [`FORBIDDEN`].
 ///
 /// The cost matrix was pure geometry, and `Track::class_id` was stored, then
 /// overwritten by whatever matched — so a car detection sitting where a person
@@ -231,6 +251,11 @@ pub fn forbid_cross_class(cost: &mut [Vec<f32>], track_cls: &[u32], det_cls: &[u
 /// expensive edges up front changes which assignment is optimal, and a pair the
 /// solver only chose because a cheaper one was taken elsewhere still tells you
 /// the cheaper one was taken.
+///
+/// A cost that is not finite ([`FORBIDDEN`], an infinity, a NaN) marks a pair
+/// that may not match. It is never returned, whatever `max_cost` is, and the
+/// rest get their best matching: as many ordinary pairs as possible, and among
+/// those matchings the cheapest.
 #[must_use] 
 pub fn assign(cost: &[Vec<f32>], max_cost: f32) -> Vec<(usize, usize)> {
     assign_gated(cost, cost, max_cost)
@@ -259,17 +284,16 @@ pub fn assign_gated(
 
 /// The first step of one row's search: the reduced cost `cost - v` of every
 /// column into `minv`, and the smallest with its column (the first on a tie).
-/// `(INFINITY, 0)` when no column has a finite cost. All three run over the
-/// columns; slot 0 of the solver's arrays is not passed.
+/// The costs are finite. All three run over the columns; slot 0 of the
+/// solver's arrays is not passed.
 #[inline]
-fn first_scan(costs: impl Iterator<Item = f32>, v: &[f64], minv: &mut [f64]) -> (f64, usize) {
+fn first_scan(costs: impl Iterator<Item = f64>, v: &[f64], minv: &mut [f64]) -> (f64, usize) {
     let (mut delta, mut best) = (f64::INFINITY, 0);
     for (j, ((c, v), m)) in costs.zip(v).zip(minv).enumerate() {
-        let cur = f64::from(c) - v;
-        // A NaN counts as unreachable, as it does for `cur < minv[j]` below.
-        *m = if cur < f64::INFINITY { cur } else { f64::INFINITY };
-        if *m < delta {
-            delta = *m;
+        let cur = c - v;
+        *m = cur;
+        if cur < delta {
+            delta = cur;
             best = j + 1;
         }
     }
@@ -289,13 +313,16 @@ fn solve(rank_cost: &CostMat, gate_at: impl Fn(usize, usize) -> f32, max_cost: f
     // swapping the indices, swap the pairs back.
     let swapped = rows > cols;
     let (n, m) = if swapped { (cols, rows) } else { (rows, cols) };
-    let rank = |i: usize, j: usize| f64::from(if swapped { rank_cost.at(j, i) } else { rank_cost.at(i, j) });
-    let gate = |i: usize, j: usize| if swapped { gate_at(j, i) } else { gate_at(i, j) };
+    // Every cost the search sees is a finite number. With `n <= m` a row then
+    // always reaches a free column.
+    let forbidden = forbidden_price(rank_cost);
+    let price = |c: f32| if c.is_finite() { f64::from(c) } else { forbidden };
+    let rank = |i: usize, j: usize| price(if swapped { rank_cost.at(j, i) } else { rank_cost.at(i, j) });
     const INF: f64 = f64::INFINITY;
 
     // u/v are dual potentials, p maps column -> assigned row (1-indexed via the
     // usual sentinel-row trick), way is the augmenting path predecessor.
-    // `f64`, so that a potential of the size of `FORBIDDEN` still carries the
+    // `f64`, so that a potential of the size of `forbidden` still carries the
     // digits of an ordinary cost.
     let mut u = vec![0.0f64; n + 1];
     let mut v = vec![0.0f64; m + 1];
@@ -315,13 +342,10 @@ fn solve(rank_cost: &CostMat, gate_at: impl Fn(usize, usize) -> f32, max_cost: f
         // it lands on a free column, which is the usual case for boxes that
         // do not compete, the row is done and no scratch is touched.
         let (delta, j1) = if swapped {
-            first_scan(rank_cost.d[i - 1..].iter().step_by(cols).copied(), &v[1..], &mut minv[1..])
+            first_scan(rank_cost.d[i - 1..].iter().step_by(cols).map(|&c| price(c)), &v[1..], &mut minv[1..])
         } else {
-            first_scan(rank_cost.d[(i - 1) * cols..i * cols].iter().copied(), &v[1..], &mut minv[1..])
+            first_scan(rank_cost.d[(i - 1) * cols..i * cols].iter().map(|&c| price(c)), &v[1..], &mut minv[1..])
         };
-        if !delta.is_finite() {
-            continue;
-        }
         u[i] += delta;
         if p[j1] == 0 {
             p[j1] = i;
@@ -355,9 +379,7 @@ fn solve(rank_cost: &CostMat, gate_at: impl Fn(usize, usize) -> f32, max_cost: f
                     j1 = j;
                 }
             }
-            if !delta.is_finite() {
-                break;
-            }
+            debug_assert!(delta.is_finite(), "no free column for row {i} of {n}x{m}");
             for j in 0..=m {
                 if used[j] {
                     u[p[j]] += delta;
@@ -385,12 +407,23 @@ fn solve(rank_cost: &CostMat, gate_at: impl Fn(usize, usize) -> f32, max_cost: f
     let mut out = Vec::new();
     for j in 1..=m {
         let i = p[j];
-        if i >= 1 && i <= n && gate(i - 1, j - 1) <= max_cost {
-            out.push(if swapped { (j - 1, i - 1) } else { (i - 1, j - 1) });
+        if i == 0 {
+            continue;
+        }
+        let (t, d) = if swapped { (j - 1, i - 1) } else { (i - 1, j - 1) };
+        // A forbidden pair is only the solver's way to finish the row, and an
+        // infinite `max_cost` does not admit one either.
+        if rank_cost.at(t, d).is_finite() && admits(gate_at(t, d), max_cost) {
+            out.push((t, d));
         }
     }
     out.sort_unstable();
     out
+}
+
+/// Whether a pair of this gate cost may match.
+fn admits(gate: f32, max_cost: f32) -> bool {
+    gate < FORBIDDEN && gate <= max_cost
 }
 
 #[cfg(test)]
@@ -470,6 +503,7 @@ mod tests {
     fn solve_in_one_loop(
         rows: usize,
         cols: usize,
+        forbidden: f64,
         rank_at: impl Fn(usize, usize) -> f32,
         gate_at: impl Fn(usize, usize) -> f32,
         max_cost: f32,
@@ -482,8 +516,10 @@ mod tests {
         // swapping the indices, swap the pairs back.
         let swapped = rows > cols;
         let (n, m) = if swapped { (cols, rows) } else { (rows, cols) };
-        let rank = |i: usize, j: usize| f64::from(if swapped { rank_at(j, i) } else { rank_at(i, j) });
-        let gate = |i: usize, j: usize| if swapped { gate_at(j, i) } else { gate_at(i, j) };
+        let rank = |i: usize, j: usize| {
+            let c = if swapped { rank_at(j, i) } else { rank_at(i, j) };
+            if c.is_finite() { f64::from(c) } else { forbidden }
+        };
         const INF: f64 = f64::INFINITY;
 
         // u/v are dual potentials, p maps column -> assigned row (1-indexed via the
@@ -519,9 +555,7 @@ mod tests {
                         j1 = j;
                     }
                 }
-                if !delta.is_finite() {
-                    break;
-                }
+                assert!(delta.is_finite(), "no free column for row {i}");
                 for j in 0..=m {
                     if used[j] {
                         u[p[j]] += delta;
@@ -548,9 +582,9 @@ mod tests {
 
         let mut out = Vec::new();
         for j in 1..=m {
-            let i = p[j];
-            if i >= 1 && i <= n && gate(i - 1, j - 1) <= max_cost {
-                out.push(if swapped { (j - 1, i - 1) } else { (i - 1, j - 1) });
+            let (t, d) = if swapped { (j - 1, p[j].wrapping_sub(1)) } else { (p[j].wrapping_sub(1), j - 1) };
+            if p[j] != 0 && rank_at(t, d).is_finite() && admits(gate_at(t, d), max_cost) {
+                out.push((t, d));
             }
         }
         out.sort_unstable();
@@ -578,7 +612,8 @@ mod tests {
             let cost = CostMat { n, m, d };
             for max_cost in [0.8, f32::INFINITY] {
                 let at = |i: usize, j: usize| cost.at(i, j);
-                assert_eq!(solve(&cost, at, max_cost), solve_in_one_loop(n, m, at, at, max_cost), "{cost:?}");
+                let want = solve_in_one_loop(n, m, forbidden_price(&cost), at, at, max_cost);
+                assert_eq!(solve(&cost, at, max_cost), want, "{cost:?}");
             }
         }
     }
@@ -607,7 +642,7 @@ mod tests {
             let (pairs, sum) = best_by_trying_all(cost, row + 1, taken, skips);
             taken[j] = false;
             let c = cost.at(row, j);
-            if c == FORBIDDEN {
+            if !c.is_finite() {
                 offer(pairs + 1, sum);
             } else {
                 offer(pairs, sum + f64::from(c));
@@ -616,30 +651,62 @@ mod tests {
         best
     }
 
-    /// With several classes the matching must still be the best one: as few
-    /// forbidden pairs as possible, and among those the least cost.
+    /// With several classes, and with costs that are not finite, the matching
+    /// must still be the best one: as few forbidden pairs as possible, and among
+    /// those the least cost. The same for costs of any size and either sign,
+    /// and no gate lets a forbidden pair through.
     #[test]
     fn forbidden_pairs_do_not_spoil_the_rest_of_the_matching() {
         let mut r = Lcg(21);
-        for _ in 0..4000 {
+        for round in 0..6000 {
             let (n, m) = (1 + r.below(5) as usize, 1 + r.below(5) as usize);
             let kinds = 1 + r.below(3);
             let tc: Vec<u32> = (0..n).map(|_| r.below(kinds)).collect();
             let dc: Vec<u32> = (0..m).map(|_| r.below(kinds)).collect();
-            let d = (0..n * m).map(|_| r.below(10_000) as f32 / 10_000.0).collect();
+            let (scale, shift) = [(1.0, 0.0), (1e-12, 0.0), (4e6, 0.0), (1e30, 0.0), (2.0, -1.0), (1e9, -5e8)][round % 6];
+            let odd = [f32::INFINITY, f32::NAN, f32::NEG_INFINITY];
+            let d = (0..n * m)
+                .map(|_| match r.below(12) {
+                    k @ 0..=2 if round % 4 == 1 => odd[k as usize],
+                    _ => (r.below(10_000) as f32 / 10_000.0).mul_add(scale, shift),
+                })
+                .collect();
             let mut cost = CostMat { n, m, d };
             forbid_cross_class_flat(&mut cost, &tc, &dc);
 
             let all = assign_flat(&cost, f32::INFINITY);
-            assert_eq!(all.len(), n.min(m), "{cost:?}");
-            let forbidden = all.iter().filter(|&&(i, j)| tc[i] != dc[j]).count();
-            let sum: f64 = all.iter().filter(|&&(i, j)| tc[i] == dc[j]).map(|&(i, j)| f64::from(cost.at(i, j))).sum();
+            assert!(all.iter().all(|&(i, j)| tc[i] == dc[j] && cost.at(i, j).is_finite()), "{cost:?}: {all:?}");
+            let forbidden = n.min(m) - all.len();
+            let sum: f64 = all.iter().map(|&(i, j)| f64::from(cost.at(i, j))).sum();
             let (least, least_sum) = best_by_trying_all(&cost, 0, &mut vec![false; m], n.saturating_sub(m));
             assert_eq!(forbidden, least, "{cost:?}: {all:?}");
-            assert!((sum - least_sum).abs() < 1e-6, "{cost:?}: {all:?} costs {sum}, the best {least_sum}");
+            let slack = 1e-6 * f64::from(scale);
+            assert!((sum - least_sum).abs() < slack, "{cost:?}: {all:?} costs {sum}, the best {least_sum}");
+        }
+    }
 
-            // And no gate lets a forbidden pair through.
-            assert!(assign_flat(&cost, 1.0).iter().all(|&(i, j)| tc[i] == dc[j]), "{cost:?}");
+    /// A row that can reach no free column must not take the column of a row
+    /// that could, and an infinite `max_cost` admits every ordinary pair only.
+    #[test]
+    fn a_row_without_a_finite_cost_takes_nobodys_match() {
+        for never in [f32::INFINITY, f32::NAN, f32::NEG_INFINITY, FORBIDDEN] {
+            assert_eq!(assign(&[vec![0.1, never], vec![0.9, never]], 0.5), [(0, 0)], "{never}");
+            assert_eq!(assign(&[vec![0.9, never], vec![0.1, never]], 0.5), [(1, 0)], "{never}");
+            assert_eq!(assign(&[vec![0.1, 0.9], vec![never, never]], 0.5), [(0, 0)], "{never}");
+            assert_eq!(assign(&[vec![never, never], vec![0.1, 0.9]], 0.5), [(1, 0)], "{never}");
+            assert_eq!(assign(&[vec![0.1, never], vec![0.9, never]], f32::INFINITY), [(0, 0)], "{never}");
+            assert!(assign(&[vec![never]], f32::INFINITY).is_empty(), "{never}");
+        }
+        assert!(assign_gated(&[vec![0.1]], &[vec![FORBIDDEN]], f32::INFINITY).is_empty());
+    }
+
+    /// The class rule holds beside costs that are not overlaps.
+    #[test]
+    fn a_forbidden_pair_loses_to_an_ordinary_one_of_any_cost() {
+        for c in [0.0f32, 1e-30, 2e6, 1e30, f32::MAX, -2e6] {
+            let mut cost = vec![vec![c, 0.0]];
+            forbid_cross_class(&mut cost, &[1], &[1, 2]);
+            assert_eq!(assign(&cost, f32::MAX), [(0, 0)], "{c}");
         }
     }
 

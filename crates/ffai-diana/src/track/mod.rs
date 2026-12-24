@@ -407,16 +407,9 @@ impl ByteTrack {
             // Rank by confidence-weighted overlap, ADMIT by overlap.
             1 => {
                 // Only a MATCHED pair is ever asked whether it is admitted, so
-                // the gate is a function and not a second matrix. The class
-                // test is part of it: when a track's every cell is forbidden
-                // the solver still hands it one, and this is what rejects it.
-                let gate = |t: usize, d: usize| {
-                    if classes_of.as_ref().is_some_and(|(tc, dc)| tc[t] != dc[d]) {
-                        assign::FORBIDDEN
-                    } else {
-                        1.0 - assign::iou(t_boxes[t], d_boxes[d])
-                    }
-                };
+                // the gate is a function and not a second matrix. It needs no
+                // class test: a pair that `fused` forbids is never matched.
+                let gate = |t: usize, d: usize| 1.0 - assign::iou(t_boxes[t], d_boxes[d]);
                 assign::assign_gated_by(&fused(), gate, self.cfg.match_thresh)
             }
             // BOTH fused — the reference's literal behaviour. Gating on the
