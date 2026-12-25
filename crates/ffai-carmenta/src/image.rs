@@ -13,6 +13,7 @@ use ffai_core::types::{ImageBuffer, PixelFormat};
 /// Every reader below indexes the buffer by width and height, so a buffer that
 /// is too short is refused here, as an error, before one of them panics on it.
 /// The product is taken in 64 bits: a `u32` one wraps for the largest images.
+/// An image without pixels is refused too: a resize has nothing to sample.
 pub fn checked_pixels(img: &ImageBuffer) -> Result<usize> {
     let data = &img.data;
     let bpp = match img.format {
@@ -21,6 +22,9 @@ pub fn checked_pixels(img: &ImageBuffer) -> Result<usize> {
         PixelFormat::Rgba8 => 4,
     };
     let pixels = u64::from(img.width) * u64::from(img.height);
+    if pixels == 0 {
+        return Err(Error::Other(format!("a {}x{} image has no pixels", img.width, img.height)));
+    }
     if ((data.len() / bpp) as u64) < pixels {
         return Err(Error::Other(format!(
             "a {}x{} {:?} image needs {pixels} pixels and its buffer holds {}",
@@ -37,8 +41,8 @@ pub fn checked_pixels(img: &ImageBuffer) -> Result<usize> {
 /// luma coefficients — the same conversion cv2's BGR2GRAY applies in the
 /// reference pipeline.
 ///
-/// An image whose buffer is shorter than its size claims is an error (see
-/// [`checked_pixels`]).
+/// An image without pixels, or whose buffer is shorter than its size claims, is
+/// an error (see [`checked_pixels`]).
 pub fn to_gray_f32(img: &ImageBuffer) -> Result<Vec<f32>> {
     let data = &img.data;
     let n = checked_pixels(img)?;
@@ -398,6 +402,9 @@ pub fn craft_input_scaled(
     device: &Device,
 ) -> Result<(Tensor, f32)> {
     const CANVAS: f32 = 2560.0;
+    if w == 0 || h == 0 {
+        return Err(Error::Other(format!("a {w}x{h} plane has no pixels")));
+    }
     let long_side = w.max(h) as f32;
     let scale = requested.min(CANVAS / long_side);
 
@@ -515,6 +522,9 @@ fn spread_2_98(mut v: Vec<f32>) -> (f32, f32) {
 
 /// The CRNN tensor for an already-extracted patch (straight or straightened).
 pub fn crnn_input_patch(crop: &[f32], cw: usize, ch: usize, device: &Device) -> Result<Tensor> {
+    if cw == 0 || ch == 0 {
+        return Err(Error::Other("degenerate crop".into()));
+    }
     // POLARITY (§8.146). The recognizer is trained on dark ink over light paper;
     // a reversed heading is a different image to it, not a stylistic variant.
     // §8.145 measured those crops at mean confidence 0.916 against 0.972
@@ -1104,6 +1114,24 @@ mod tests {
             let img = ImageBuffer { width: 4, height: 4, format, data: vec![7; 12] };
             assert!(craft_input_color(&img, &Device::Cpu).is_err(), "{format:?}");
             assert!(mobiledet_input(&img, 32, &Device::Cpu).is_err(), "{format:?}");
+        }
+    }
+
+    /// No network's input can be made of an image without pixels.
+    #[test]
+    fn an_image_without_pixels_is_an_error() {
+        let d = Device::Cpu;
+        for (width, height) in [(0u32, 0u32), (100, 0), (0, 100)] {
+            for format in [PixelFormat::Gray8, PixelFormat::Rgb8, PixelFormat::Rgba8] {
+                let img = ImageBuffer { width, height, format, data: vec![] };
+                assert!(checked_pixels(&img).is_err(), "{width}x{height} {format:?}");
+                assert!(mobiledet_input(&img, 32, &d).is_err(), "{width}x{height} {format:?}");
+                assert!(craft_input_color(&img, &d).is_err(), "{width}x{height} {format:?}");
+            }
+            let (w, h) = (width as usize, height as usize);
+            assert!(craft_input(&[], w, h, &d).is_err(), "{w}x{h}");
+            assert!(crnn_input_patch(&[], w, h, &d).is_err(), "{w}x{h}");
+            assert!(crate::parseq::parseq_input(&[], w, h, &d).is_err(), "{w}x{h}");
         }
     }
 

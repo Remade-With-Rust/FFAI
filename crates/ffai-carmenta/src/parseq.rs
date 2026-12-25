@@ -365,6 +365,9 @@ pub fn parseq_input(
     h: usize,
     device: &candle_core::Device,
 ) -> Result<Tensor> {
+    if w == 0 || h == 0 {
+        candle_core::bail!("degenerate crop");
+    }
     let resized = crate::image::resize_bicubic(gray, w, h, 128, 32);
     let norm: Vec<f32> = resized.iter().map(|&p| (p / 255.0 - 0.5) / 0.5).collect();
     let plane = Tensor::from_vec(norm, (1, 1, 32, 128), device)?;

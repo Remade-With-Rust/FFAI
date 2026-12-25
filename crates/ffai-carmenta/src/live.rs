@@ -232,16 +232,13 @@ fn calibrate_bands(full: &OcrOutput, frame_h: usize) -> Vec<Band> {
 }
 
 /// 2x2-decimated grayscale plane for the change gate (see `push_frame`). The
-/// first thing done with a frame, so it is what refuses one whose buffer is
-/// shorter than its size claims.
+/// first thing done with a frame, so it is what refuses one without pixels or
+/// whose buffer is shorter than its size claims.
 fn decimated_gray(img: &ImageBuffer) -> Result<Vec<f32>> {
     crate::image::checked_pixels(img)?;
     let (w, h) = (img.width as usize, img.height as usize);
     let bpp = img.format.bytes_per_pixel();
     let (ws, hs) = (w.div_ceil(2), h.div_ceil(2));
-    if ws * hs == 0 {
-        return Ok(Vec::new());
-    }
     // Every second row, and in it the first pixel of every pair (an odd width
     // ends on a pair of one). The format is asked once per frame and a pair's
     // length once per pair, not both of them for every sample.
@@ -547,8 +544,8 @@ mod tests {
     use ffai_core::engine::{EngineInfo, EngineStatus, Task};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// A frame whose buffer is too short is an error, and the session goes on
-    /// with the next one.
+    /// A frame whose buffer is too short is an error, a frame without pixels as
+    /// well, and the session goes on with the next one.
     #[test]
     fn a_short_frame_is_an_error() {
         let mut frame = ImageBuffer {
@@ -561,6 +558,8 @@ mod tests {
         let mut session = LiveSession::new(engine, OcrOptions::default(), LiveConfig::default());
         frame.data.truncate(100);
         assert!(session.push_frame(&frame, 0.0).is_err());
+        let empty = ImageBuffer { width: 0, height: 0, format: frame.format, data: vec![] };
+        assert!(session.push_frame(&empty, 0.0).is_err());
         frame.data.resize(8 * 6 * 3, 7);
         assert!(session.push_frame(&frame, 0.1).is_ok());
     }

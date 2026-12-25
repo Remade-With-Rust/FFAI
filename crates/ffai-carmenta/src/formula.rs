@@ -248,16 +248,18 @@ impl FormulaModel {
 mod tests {
     use super::*;
 
-    /// A crop whose buffer is shorter than its size claims is refused before
-    /// a pixel is read. The model is an empty graph: it never gets to run.
+    /// A crop whose buffer is shorter than its size claims, or whose size has
+    /// no pixels, is refused before a pixel is read. The model is an empty graph: it never gets to run.
     #[test]
     fn a_short_buffer_is_an_error() {
         let arch = serde_json::from_str(r#"{"name": "empty", "nodes": []}"#).unwrap();
         let graph = crate::onnx_graph::Graph { arch, weights: HashMap::new() };
         let model = FormulaModel { graph, vocab: Vec::new(), bdec: byte_decoder(), device: Device::Cpu };
         let format = ffai_core::types::PixelFormat::Rgb8;
-        let img = ImageBuffer { width: 4, height: 4, format, data: vec![7; 12] };
-        let e = model.recognize(&img).unwrap_err().to_string();
-        assert!(e.contains("needs 16 pixels"), "{e}");
+        for (height, want) in [(4, "needs 16 pixels"), (0, "has no pixels")] {
+            let img = ImageBuffer { width: 4, height, format, data: vec![7; 12] };
+            let e = model.recognize(&img).unwrap_err().to_string();
+            assert!(e.contains(want), "{e}");
+        }
     }
 }

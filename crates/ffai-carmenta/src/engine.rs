@@ -1548,21 +1548,23 @@ mod tests {
     use super::*;
     use ffai_core::types::PixelFormat;
 
-    /// A buffer too short for the image's size is refused as such by every
-    /// recognizer and by the orientation vote, before a model is loaded or a
-    /// pixel is read.
+    /// A buffer too short for the image's size, or a size without pixels, is
+    /// refused as such by every recognizer and by the orientation vote, before
+    /// a model is loaded or a pixel is read.
     #[test]
     fn a_short_buffer_is_an_error_for_every_engine() {
-        let img = ImageBuffer { width: 4, height: 4, format: PixelFormat::Rgb8, data: vec![7; 12] };
-        for rec in [RecStage::Crnn, RecStage::Svtr, RecStage::Parseq] {
-            let engine = CraftCrnn::offline(rec, DetStage::MobileDet, Path::new("no-weights-here"));
-            for remove_rules in [false, true] {
-                let opts = OcrOptions { remove_rules, ..Default::default() };
-                let e = engine.recognize(&img, &opts).unwrap_err().to_string();
-                assert!(e.contains("needs 16 pixels"), "{e}");
+        for (height, want) in [(4, "needs 16 pixels"), (0, "has no pixels")] {
+            let img = ImageBuffer { width: 4, height, format: PixelFormat::Rgb8, data: vec![7; 12] };
+            for rec in [RecStage::Crnn, RecStage::Svtr, RecStage::Parseq] {
+                let engine = CraftCrnn::offline(rec, DetStage::MobileDet, Path::new("no-weights-here"));
+                for remove_rules in [false, true] {
+                    let opts = OcrOptions { remove_rules, ..Default::default() };
+                    let e = engine.recognize(&img, &opts).unwrap_err().to_string();
+                    assert!(e.contains(want), "{e}");
+                }
+                let e = engine.detect_orientation(&img).unwrap_err().to_string();
+                assert!(e.contains(want), "{e}");
             }
-            let e = engine.detect_orientation(&img).unwrap_err().to_string();
-            assert!(e.contains("needs 16 pixels"), "{e}");
         }
     }
 }
