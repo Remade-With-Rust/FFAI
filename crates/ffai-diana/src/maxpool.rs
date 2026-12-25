@@ -27,25 +27,8 @@
 //! equality against candle's own path, with repeated values and both zero
 //! signs in the input to exercise exactly that rule.
 
+use crate::cpuop::uninit_f32;
 use candle_core::{Result, Tensor};
-
-/// A `Vec<f32>` of length `n` whose contents are UNINITIALISED, for buffers
-/// every element of which the caller writes before reading. `vec![0.0; n]`
-/// is a `calloc` whose zero fill the pool then overwrote (0.43 M Ir per image).
-///
-/// # Safety
-///
-/// The caller must write all `n` elements before reading any.
-#[allow(unsafe_code, clippy::uninit_vec)]
-unsafe fn uninit_f32(n: usize) -> Vec<f32> {
-    let mut v: Vec<f32> = Vec::with_capacity(n);
-    // SAFETY: `f32` has no invalid bit patterns, and the caller's contract
-    // (above) is that every element is written before it is read.
-    unsafe {
-        v.set_len(n);
-    }
-    v
-}
 
 /// `max_pool2d(k, stride 1, padding k/2)` with replicate semantics, on
 /// `(1, c, h, w)`. `k` must be odd.

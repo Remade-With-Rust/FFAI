@@ -45,13 +45,14 @@ use candle_nn::{conv2d, Conv2d, Conv2dConfig, Module, VarBuilder};
 
 use crate::blocks::ConvAct;
 use crate::config::Dims;
+use crate::conv3x3::CachedWeight;
 use crate::neck::NeckOutput;
 
 /// One level's box branch: two 3x3 convs then a raw 1x1 to 4 channels.
 struct BoxBranch {
     c0: ConvAct,
     c1: ConvAct,
-    out: Conv2d,
+    out: RawConv,
 }
 
 impl BoxBranch {
@@ -61,14 +62,14 @@ impl BoxBranch {
         Ok(Self {
             c0: ConvAct::new(vb.pp(0), c_in, c2, 3, 1, 1, true)?,
             c1: ConvAct::new(vb.pp(1), c2, c2, 3, 1, 1, true)?,
-            out: conv2d(c2, 4, 1, Conv2dConfig::default(), vb.pp(2))?,
+            out: RawConv::new(vb.pp(2), c2, 4)?,
         })
     }
 }
 
 impl Module for BoxBranch {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        raw_1x1(&self.out, &self.c1.forward(&self.c0.forward(x)?)?)
+        self.out.forward(&self.c1.forward(&self.c0.forward(x)?)?)
     }
 }
 
@@ -82,8 +83,24 @@ impl Module for BoxBranch {
 /// arithmetic is a fraction of that. `pointwise_matmul` runs the identical
 /// matmul on a reshape and adds the bias in place: same products, same
 /// sums, same bytes.
-fn raw_1x1(conv: &Conv2d, x: &Tensor) -> Result<Tensor> {
-    crate::blocks::pointwise_matmul(x, conv.weight(), conv.bias(), false)
+struct RawConv {
+    conv: Conv2d,
+    /// The matrix the product keeps of the weight, dropped with this layer.
+    _cached: CachedWeight,
+}
+
+impl RawConv {
+    fn new(vb: VarBuilder, c_in: usize, c_out: usize) -> Result<Self> {
+        let conv = conv2d(c_in, c_out, 1, Conv2dConfig::default(), vb)?;
+        let cached = CachedWeight::of(conv.weight());
+        Ok(Self { conv, _cached: cached })
+    }
+}
+
+impl Module for RawConv {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        crate::blocks::pointwise_matmul(x, self.conv.weight(), self.conv.bias(), false)
+    }
 }
 
 /// One level's class branch: two depthwise-separable pairs then a raw 1x1.
@@ -92,7 +109,7 @@ struct ClsBranch {
     pw0: ConvAct,
     dw1: ConvAct,
     pw1: ConvAct,
-    out: Conv2d,
+    out: RawConv,
 }
 
 impl ClsBranch {
@@ -111,7 +128,7 @@ impl ClsBranch {
             pw0: ConvAct::new(vb.pp(0).pp(1), c_in, c3, 1, 1, 1, true)?,
             dw1: ConvAct::new(vb.pp(1).pp(0), c3, c3, 3, 1, c3, true)?,
             pw1: ConvAct::new(vb.pp(1).pp(1), c3, c3, 1, 1, 1, true)?,
-            out: conv2d(c3, nc, 1, Conv2dConfig::default(), vb.pp(2))?,
+            out: RawConv::new(vb.pp(2), c3, nc)?,
         })
     }
 }
@@ -120,7 +137,7 @@ impl Module for ClsBranch {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let x = self.pw0.forward(&self.dw0.forward(x)?)?;
         let x = self.pw1.forward(&self.dw1.forward(&x)?)?;
-        raw_1x1(&self.out, &x)
+        self.out.forward(&x)
     }
 }
 
@@ -255,15 +272,68 @@ impl Head {
         max_det: usize,
         classes: &[u32],
     ) -> Result<Vec<DecodedBox>> {
-        let (_, _, a) = boxes.dims3()?;
+        self.decode_parts(&[(boxes, scores)], anchors, max_det, classes)
+    }
+
+    /// [`Self::decode_classes`] of the per-level outputs of [`Self::forward`]
+    /// as they are, without [`Self::concat_levels`]: same rows, same order.
+    pub fn decode_levels(
+        &self,
+        per_level: &[(Tensor, Tensor)],
+        anchors: &AnchorGrid,
+        max_det: usize,
+        classes: &[u32],
+    ) -> Result<Vec<DecodedBox>> {
+        let parts: Vec<(&Tensor, &Tensor)> = per_level.iter().map(|(b, s)| (b, s)).collect();
+        self.decode_parts(&parts, anchors, max_det, classes)
+    }
+
+    /// The decode over `(boxes, scores)` parts that follow each other in
+    /// anchor order; each holds `4` and `nc` rows of its own anchors.
+    fn decode_parts(
+        &self,
+        parts: &[(&Tensor, &Tensor)],
+        anchors: &AnchorGrid,
+        max_det: usize,
+        classes: &[u32],
+    ) -> Result<Vec<DecodedBox>> {
         let nc = self.nc;
         // Borrow the head's outputs IN PLACE. `flatten_all().to_vec1()` copied
         // `(4 + nc) * A` floats — half a megabyte per image at the n tier —
         // to read them once. `storage_and_layout` hands out the buffer the
-        // tensor already owns; both tensors are fresh `cat` outputs, so the
-        // layout is contiguous and the view is the whole buffer.
-        let (b_store, b_layout) = boxes.storage_and_layout();
-        let b = crate::cpuop::storage_f32(&b_store, b_layout)?;
+        // tensor already owns; the parts are fresh outputs of a matmul or a
+        // `cat`, so the layout is contiguous and the view is the whole buffer.
+        let stores: Vec<_> = parts.iter().map(|(b, s)| (b.storage_and_layout(), s.storage_and_layout())).collect();
+        let mut views = Vec::with_capacity(parts.len());
+        let mut a = 0;
+        for ((b_store, b_layout), (s_store, s_layout)) in &stores {
+            let b = crate::cpuop::storage_f32(b_store, b_layout)?;
+            let s = crate::cpuop::storage_f32(s_store, s_layout)?;
+            let here = b.len() / 4;
+            views.push(Part { first: a, a: here, b: &b[..4 * here], s: &s[..nc * here] });
+            a += here;
+        }
+
+        // With a class filter, the selection below runs on the wanted rows
+        // alone, as if the model had no other classes. `wanted` maps a row
+        // back to its class id.
+        let wanted: Vec<usize> = if classes.is_empty() {
+            Vec::new()
+        } else {
+            (0..nc).filter(|&c| classes.contains(&(c as u32))).collect()
+        };
+        let rows: Vec<Vec<f32>>;
+        let nc = if classes.is_empty() {
+            nc
+        } else if wanted.is_empty() {
+            return Ok(Vec::new());
+        } else {
+            rows = views.iter().map(|p| wanted.iter().flat_map(|&c| &p.s[c * p.a..(c + 1) * p.a]).copied().collect()).collect();
+            for (p, s) in views.iter_mut().zip(&rows) {
+                p.s = s;
+            }
+            wanted.len()
+        };
 
         // RAW LOGITS. The sigmoid is deferred to the survivors.
         //
@@ -276,27 +346,7 @@ impl Head {
         // The transform is exact, not approximate: same survivors, same
         // order, same reported scores, because sigmoid is still applied — to
         // the ones that survive.
-        let (s_store, s_layout) = scores.storage_and_layout();
-        let s = crate::cpuop::storage_f32(&s_store, s_layout)?;
-
-        // With a class filter, the selection below runs on the wanted rows
-        // alone, as if the model had no other classes. `wanted` maps a row
-        // back to its class id.
-        let wanted: Vec<usize> = if classes.is_empty() {
-            Vec::new()
-        } else {
-            (0..nc).filter(|&c| classes.contains(&(c as u32))).collect()
-        };
-        let rows: Vec<f32>;
-        let (s, nc) = if classes.is_empty() {
-            (s, nc)
-        } else if wanted.is_empty() {
-            return Ok(Vec::new());
-        } else {
-            rows = wanted.iter().flat_map(|&c| &s[c * a..(c + 1) * a]).copied().collect();
-            (rows.as_slice(), wanted.len())
-        };
-
+        //
         // Stage one: best class per anchor, then the top `k` anchors.
         let k = max_det.min(a);
         // Class-OUTER, anchor-inner. The scores are `[nc, A]`, so the per-
@@ -306,15 +356,10 @@ impl Head {
         // both sides and compiles to packed compares. Same strict `>`, so
         // the maximum (and its treatment of NaN) is unchanged; the result
         // only records the value, never which class produced it.
-        let mut maxes = vec![f32::NEG_INFINITY; a];
-        for row in s[..nc * a].chunks_exact(a) {
-            for (m, &v) in maxes.iter_mut().zip(row) {
-                if v > *m {
-                    *m = v;
-                }
-            }
+        let mut best: Vec<(usize, f32)> = Vec::with_capacity(a);
+        for p in &views {
+            best.extend((p.first..).zip(class_maxima(p.s, p.a)));
         }
-        let mut best: Vec<(usize, f32)> = maxes.into_iter().enumerate().collect();
         // Partition, do not sort. Stage one only needs the top-k SET — its
         // order is irrelevant because stage two re-ranks the whole block. A
         // full sort of 8400 to keep 300 is ~13x the comparisons of a
@@ -344,8 +389,9 @@ impl Head {
         };
         let mut cand: Vec<(usize, usize, f32)> = Vec::with_capacity(k * nc);
         for &(i, _) in &best {
+            let p = part_of(&views, i);
             for c in 0..nc {
-                let v = s[c * a + i];
+                let v = p.s[c * p.a + i - p.first];
                 if v >= floor {
                     cand.push((i, c, v));
                 }
@@ -366,7 +412,9 @@ impl Head {
                 // Sigmoid HERE, on the survivors only.
                 let score = 1.0 / (1.0 + (-logit).exp());
                 let (ax, ay, stride) = anchors.at(i);
-                let (l, t, r, btm) = (b[i], b[a + i], b[2 * a + i], b[3 * a + i]);
+                let p = part_of(&views, i);
+                let side = |k: usize| p.b[k * p.a + i - p.first];
+                let (l, t, r, btm) = (side(0), side(1), side(2), side(3));
                 DecodedBox {
                     x0: (ax - l) * stride,
                     y0: (ay - t) * stride,
@@ -408,6 +456,21 @@ impl Head {
         debug_assert_eq!(out.dims()[0], n);
         Ok(out)
     }
+}
+
+/// One run of anchors of the decode: `a` of them from position `first` on,
+/// with their four rows of box sides and their rows of class scores.
+struct Part<'a> {
+    first: usize,
+    a: usize,
+    b: &'a [f32],
+    s: &'a [f32],
+}
+
+/// The part that holds position `i`, which must be one of theirs.
+fn part_of<'p, 'a>(parts: &'p [Part<'a>], i: usize) -> &'p Part<'a> {
+    let after = parts.iter().position(|p| i < p.first + p.a);
+    &parts[after.unwrap_or(parts.len() - 1)]
 }
 
 /// The anchor grid, described rather than materialized.
@@ -464,10 +527,195 @@ pub struct DecodedBox {
     pub confidence: f32,
 }
 
+/// The largest of each anchor's class scores; `rows` is one row of `a`
+/// anchors per class. `NEG_INFINITY` where nothing exceeds it, NaN included.
+fn class_maxima(rows: &[f32], a: usize) -> Vec<f32> {
+    let mut maxes = vec![f32::NEG_INFINITY; a];
+    #[cfg(target_arch = "x86_64")]
+    if a >= 8 && crate::silu::avx2_enabled() {
+        // SAFETY: `avx2_enabled()` verified AVX2; `a >= 8`.
+        #[allow(unsafe_code)]
+        unsafe {
+            raise_maxima_avx2(rows, &mut maxes);
+        }
+        return maxes;
+    }
+    raise_maxima(rows, &mut maxes);
+    maxes
+}
+
+/// `m = max(m, v)` down every column of `rows`, `v` only where it is strictly
+/// greater.
+///
+/// A select, not a conditional store: a store the compiler may not invent
+/// keeps the loop scalar, a select is one packed maximum.
+fn raise_maxima(rows: &[f32], maxes: &mut [f32]) {
+    if maxes.is_empty() {
+        return;
+    }
+    for row in rows.chunks_exact(maxes.len()) {
+        for (m, &v) in maxes.iter_mut().zip(row) {
+            *m = if v > *m { v } else { *m };
+        }
+    }
+}
+
+/// [`raise_maxima`] eight anchors at a time and four classes per walk, so the
+/// running maxima are loaded and stored once for four rows.
+///
+/// `_mm256_max_ps(v, m)` is `if v > m { v } else { m }` lane by lane, NaN and
+/// equal zeros included, because it returns its SECOND operand for both. The
+/// anchors past the last whole vector are covered by one that overlaps:
+/// raising a maximum twice by the same value changes nothing.
+///
+/// aarch64 and wasm32 use the portable form: their packed maximum propagates
+/// NaN, and the select compiles to a compare and a blend.
+///
+/// # Safety
+///
+/// The CPU has AVX2 and `maxes.len() >= 8`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+unsafe fn raise_maxima_avx2(rows: &[f32], maxes: &mut [f32]) {
+    use std::arch::x86_64::{_mm256_loadu_ps, _mm256_max_ps, _mm256_storeu_ps};
+
+    /// # Safety
+    ///
+    /// `rows` is valid for `N * a` floats, `m` for `a`, and `a >= 8`.
+    #[target_feature(enable = "avx2")]
+    unsafe fn walk<const N: usize>(rows: *const f32, a: usize, m: *mut f32) {
+        let step = |i: usize| {
+            // SAFETY: every use has `i + 8 <= a`.
+            unsafe {
+                let mut v = _mm256_loadu_ps(m.add(i));
+                for r in 0..N {
+                    v = _mm256_max_ps(_mm256_loadu_ps(rows.add(r * a + i)), v);
+                }
+                _mm256_storeu_ps(m.add(i), v);
+            }
+        };
+        let mut i = 0;
+        while i + 8 <= a {
+            step(i);
+            i += 8;
+        }
+        if i < a {
+            step(a - 8);
+        }
+    }
+
+    let a = maxes.len();
+    let m = maxes.as_mut_ptr();
+    let fours = rows.chunks_exact(4 * a);
+    let rest = fours.remainder();
+    for four in fours {
+        // SAFETY: `four` is `4 * a` floats, `maxes` is `a`, `a >= 8`.
+        unsafe { walk::<4>(four.as_ptr(), a, m) }
+    }
+    for row in rest.chunks_exact(a) {
+        // SAFETY: `row` is `a` floats; the rest as above.
+        unsafe { walk::<1>(row.as_ptr(), a, m) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use candle_core::Device;
+    use crate::conv3x3::is_cached;
+    use candle_core::{DType, Device};
+
+    /// The raw 1x1 at the end of each branch goes from the weight cache with
+    /// the head.
+    #[test]
+    fn a_dropped_head_leaves_no_cached_weight() {
+        let dev = Device::Cpu;
+        let vars = candle_nn::VarMap::new();
+        let vb = VarBuilder::from_varmap(&vars, DType::F32, &dev);
+        let boxes = BoxBranch::new(vb.pp("box"), 8, 16).unwrap();
+        let scores = ClsBranch::new(vb.pp("cls"), 8, 12, 5).unwrap();
+        let weights = [boxes.out.conv.weight().id(), scores.out.conv.weight().id()];
+        let x = Tensor::zeros((1, 8, 4, 6), DType::F32, &dev).unwrap();
+        assert_eq!(boxes.forward(&x).unwrap().dims(), &[1, 4, 4, 6]);
+        assert_eq!(scores.forward(&x).unwrap().dims(), &[1, 5, 4, 6]);
+        assert!(weights.iter().all(|&w| is_cached(w)));
+        drop((boxes, scores));
+        assert!(!weights.iter().any(|&w| is_cached(w)), "a weight outlives its head");
+    }
+
+    /// The levels as they are and the levels joined: the same rows in the same
+    /// order, with scores coarse enough to tie at every cut.
+    #[test]
+    fn decode_levels_matches_the_joined_form() {
+        let nc = 7;
+        let head = Head { boxes: Vec::new(), scores: Vec::new(), nc, strides: vec![8.0, 16.0, 32.0] };
+        let mut s = 3u32;
+        let mut draw = |n: usize, steps: f32| -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    ((s >> 8) as f32 / 16_777_216.0 * steps).floor() * 0.25 - 4.0
+                })
+                .collect()
+        };
+        for sizes in [[(8usize, 12usize), (4, 6), (2, 3)], [(1, 1), (1, 1), (1, 1)], [(20, 20), (10, 10), (5, 5)]] {
+            let mut levels = Vec::new();
+            for (h, w) in sizes {
+                let b = Tensor::from_vec(draw(4 * h * w, 40.0), (1, 4, h, w), &Device::Cpu).unwrap();
+                let c = Tensor::from_vec(draw(nc * h * w, 24.0), (1, nc, h, w), &Device::Cpu).unwrap();
+                levels.push((b, c));
+            }
+            let grid = head.anchors(&levels).unwrap();
+            let (b, c) = head.concat_levels(&levels).unwrap();
+            for k in [1usize, 2, 10, 100, 300, 1000] {
+                let want = head.decode(&b, &c, &grid, k).unwrap();
+                assert!(!want.is_empty());
+                assert_eq!(head.decode_levels(&levels, &grid, k, &[]).unwrap(), want, "{sizes:?} k={k}");
+                for classes in [&[3u32][..], &[6, 1, 1], &[0, 1, 2, 3, 4, 5, 6], &[2, 99], &[99]] {
+                    let want = head.decode_classes(&b, &c, &grid, k, classes).unwrap();
+                    let got = head.decode_levels(&levels, &grid, k, classes).unwrap();
+                    assert_eq!(got, want, "{sizes:?} k={k} classes {classes:?}");
+                }
+            }
+        }
+    }
+
+    /// Every number of classes modulo the walk and of anchors modulo a vector,
+    /// with NaN, infinities and both zeros in the rows.
+    #[test]
+    fn class_maxima_match_the_scalar_rule() {
+        let mut s = 9u32;
+        for a in (1..=20usize).chain([63, 100]) {
+            for nc in 0..=9usize {
+                let rows: Vec<f32> = (0..nc * a)
+                    .map(|_| {
+                        s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        match (s >> 8) % 12 {
+                            0 => f32::NAN,
+                            1 => f32::NEG_INFINITY,
+                            2 => 0.0,
+                            3 => -0.0,
+                            4 if a % 5 == 0 => f32::INFINITY,
+                            _ => (s >> 12) as f32 / 65_536.0 - 8.0,
+                        }
+                    })
+                    .collect();
+                let mut want = vec![f32::NEG_INFINITY; a];
+                for row in rows.chunks_exact(a) {
+                    for (m, &v) in want.iter_mut().zip(row) {
+                        if v > *m {
+                            *m = v;
+                        }
+                    }
+                }
+                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&class_maxima(&rows, a)), bits(&want), "a={a} nc={nc}");
+                let mut portable = vec![f32::NEG_INFINITY; a];
+                raise_maxima(&rows, &mut portable);
+                assert_eq!(bits(&portable), bits(&want), "portable a={a} nc={nc}");
+            }
+        }
+    }
 
     const A: usize = 40;
     const NC: usize = 5;

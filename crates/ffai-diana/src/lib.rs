@@ -68,6 +68,8 @@ pub mod telemetry;
 pub mod transpose;
 pub mod upcat;
 pub mod winograd;
+#[cfg(target_arch = "x86_64")]
+mod winograd_x86;
 pub mod silu_avx2;
 pub mod smallgains;
 

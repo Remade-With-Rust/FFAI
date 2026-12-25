@@ -63,9 +63,9 @@ pub fn bias_vec(b: &Tensor) -> Result<Vec<f32>> {
 /// image on the census). This writes into uninitialised capacity. Every other
 /// argument — strides, `alpha = 0`, `beta = 1`, the parallelism rule — is
 /// candle's, so the product is bit-identical; it falls back to candle for any
-/// shape it does not handle.
+/// shape it does not handle, and under `candle_products`.
 pub fn matmul2(a: &Tensor, b: &Tensor) -> Result<Tensor> {
-    if copying_fallback() || !a.is_contiguous() || !b.is_contiguous() || a.rank() != 2 || b.rank() != 2 {
+    if candle_products() || !a.is_contiguous() || !b.is_contiguous() || a.rank() != 2 || b.rank() != 2 {
         return a.matmul(b);
     }
     let (m, k) = a.dims2()?;
@@ -120,7 +120,7 @@ pub fn matmul2(a: &Tensor, b: &Tensor) -> Result<Tensor> {
 /// same loop over a zero-filled output (16 x Co x T floats of `memset` per
 /// Winograd convolution).
 pub fn matmul2_batched(a: &Tensor, b: &Tensor) -> Result<Tensor> {
-    if copying_fallback() || !a.is_contiguous() || !b.is_contiguous() || a.rank() != 3 || b.rank() != 3 {
+    if candle_products() || !a.is_contiguous() || !b.is_contiguous() || a.rank() != 3 || b.rank() != 3 {
         return a.matmul(b);
     }
     let (ba, m, k) = a.dims3()?;
@@ -175,8 +175,114 @@ pub fn matmul2_batched(a: &Tensor, b: &Tensor) -> Result<Tensor> {
     .run(a, b)
 }
 
+/// One operand of [`matmul_heads`]: a contiguous `(1, heads, rows, cols)`
+/// tensor, or its transpose over the last two axes.
+#[derive(Clone, Copy)]
+pub enum Operand<'a> {
+    Plain(&'a Tensor),
+    Transposed(&'a Tensor),
+}
+
+impl Operand<'_> {
+    fn tensor(&self) -> &Tensor {
+        match self {
+            Self::Plain(t) | Self::Transposed(t) => t,
+        }
+    }
+
+    /// Rows, columns, row stride and column stride of the matrix it stands for.
+    fn matrix(&self) -> Result<(usize, usize, isize, isize)> {
+        let (_, _, r, c) = self.tensor().dims4()?;
+        Ok(match self {
+            Self::Plain(_) => (r, c, c as isize, 1),
+            Self::Transposed(_) => (c, r, 1, c as isize),
+        })
+    }
+
+    fn view(&self) -> Result<Tensor> {
+        match self {
+            Self::Plain(t) => Ok((*t).clone()),
+            Self::Transposed(t) => t.t(),
+        }
+    }
+}
+
+/// `a @ b` per attention head, `(1, heads, m, n)`, into uninitialised memory.
+///
+/// candle's `matmul` over the same views makes the same `gemm` calls, one per
+/// head with the operands' own strides, but fills the output with zeros first
+/// although `read_dst = false` overwrites all of it. Bit-identical; any other
+/// shape goes to candle, and under `candle_products` every shape does.
+pub fn matmul_heads(a: Operand, b: Operand) -> Result<Tensor> {
+    let (ta, tb) = (a.tensor(), b.tensor());
+    let served = |t: &Tensor| t.rank() == 4 && t.dims()[0] == 1 && t.is_contiguous();
+    if candle_products() || !served(ta) || !served(tb) || ta.dims()[1] != tb.dims()[1] {
+        return a.view()?.matmul(&b.view()?);
+    }
+    let heads = ta.dims()[1];
+    let (m, k, lhs_rs, lhs_cs) = a.matrix()?;
+    let (k2, n, rhs_rs, rhs_cs) = b.matrix()?;
+    if k != k2 {
+        candle_core::bail!("matmul_heads: {m}x{k} @ {k2}x{n}");
+    }
+    SliceOp2::new("ffai-matmul-heads-uninit", move |xa, _, xb, _| {
+        let len = heads * m * n;
+        if xa.len() != heads * m * k || xb.len() != heads * k * n {
+            candle_core::bail!("matmul_heads: operands of {} and {} elements", xa.len(), xb.len());
+        }
+        let mut out: Vec<f32> = Vec::with_capacity(len);
+        let num_threads = candle_core::utils::get_num_threads();
+        let parallelism = if num_threads > 1 {
+            gemm::Parallelism::Rayon(num_threads)
+        } else {
+            gemm::Parallelism::None
+        };
+        for head in 0..heads {
+            // SAFETY: head `head` of each operand is `m * k` and `k * n`
+            // contiguous floats (lengths checked above), which either pair of
+            // strides from `Operand::matrix` stays within; the destination is
+            // `m x n` floats inside the reserved capacity.
+            #[allow(unsafe_code)]
+            unsafe {
+                gemm::gemm(
+                    m,
+                    n,
+                    k,
+                    out.as_mut_ptr().add(head * m * n),
+                    /* dst_cs */ 1,
+                    /* dst_rs */ n as isize,
+                    /* read_dst */ false,
+                    xa.as_ptr().add(head * m * k),
+                    lhs_cs,
+                    lhs_rs,
+                    xb.as_ptr().add(head * k * n),
+                    rhs_cs,
+                    rhs_rs,
+                    /* alpha */ 0.0f32,
+                    /* beta */ 1.0f32,
+                    false,
+                    false,
+                    false,
+                    parallelism,
+                );
+            }
+        }
+        // SAFETY: with `read_dst = false` every head's block was written.
+        #[allow(unsafe_code)]
+        unsafe {
+            out.set_len(len);
+        }
+        Ok((out, (1, heads, m, n).into()))
+    })
+    .run(ta, tb)
+}
+
 /// A `Vec<f32>` of length `n` left UNINITIALISED, for a buffer the caller
 /// writes in full before reading. `f32` has no invalid bit patterns.
+///
+/// In the unit tests every element starts as a NaN instead. An allocator likes
+/// to hand back the block just freed, and after a run of the scalar twin that
+/// block holds the right answer, which would hide an element a kernel forgot.
 ///
 /// # Safety
 ///
@@ -184,7 +290,9 @@ pub fn matmul2_batched(a: &Tensor, b: &Tensor) -> Result<Tensor> {
 #[allow(unsafe_code, clippy::uninit_vec)]
 pub unsafe fn uninit_f32(n: usize) -> Vec<f32> {
     let mut v: Vec<f32> = Vec::with_capacity(n);
-    // SAFETY: the caller's contract above.
+    #[cfg(test)]
+    v.resize(n, f32::from_bits(0x7fc0_dead));
+    // SAFETY: the capacity is `n`; the contents are the caller's contract above.
     unsafe {
         v.set_len(n);
     }
@@ -272,7 +380,8 @@ pub unsafe fn uninit_chw(c: usize, h: usize, w: usize, device: &candle_core::Dev
 /// `dst[row0..row0 + m, ..] = a (m, k) @ b (k, n)` where `dst` is a contiguous
 /// `(R, n)` (or `(1, R, h, w)` with `h*w == n`) tensor — the GEMM written
 /// straight into its slot of a concatenation buffer, no intermediate, no copy.
-/// Same `gemm` call as [`matmul2`].
+/// Same `gemm` call as [`matmul2`]. candle has no such form, so the callers
+/// take another path under `candle_products`.
 pub fn matmul2_into(dst: &Tensor, row0: usize, a: &Tensor, b: &Tensor) -> Result<()> {
     let (m, k) = a.dims2()?;
     let (k2, n) = b.dims2()?;
@@ -549,10 +658,18 @@ impl candle_core::InplaceOp2 for AddAssign {
     }
 }
 
-fn copying_fallback() -> bool {
+/// Whether `FFAI_DIANA_NO_ZEROCOPY` asks for the copying form of every op.
+pub(crate) fn copying_fallback() -> bool {
     use std::sync::OnceLock;
     static OFF: OnceLock<bool> = OnceLock::new();
     *OFF.get_or_init(|| std::env::var_os("FFAI_DIANA_NO_ZEROCOPY").is_some())
+}
+
+/// Whether the matrix products are left to candle's own `matmul`: under the
+/// copying knob, and in the diagnostic `mkl` build, where candle's product is
+/// Intel's and measuring it is what the feature is for.
+pub(crate) fn candle_products() -> bool {
+    cfg!(feature = "mkl") || copying_fallback()
 }
 
 impl<F> candle_core::CustomOp1 for SliceOp<F>
@@ -595,6 +712,33 @@ mod tests {
         for (i, (p, q)) in a.iter().zip(&b).enumerate() {
             assert!((p * 2.0 - q).abs() < 1e-6, "element {i}");
         }
+    }
+
+    /// The two products of an attention block, against candle's own on the
+    /// transposed views.
+    #[test]
+    fn matmul_heads_matches_candle_bit_for_bit() {
+        let dev = Device::Cpu;
+        let bits = |t: &Tensor| -> Vec<u32> {
+            t.flatten_all().unwrap().to_vec1::<f32>().unwrap().iter().map(|v| v.to_bits()).collect()
+        };
+        for (heads, kd, hd, n) in [(2usize, 32usize, 64usize, 300usize), (1, 4, 8, 17), (3, 5, 7, 1), (2, 1, 1, 9)] {
+            let q = Tensor::randn(0f32, 1.0, (1, heads, kd, n), &dev).unwrap();
+            let k = Tensor::randn(0f32, 1.0, (1, heads, kd, n), &dev).unwrap();
+            let v = Tensor::randn(0f32, 1.0, (1, heads, hd, n), &dev).unwrap();
+            let want = q.t().unwrap().matmul(&k).unwrap();
+            let scores = matmul_heads(Operand::Transposed(&q), Operand::Plain(&k)).unwrap();
+            assert_eq!(scores.dims(), want.dims());
+            assert!(bits(&scores) == bits(&want), "scores {heads}x{kd}x{n}");
+            let want = v.matmul(&scores.t().unwrap()).unwrap();
+            let got = matmul_heads(Operand::Plain(&v), Operand::Transposed(&scores)).unwrap();
+            assert_eq!(got.dims(), want.dims());
+            assert!(bits(&got) == bits(&want), "values {heads}x{hd}x{n}");
+        }
+        // Shapes it does not serve still come back, from candle.
+        let a = Tensor::randn(0f32, 1.0, (2, 2, 3, 4), &dev).unwrap();
+        let got = matmul_heads(Operand::Transposed(&a), Operand::Plain(&a)).unwrap();
+        assert_eq!(bits(&got), bits(&a.t().unwrap().matmul(&a).unwrap()));
     }
 
     #[test]

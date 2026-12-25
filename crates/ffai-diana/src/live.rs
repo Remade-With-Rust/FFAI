@@ -177,20 +177,122 @@ pub fn changed_fraction(prev: &ImageBuffer, cur: &ImageBuffer, delta: u8) -> f32
     if n == 0 {
         return 0.0;
     }
-    let d = i16::from(delta);
-    let mut changed = 0usize;
     // Compare the first channel only. A green-only change with red and blue
     // held is not a thing a camera produces, and one channel is a third of
     // the memory traffic — which matters because this runs on every frame,
     // including the ones it saves.
-    for i in 0..n {
-        let a = i16::from(prev.data[i * step]);
-        let b = i16::from(cur.data[i * step]);
-        if (a - b).abs() > d {
-            changed += 1;
-        }
+    changed_pixels(&prev.data, &cur.data, n, step, delta) as f32 / n as f32
+}
+
+/// How many of the first `n` pixels moved by more than `delta` in their first
+/// channel. The channels lie `step` bytes apart.
+fn changed_pixels(prev: &[u8], cur: &[u8], n: usize, step: usize, delta: u8) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    if crate::silu::avx2_enabled() {
+        // Whole pixels present in both frames: a frame shorter than its
+        // dimensions say still reaches the scalar loop's bounds checks.
+        let blocks = n.min(prev.len() / step).min(cur.len() / step) / BLOCK;
+        // SAFETY: `avx2_enabled()` verified AVX2 at runtime.
+        #[allow(unsafe_code)]
+        let same = unsafe {
+            match step {
+                1 => unchanged_avx2::<1>(prev, cur, blocks, delta),
+                3 => unchanged_avx2::<3>(prev, cur, blocks, delta),
+                4 => unchanged_avx2::<4>(prev, cur, blocks, delta),
+                _ => return changed_scalar(prev, cur, 0..n, step, delta),
+            }
+        };
+        let done = blocks * BLOCK;
+        return done - same + changed_scalar(prev, cur, done..n, step, delta);
     }
-    changed as f32 / n as f32
+    changed_scalar(prev, cur, 0..n, step, delta)
+}
+
+/// [`changed_pixels`] over a range of pixels, one at a time.
+fn changed_scalar(prev: &[u8], cur: &[u8], pixels: std::ops::Range<usize>, step: usize, delta: u8) -> usize {
+    pixels.filter(|i| prev[i * step].abs_diff(cur[i * step]) > delta).count()
+}
+
+/// Pixels in one block of [`unchanged_avx2`].
+#[cfg(target_arch = "x86_64")]
+const BLOCK: usize = 32;
+
+/// `FIRST_OF_THREE[r]` keeps the bytes of the `r`-th register of a block that
+/// start a three-byte pixel. The three sets do not meet, so an OR of the three
+/// registers holds one byte of each of the 32 pixels.
+#[cfg(target_arch = "x86_64")]
+const FIRST_OF_THREE: [[u8; BLOCK]; 3] = {
+    let mut m = [[0u8; BLOCK]; 3];
+    let mut i = 0;
+    while i < 3 * BLOCK {
+        if i % 3 == 0 {
+            m[i / BLOCK][i % BLOCK] = 0xFF;
+        }
+        i += 1;
+    }
+    m
+};
+
+/// How many pixels of the first `blocks` blocks of 32 moved by at most `delta`
+/// in their first channel; pixels are `STEP` (1, 3 or 4) bytes.
+///
+/// The order of the 32 bytes gathered from a block does not matter, only that
+/// both frames use the same one. A byte is unchanged when `min(|a - b|, delta)`
+/// is `|a - b|`; the matches are counted in byte lanes, which are emptied
+/// before they can pass 255.
+///
+/// aarch64 and wasm32 keep the scalar loop.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+fn unchanged_avx2<const STEP: usize>(prev: &[u8], cur: &[u8], blocks: usize, delta: u8) -> usize {
+    #[allow(clippy::wildcard_imports)]
+    use std::arch::x86_64::*;
+
+    assert!(matches!(STEP, 1 | 3 | 4), "live: pixels of 1, 3 or 4 bytes");
+    let bytes = blocks * BLOCK * STEP;
+    let (prev, cur) = (&prev[..bytes], &cur[..bytes]);
+
+    // SAFETY: each mask is 32 bytes.
+    let masks = FIRST_OF_THREE.each_ref().map(|m| unsafe { _mm256_loadu_si256(m.as_ptr().cast()) });
+    let low = _mm256_set1_epi32(0xFF);
+    let firsts = |src: &[u8], block: usize| {
+        // SAFETY: callers pass `block < blocks` and `r < STEP`, so the load
+        // ends within the `blocks * 32 * STEP` bytes both slices hold.
+        let load = |r: usize| unsafe { _mm256_loadu_si256(src.as_ptr().add((block * STEP + r) * BLOCK).cast()) };
+        match STEP {
+            1 => load(0),
+            3 => {
+                let part = |r: usize| _mm256_and_si256(load(r), masks[r]);
+                _mm256_or_si256(_mm256_or_si256(part(0), part(1)), part(2))
+            }
+            _ => {
+                let part = |r: usize| _mm256_and_si256(load(r), low);
+                let even = _mm256_or_si256(part(0), _mm256_slli_epi32::<16>(part(2)));
+                let odd = _mm256_or_si256(_mm256_slli_epi32::<8>(part(1)), _mm256_slli_epi32::<24>(load(3)));
+                _mm256_or_si256(even, odd)
+            }
+        }
+    };
+
+    let delta = _mm256_set1_epi8(i8::from_ne_bytes([delta]));
+    let mut total = _mm256_setzero_si256();
+    let mut block = 0;
+    while block < blocks {
+        let mut lanes = _mm256_setzero_si256();
+        for b in block..blocks.min(block + 255) {
+            let (p, c) = (firsts(prev, b), firsts(cur, b));
+            let moved = _mm256_or_si256(_mm256_subs_epu8(p, c), _mm256_subs_epu8(c, p));
+            // A match is -1 in its lane.
+            lanes = _mm256_sub_epi8(lanes, _mm256_cmpeq_epi8(_mm256_min_epu8(moved, delta), moved));
+        }
+        total = _mm256_add_epi64(total, _mm256_sad_epu8(lanes, _mm256_setzero_si256()));
+        block += 255;
+    }
+    let mut sums = [0u64; 4];
+    // SAFETY: `sums` is 32 bytes.
+    unsafe { _mm256_storeu_si256(sums.as_mut_ptr().cast(), total) };
+    sums.iter().sum::<u64>() as usize
 }
 
 /// A streaming detection session over an ordered frame sequence.
@@ -326,6 +428,34 @@ mod tests {
         }
     }
 
+    /// Every pixel size, tails, more blocks than a byte lane can count, and
+    /// deltas at both ends: the same count as the scalar loop.
+    #[test]
+    fn changed_pixels_matches_scalar() {
+        let mut seed = 5u32;
+        let mut noise = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 24) as u8
+                })
+                .collect()
+        };
+        for step in [1usize, 3, 4] {
+            for n in [0usize, 1, 31, 32, 33, 95, 640, 300 * 32 + 7] {
+                let a = noise(n * step);
+                // Near `a`, equal to `a`, and unrelated to it.
+                let near: Vec<u8> = a.iter().zip(noise(n * step)).map(|(&v, d)| v.wrapping_add(d % 67)).collect();
+                for b in [near, a.clone(), noise(n * step)] {
+                    for delta in [0u8, 1, 32, 127, 128, 254, 255] {
+                        let want = changed_scalar(&a, &b, 0..n, step, delta);
+                        assert_eq!(changed_pixels(&a, &b, n, step, delta), want, "step {step} n {n} delta {delta}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn unchanged_frames_are_gated_and_cannot_churn() {
         let eng = Arc::new(Counting(AtomicUsize::new(0), vec!["thing".into()]));
@@ -354,7 +484,7 @@ mod tests {
         s.process(&base).unwrap();
         let mut noisy = base.clone();
         for (i, p) in noisy.data.iter_mut().enumerate() {
-            *p = if i % 2 == 0 { 100 + 4 } else { 100 - 4 }; // ±4, under delta 8
+            *p = if i % 2 == 0 { 100 + 4 } else { 100 - 4 }; // ±4, far under DEFAULT_PIXEL_DELTA
         }
         s.process(&noisy).unwrap();
         assert_eq!(s.stats().processed, 1, "sub-delta noise defeated the gate");

@@ -120,8 +120,8 @@ pub struct TrackerConfig {
     /// `u32::MAX` disables. See [`ByteTrack::apply`].
     pub reinit_after: u32,
     /// Fold detection confidence into the association cost — the reference
-    /// tracker's `fuse_score`. EXPERIMENTAL, default off; see
-    /// [`assign::cost_matrix_fused`]. 0 = off, 1 = rank-only, 2 = rank + gate.
+    /// tracker's `fuse_score`; see [`assign::cost_matrix_fused`]. 0 = off,
+    /// 1 = rank only (the default), 2 = rank and gate.
     pub fuse_mode: u8,
     /// Detections/frame at or below which `new_track_thresh` is used as-is.
     pub crowd_lo: f32,
@@ -163,7 +163,8 @@ impl Default for TrackerConfig {
             // deployment cannot accept them (+0.18, worst -0.04).
             max_age: 70,
             min_hits: 1,
-            // OFF, and the reason is one sequence. Ranking the first
+            // `fuse_mode` ALONE was not shipped, for one sequence; with
+            // `deferred_unconfirmed` it is on, see further down. Ranking the first
             // association by `1 - IoU * score` instead of `1 - IoU` — the
             // reference's `fuse_score` — is worth +0.61 IDF1 overall (31.63 ->
             // 32.24), +0.11 MOTA, and drops ID switches 435 -> 389:
@@ -177,14 +178,14 @@ impl Default for TrackerConfig {
             // `assign::assign_gated`, collapsed those to ~0.00 and left exactly
             // one real regression. That separation is the finding here.
             //
-            // Not shipped on, because a single loser cannot be dispatched
+            // Not shipped on its own, because a single loser cannot be dispatched
             // honestly: ANY feature on which sequence 10 is extremal
             // "separates" a 6-vs-1 table perfectly, and 10 is already extremal
             // on detection churn (0.168, highest of the seven). MOT17-train has
             // only these seven sequences, so the table cannot be grown today.
             // Turn it on to re-measure when there is more footage.
             reinit_after: u32::MAX,
-            // BOTH ON, and together they are the largest tracking result in
+            // `fuse_mode` and `deferred_unconfirmed` BOTH ON, and together they are the largest tracking result in
             // this campaign: IDF1 31.63 -> 32.82, MOTA 18.71 -> 18.92, ID
             // switches 435 -> 375, with NO threshold touched.
             //
@@ -280,6 +281,14 @@ impl Default for TrackerConfig {
     }
 }
 
+/// The indices below `n` that `keep` accepts, in one allocation: collecting
+/// the filter would start at four and double.
+fn indices(n: usize, keep: impl Fn(usize) -> bool) -> Vec<usize> {
+    let mut v = Vec::with_capacity(n);
+    v.extend((0..n).filter(|&i| keep(i)));
+    v
+}
+
 pub struct ByteTrack {
     cfg: TrackerConfig,
     tracks: Vec<Track>,
@@ -348,12 +357,8 @@ impl ByteTrack {
             t.time_since_update += 1;
         }
 
-        let hi: Vec<usize> = (0..boxes.len())
-            .filter(|&i| scores[i] >= self.cfg.track_thresh)
-            .collect();
-        let lo: Vec<usize> = (0..boxes.len())
-            .filter(|&i| scores[i] < self.cfg.track_thresh && scores[i] >= self.cfg.low_thresh)
-            .collect();
+        let hi = indices(boxes.len(), |i| scores[i] >= self.cfg.track_thresh);
+        let lo = indices(boxes.len(), |i| scores[i] < self.cfg.track_thresh && scores[i] >= self.cfg.low_thresh);
 
         // ---- pass 1: high-score detections against every track ----
         // A track only just created has one observation, no velocity estimate
@@ -369,11 +374,9 @@ impl ByteTrack {
         // our threshold sweeps measured and (correctly) rejected.
         let deferred = self.cfg.deferred_unconfirmed;
         let is_new = |t: &Track| t.state == TrackState::New;
-        let mut unmatched_tracks: Vec<usize> = (0..self.tracks.len())
-            .filter(|&i| !deferred || !is_new(&self.tracks[i]))
-            .collect();
+        let mut unmatched_tracks = indices(self.tracks.len(), |i| !deferred || !is_new(&self.tracks[i]));
         let unconfirmed: Vec<usize> = if deferred {
-            (0..self.tracks.len()).filter(|&i| is_new(&self.tracks[i])).collect()
+            indices(self.tracks.len(), |i| is_new(&self.tracks[i]))
         } else {
             Vec::new()
         };
@@ -384,61 +387,67 @@ impl ByteTrack {
         // Pass 1 only. The second pass is by construction low-confidence, so
         // multiplying by a score that is always small would push every pair
         // past the gate and disable the very recovery it exists for.
-        let mut gate = assign::cost_matrix_flat(&t_boxes, &d_boxes);
-        if self.cfg.class_aware {
-            let tc: Vec<u32> = unmatched_tracks.iter().map(|&i| self.tracks[i].class_id).collect();
-            let dc: Vec<u32> = hi.iter().map(|&i| classes[i]).collect();
-            assign::forbid_cross_class_flat(&mut gate, &tc, &dc);
-        }
+        let classes_of: Option<(Vec<u32>, Vec<u32>)> = self.cfg.class_aware.then(|| {
+            let tc = unmatched_tracks.iter().map(|&i| self.tracks[i].class_id).collect();
+            let dc = hi.iter().map(|&i| classes[i]).collect();
+            (tc, dc)
+        });
+        let forbid = |cost: &mut assign::CostMat| {
+            if let Some((tc, dc)) = &classes_of {
+                assign::forbid_cross_class_flat(cost, tc, dc);
+            }
+        };
+        // The cost with the detection scores folded in, cross-class pairs
+        // forbidden.
+        let fused = || {
+            let d_scores: Vec<f32> = hi.iter().map(|&i| scores[i]).collect();
+            let mut cost = assign::cost_matrix_fused_flat(&t_boxes, &d_boxes, &d_scores);
+            forbid(&mut cost);
+            cost
+        };
         let pairs = match self.cfg.fuse_mode {
             // Rank by confidence-weighted overlap, ADMIT by overlap.
             1 => {
-                let d_scores: Vec<f32> = hi.iter().map(|&i| scores[i]).collect();
-                let mut rank = assign::cost_matrix_fused_flat(&t_boxes, &d_boxes, &d_scores);
-                if self.cfg.class_aware {
-                    let tc: Vec<u32> = unmatched_tracks.iter().map(|&i| self.tracks[i].class_id).collect();
-                    let dc: Vec<u32> = hi.iter().map(|&i| classes[i]).collect();
-                    assign::forbid_cross_class_flat(&mut rank, &tc, &dc);
-                }
-                assign::assign_gated_flat(&rank, &gate, self.cfg.match_thresh)
+                // Only a MATCHED pair is ever asked whether it is admitted, so
+                // the gate is a function and not a second matrix. It needs no
+                // class test: a pair that `fused` forbids is never matched.
+                let gate = |t: usize, d: usize| 1.0 - assign::iou(t_boxes[t], d_boxes[d]);
+                assign::assign_gated_by(&fused(), gate, self.cfg.match_thresh)
             }
             // BOTH fused — the reference's literal behaviour. Gating on the
             // fused cost is what makes a LOW `track_thresh` survivable: a 0.25
             // detection carries cost >= 0.75 and so cannot claim a track on
             // geometry alone. Decoupling the gate (mode 1) is better at a high
             // threshold and worse at a low one, which is why both exist.
-            2 => {
-                let d_scores: Vec<f32> = hi.iter().map(|&i| scores[i]).collect();
-                let mut rank = assign::cost_matrix_fused_flat(&t_boxes, &d_boxes, &d_scores);
-                if self.cfg.class_aware {
-                    let tc: Vec<u32> = unmatched_tracks.iter().map(|&i| self.tracks[i].class_id).collect();
-                    let dc: Vec<u32> = hi.iter().map(|&i| classes[i]).collect();
-                    assign::forbid_cross_class_flat(&mut rank, &tc, &dc);
-                }
-                assign::assign_flat(&rank, self.cfg.match_thresh)
+            2 => assign::assign_flat(&fused(), self.cfg.match_thresh),
+            _ => {
+                let mut cost = assign::cost_matrix_flat(&t_boxes, &d_boxes);
+                forbid(&mut cost);
+                assign::assign_flat(&cost, self.cfg.match_thresh)
             }
-            _ => assign::assign_flat(&gate, self.cfg.match_thresh),
         };
 
-        let mut still_unmatched: Vec<usize> = unmatched_tracks.clone();
         for (ti, di) in &pairs {
             let track_idx = unmatched_tracks[*ti];
             let det = hi[*di];
             self.apply(track_idx, boxes[det], scores[det], classes[det]);
             matched_dets[det] = true;
-            still_unmatched.retain(|&x| x != track_idx);
         }
-        unmatched_tracks = still_unmatched;
+        // Every track aged by one above and `apply` set the matched ones back
+        // to zero, so the age says who is still open.
+        unmatched_tracks.retain(|&i| self.tracks[i].time_since_update != 0);
 
         // ---- pass 2: LOW-score detections against what is left ----
         //
         // This is the algorithm. A box the detector scored 0.2 is usually a
         // person behind something, and matching it keeps the identity alive
         // instead of ending the track and starting a new one when they emerge.
-        let pass2: Vec<usize> = if self.cfg.pass2_lost {
-            unmatched_tracks.clone()
+        let not_lost: Vec<usize>;
+        let pass2: &[usize] = if self.cfg.pass2_lost {
+            &unmatched_tracks
         } else {
-            unmatched_tracks.iter().copied().filter(|&i| self.tracks[i].state != TrackState::Lost).collect()
+            not_lost = unmatched_tracks.iter().copied().filter(|&i| self.tracks[i].state != TrackState::Lost).collect();
+            &not_lost
         };
         if !pass2.is_empty() && !lo.is_empty() {
             let t_boxes: Vec<[f32; 4]> =
@@ -454,15 +463,13 @@ impl ByteTrack {
                 assign::forbid_cross_class_flat(&mut c2, &tc, &dc);
             }
             let pairs = assign::assign_flat(&c2, 0.5);
-            let mut left = unmatched_tracks.clone();
             for (ti, di) in &pairs {
                 let track_idx = pass2[*ti];
                 let det = lo[*di];
                 self.apply(track_idx, boxes[det], scores[det], classes[det]);
                 matched_dets[det] = true;
-                left.retain(|&x| x != track_idx);
             }
-            unmatched_tracks = left;
+            unmatched_tracks.retain(|&i| self.tracks[i].time_since_update != 0);
         }
 
         // ---- pass 3: leftovers to the UNCONFIRMED tracks ----
@@ -539,11 +546,9 @@ impl ByteTrack {
         }
 
         let min_hits = self.cfg.min_hits;
-        self.tracks
-            .iter()
-            .filter(|t| t.time_since_update == 0 && t.hits >= min_hits)
-            .cloned()
-            .collect()
+        let mut live = Vec::with_capacity(self.tracks.len());
+        live.extend(self.tracks.iter().filter(|t| t.time_since_update == 0 && t.hits >= min_hits).cloned());
+        live
     }
 
     fn apply(&mut self, idx: usize, b: [f32; 4], score: f32, class_id: u32) {

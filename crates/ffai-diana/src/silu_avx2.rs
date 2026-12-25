@@ -144,7 +144,11 @@ unsafe fn silu_ptr_res<const BIAS: bool, const RES: bool>(src: *const f32, dst: 
     const L3: f32 = L1 * L1 * L1 / 6.0;
     const L4: f32 = L1 * L1 * L1 * L1 / 24.0;
     const L5: f32 = L1 * L1 * L1 * L1 * L1 / 120.0;
-    const MAGIC: f32 = 12582912.0; // 1.5 * 2^23
+    // 1.5 * 2^23, which rounds, plus 126: the low mantissa bits of a sum hold
+    // `n + 126`, the exponent field of `2^(n - 1)`. The factor two that is
+    // missing there sits in the polynomial, whose constants are all doubled;
+    // that scales every step exactly. 126 is even, so ties go where they went.
+    const MAGIC: f32 = 12582912.0 + 126.0;
 
     // `-LOG2_E`, so `t = x * (-log2e)` replaces `(0 - x) * log2e`: IEEE
     // multiplication is sign-symmetric, so the product is bit-identical, and
@@ -153,14 +157,9 @@ unsafe fn silu_ptr_res<const BIAS: bool, const RES: bool>(src: *const f32, dst: 
     let (nlog2e, magic) = (_mm256_set1_ps(-std::f32::consts::LOG2_E), _mm256_set1_ps(MAGIC));
     let (lo, hi) = (_mm256_set1_ps(-125.0), _mm256_set1_ps(125.0));
     let one = _mm256_set1_ps(1.0);
-    let (c1, c2, c3) = (_mm256_set1_ps(L1), _mm256_set1_ps(L2), _mm256_set1_ps(L3));
-    let (c4, c5) = (_mm256_set1_ps(L4), _mm256_set1_ps(L5));
-    // The exponent bias `127 << 23` IS the bit pattern of `1.0f32`, so it
-    // shares `one`'s register: this loop holds twelve constants in sixteen
-    // ymm registers and the asm showed it spilling to `vmovaps` shuffles and
-    // re-broadcasting `log2e` every iteration. One register back is three
-    // instructions per eight lanes.
-    let ebias = _mm256_castps_si256(one);
+    let two = _mm256_set1_ps(2.0);
+    let (c1, c2, c3) = (_mm256_set1_ps(2.0 * L1), _mm256_set1_ps(2.0 * L2), _mm256_set1_ps(2.0 * L3));
+    let (c4, c5) = (_mm256_set1_ps(2.0 * L4), _mm256_set1_ps(2.0 * L5));
     let bvec = _mm256_set1_ps(bias);
 
     // One eight-lane step of the kernel at offset `$off`, as a macro so the
@@ -193,12 +192,10 @@ unsafe fn silu_ptr_res<const BIAS: bool, const RES: bool>(src: *const f32, dst: 
             p = _mm256_add_ps(_mm256_mul_ps(f, p), c3);
             p = _mm256_add_ps(_mm256_mul_ps(f, p), c2);
             p = _mm256_add_ps(_mm256_mul_ps(f, p), c1);
-            p = _mm256_add_ps(_mm256_mul_ps(f, p), one);
-            // 2^n straight out of z's mantissa, exactly as the scalar path does.
-            let scale = _mm256_castsi256_ps(_mm256_add_epi32(
-                _mm256_slli_epi32(_mm256_castps_si256(z), 23),
-                ebias,
-            ));
+            p = _mm256_add_ps(_mm256_mul_ps(f, p), two);
+            // 2^(n - 1) straight out of z's mantissa: `n` is in -125..=125, so
+            // the field is 1..=251 and the bits above it shift out.
+            let scale = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_castps_si256(z), 23));
             // Same reasoning: mul then add, matching `1.0 + exp_fast(-x)`.
             let y = _mm256_div_ps(x, _mm256_add_ps(_mm256_mul_ps(p, scale), one));
             let y = if RES { _mm256_add_ps(y, _mm256_loadu_ps(res.add($i + $off))) } else { y };
@@ -302,6 +299,12 @@ mod tests {
         let mut src: Vec<f32> = (0..4_000_000).map(|i| -40.0 + i as f32 * (80.0 / 4_000_000.0)).collect();
         src.extend((0..2_097_152).map(|i| -1.0 + i as f32 * (2.0 / 2_097_152.0)));
         src.extend_from_slice(&[0.0, -0.0, 86.0, -86.0, 87.3, -87.3, 100.0, -100.0, 1e-30, -1e-30]);
+        // Around every `x` whose exponent is halfway between two integers,
+        // where the rounding of the vector and of the scalar form could part.
+        for k in -126..=126 {
+            let x = (k as f32 + 0.5) / std::f32::consts::LOG2_E;
+            src.extend((0..17u32).map(|ulp| f32::from_bits(x.to_bits() - 8 + ulp)));
+        }
         let mut got = vec![0f32; src.len()];
         // SAFETY: `available()` checked above; lengths are equal.
         unsafe { silu_into(&src, &mut got) };
