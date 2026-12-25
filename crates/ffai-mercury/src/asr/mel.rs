@@ -236,20 +236,22 @@ impl MelSpectrogram {
         // 201 bins, so all but two or three percent of the full product is
         // multiplication by zero.
         let n_mels = self.filters.n_mels;
-        let mut mel = project_support(
-            &self.filters.weights,
-            &self.support,
-            &power,
-            n_bins,
-            n_frames,
-        );
-        // log10 with a floor, in place. `fastmath::log10`: one libm call per
-        // mel bin per frame otherwise, and the loop cannot vectorise around a
-        // call.
-        let mut peak = f32::MIN;
-        for v in &mut mel {
-            *v = ffai_core::fastmath::log10(v.max(1e-10));
-            peak = peak.max(*v);
+        let project = |support: &[(usize, usize)]| {
+            project_support(&self.filters.weights, support, &power, n_bins, n_frames)
+        };
+        let mut mel = project(&self.support);
+        let mut peak = log10_floored(&mut mel);
+        // A corrupt sample can be so large that the power overflows to infinity.
+        // The full product answers such a frame with NaN (zero times infinity),
+        // which the floor turns into silence; over the support alone it would be
+        // the peak and clamp every other frame to one value. So do the full
+        // product then. An infinite bin with weight shows as a peak above 38;
+        // only the first and the last bin have none.
+        let edges = power.iter().take(n_frames);
+        let mut edges = edges.chain(&power[(n_bins - 1) * n_frames..]);
+        if peak > 38.0 || edges.any(|p| p.is_infinite()) {
+            mel = project(&vec![(0, n_bins); n_mels]);
+            peak = log10_floored(&mut mel);
         }
         let floor = peak - 8.0;
         for v in &mut mel {
@@ -264,6 +266,20 @@ impl MelSpectrogram {
     }
 }
 
+/// `log10` of every element, those below 1e-10 (and NaN) as 1e-10, in place.
+/// Returns the largest result.
+///
+/// `fastmath::log10`: one libm call per mel bin per frame otherwise, and the
+/// loop cannot vectorise around a call.
+fn log10_floored(mel: &mut [f32]) -> f32 {
+    let mut peak = f32::MIN;
+    for v in mel {
+        *v = ffai_core::fastmath::log10(v.max(1e-10));
+        peak = peak.max(*v);
+    }
+    peak
+}
+
 /// The range of bins outside which a filter is zero.
 fn support_of(filter: &[f32]) -> (usize, usize) {
     let first = filter.iter().position(|&w| w != 0.0).unwrap_or(0);
@@ -275,7 +291,7 @@ fn support_of(filter: &[f32]) -> (usize, usize) {
 ///
 /// Each output is `w * p` summed from the lowest bin up, fused where the CPU
 /// has the instruction: what the matrix product computes, less its terms with
-/// a zero weight, and adding zero changes nothing.
+/// a zero weight, and for a finite spectrum adding zero changes nothing.
 fn project_support(
     weights: &[f32],
     support: &[(usize, usize)],
@@ -539,6 +555,28 @@ mod tests {
         }
         assert_eq!(support_of(&[0.0, 0.0]), (0, 0));
         assert_eq!(support_of(&[0.0, 1.0, 0.0, 2.0, 0.0]), (1, 4));
+    }
+
+    /// A frame whose power overflows counts as silence and leaves the others
+    /// alone.
+    #[test]
+    fn an_overflowing_sample_does_not_flatten_the_other_frames() {
+        let mel = MelSpectrogram::new(80);
+        // A tone in the first quarter, then silence. The spike lies in the
+        // silence, inside the windows of frames 74, 75 and 76 only.
+        let mut samples = vec![0.0f32; SAMPLE_RATE];
+        for (i, s) in samples[..4000].iter_mut().enumerate() {
+            *s = 0.1 * (i as f32 * 0.17).sin();
+        }
+        let clean = mel.compute(&samples);
+        samples[12_000] = 1e25;
+        let spiked = mel.compute(&samples);
+        assert!(spiked == clean, "the spike changed the spectrogram");
+
+        // A constant of 1e17 overflows the first bin alone (its power is 4e38,
+        // the second bin's a quarter of that), and no filter has weight there.
+        let flat = mel.compute(&vec![1e17f32; SAMPLE_RATE]);
+        assert!(flat == mel.compute(&vec![0.0f32; SAMPLE_RATE]));
     }
 
     #[test]
