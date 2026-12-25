@@ -125,10 +125,16 @@ pub fn forbid_cross_class_flat(cost: &mut CostMat, track_cls: &[u32], det_cls: &
         return;
     }
     for (i, row) in cost.d.chunks_exact_mut(m).enumerate() {
-        for (j, c) in row.iter_mut().enumerate() {
-            if track_cls.get(i) != det_cls.get(j) {
-                *c = FORBIDDEN;
-            }
+        // A box without a class agrees only with another one without.
+        let (known, rest) = row.split_at_mut(det_cls.len().min(m));
+        let Some(tc) = track_cls.get(i) else {
+            known.fill(FORBIDDEN);
+            continue;
+        };
+        rest.fill(FORBIDDEN);
+        // Every cell is written, so that the walk vectorizes.
+        for (c, dc) in known.iter_mut().zip(det_cls) {
+            *c = if dc == tc { *c } else { FORBIDDEN };
         }
     }
 }
@@ -471,6 +477,26 @@ mod tests {
             forbid_cross_class_flat(&mut gate, &tc, &dc);
             let cell = |i: usize, j: usize| if tc[i] == dc[j] { 1.0 - iou(t[i], d[j]) } else { FORBIDDEN };
             assert_eq!(assign_gated_by(&rank, cell, 0.8), assign_gated_flat(&rank, &gate, 0.8), "{t:?} {d:?}");
+        }
+    }
+
+    /// The mask of the flat form is a walk of its own: it forbids what the form
+    /// with rows forbids, for class lists of the wrong length too.
+    #[test]
+    fn the_class_mask_is_the_same_on_both_forms() {
+        let mut r = Lcg(3);
+        for _ in 0..500 {
+            let (n, m) = (r.below(6) as usize, r.below(20) as usize);
+            let mut classes = |k: usize| -> Vec<u32> {
+                let k = (k + r.below(3) as usize).saturating_sub(1);
+                (0..k).map(|_| r.below(3)).collect()
+            };
+            let (tc, dc) = (classes(n), classes(m));
+            let mut rows: Vec<Vec<f32>> = (0..n).map(|i| (0..m).map(|j| (i * m + j) as f32).collect()).collect();
+            let mut flat = CostMat { n, m, d: rows.concat() };
+            forbid_cross_class(&mut rows, &tc, &dc);
+            forbid_cross_class_flat(&mut flat, &tc, &dc);
+            assert_eq!(flat.d, rows.concat(), "{tc:?} {dc:?}");
         }
     }
 
