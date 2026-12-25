@@ -186,20 +186,27 @@ fn calibrate_bands(full: &OcrOutput, frame_h: usize) -> Vec<Band> {
     // neighbours into multi-line bands, which locked them out of the
     // single-line fast path. Pads are clamped to the gap midpoint after, so
     // bands stay disjoint (the diff pass attributes each row to one band).
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    for l in full.lines() {
-        if let Some(b) = &l.bbox {
-            let (y0, y1) = (b.y.max(0.0) as usize, ((b.y + b.height) as usize).min(frame_h));
-            if let Some(x) = spans.iter_mut().find(|x| y0 < x.1 && y1 > x.0) {
-                x.0 = x.0.min(y0);
-                x.1 = x.1.max(y1);
-            } else {
-                spans.push((y0, y1));
-            }
+    let mut lines: Vec<(usize, usize)> = full
+        .lines()
+        .filter_map(|l| l.bbox.as_ref())
+        .map(|b| {
+            // A box can reach past the frame: its rows end where the frame does.
+            let y0 = (b.y.max(0.0) as usize).min(frame_h);
+            (y0, ((b.y + b.height) as usize).clamp(y0, frame_h))
+        })
+        .collect();
+    // Taken by first row, a line can only overlap the span before it, so the
+    // spans end up disjoint: a tall line beside several short ones takes them
+    // all in, wherever it stood in the reading order.
+    lines.sort_unstable();
+    let mut raw: Vec<(usize, usize)> = Vec::with_capacity(lines.len());
+    for (y0, y1) in lines {
+        match raw.last_mut() {
+            Some(last) if y0 < last.1 => last.1 = last.1.max(y1),
+            _ => raw.push((y0, y1)),
         }
     }
-    spans.sort_unstable();
-    let raw = spans.clone();
+    let mut spans = raw.clone();
     for i in 0..spans.len() {
         let lo = if i == 0 { 0 } else { raw[i - 1].1.midpoint(raw[i].0) };
         let hi = if i + 1 == spans.len() { frame_h } else { raw[i].1.midpoint(raw[i + 1].0) };
@@ -611,6 +618,37 @@ mod tests {
             self.0.fetch_add(1, Ordering::Relaxed);
             Ok(OcrOutput::from_lines([format!("pixel {}", img.data[0])]))
         }
+    }
+
+    /// What an engine answers: one block of lines, each `(y, height, text)`.
+    fn page_of(lines: &[(f32, f32, &str)]) -> OcrOutput {
+        let lines = lines
+            .iter()
+            .map(|&(y, height, text)| ffai_core::types::OcrLine {
+                text: text.into(),
+                bbox: Some(ffai_core::types::BoundingBox { x: 0.0, y, width: 8.0, height }),
+                ..Default::default()
+            })
+            .collect();
+        OcrOutput {
+            blocks: vec![ffai_core::types::OcrBlock { lines, bbox: None }],
+            skew_degrees: None,
+            turns: 0,
+        }
+    }
+
+    /// Bands are disjoint, in order and never inside out, also for a tall line
+    /// beside short ones that comes last and for a line below the frame.
+    #[test]
+    fn bands_are_disjoint_for_any_lines() {
+        let rows = |lines: &[(f32, f32, &str)], h| {
+            calibrate_bands(&page_of(lines), h).iter().map(|b| (b.y0, b.y1)).collect::<Vec<_>>()
+        };
+        // Apart: padded by 8 rows, the second one only to the middle of the gap.
+        assert_eq!(rows(&[(30.0, 10.0, "b"), (0.0, 20.0, "a")], 64), [(0, 25), (25, 48)]);
+        // The tall one takes both others in; its pad is a third of its 70 rows.
+        assert_eq!(rows(&[(0.0, 10.0, "a"), (20.0, 10.0, "b"), (5.0, 65.0, "c")], 128), [(0, 93)]);
+        assert_eq!(rows(&[(50.0, 14.0, "a"), (70.0, 10.0, "off")], 64), [(42, 64), (64, 64)]);
     }
 
     fn frame(v: u8) -> ImageBuffer {
