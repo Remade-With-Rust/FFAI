@@ -97,6 +97,14 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
+    # The tests run whole vision and language models. Unoptimised, one caption
+    # suite alone took 5.7 hours, so this job kept hitting GitHub's 6-hour limit
+    # and being cancelled with the suites after it never run. Optimise the test
+    # build here only: `debug-assertions` and `overflow-checks` stay on (the test
+    # profile inherits them from dev), and local `cargo test` is unchanged.
+    env:
+      CARGO_PROFILE_TEST_OPT_LEVEL: '3'
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable

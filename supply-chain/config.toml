@@ -91,13 +91,13 @@ audit-as-crates-io = true
 [policy.rusty_zlib]
 audit-as-crates-io = true
 
-[policy."serde_json:1.0.151@git:77a58ed4c8e281f66e2d6b3a5b9ccd979ebec05b"]
+[policy."serde_json:1.0.151@git:12c7db3f5c165d9499e791dcebaa3d2495749663"]
 audit-as-crates-io = false
 
 [policy.tokenizers]
 audit-as-crates-io = true
 
-[policy."zlib-rs:0.6.9@git:f79c32d23aac0f507120259c323c537ca1d89af5"]
+[policy."zlib-rs:0.6.9@git:8f822929344827da1992af02cc8c19ea348e0366"]
 audit-as-crates-io = false
 
 [[exemptions.aes]]
@@ -925,8 +925,9 @@ version = "1.1.13"
 criteria = "safe-to-deploy"
 
 [[exemptions.pin-project-lite]]
-version = "0.2.17"
+version = "0.2.19"
 criteria = "safe-to-deploy"
+notes = "Read the 0.2.17 to 0.2.19 source diff: macro-only soundness fixes, no build script. Every earlier 0.2.14+ release is yanked."
 
 [[exemptions.pkg-config]]
 version = "0.3.33"
@@ -1057,7 +1058,7 @@ version = "0.8.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.rff-codec]]
-version = "0.9.5"
+version = "0.9.15"
 criteria = "safe-to-deploy"
 
 [[exemptions.rff-core]]
@@ -1065,7 +1066,7 @@ version = "0.8.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.rff-core]]
-version = "0.9.5"
+version = "0.9.15"
 criteria = "safe-to-deploy"
 
 [[exemptions.rff-format]]
@@ -1073,7 +1074,7 @@ version = "0.8.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.rff-format]]
-version = "0.9.5"
+version = "0.9.15"
 criteria = "safe-to-deploy"
 
 [[exemptions.rff-format-avi]]
@@ -1081,7 +1082,7 @@ version = "0.8.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.rff-format-avi]]
-version = "0.9.5"
+version = "0.9.15"
 criteria = "safe-to-deploy"
 
 [[exemptions.rff-format-mkv]]
@@ -1089,7 +1090,7 @@ version = "0.8.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.rff-format-mkv]]
-version = "0.9.5"
+version = "0.9.15"
 criteria = "safe-to-deploy"
 
 [[exemptions.rff-format-mp4]]
@@ -1097,7 +1098,7 @@ version = "0.8.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.rff-format-mp4]]
-version = "0.9.5"
+version = "0.9.15"
 criteria = "safe-to-deploy"
 
 [[exemptions.rff-format-ts]]
@@ -1105,7 +1106,7 @@ version = "0.8.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.rff-format-ts]]
-version = "0.9.5"
+version = "0.9.15"
 criteria = "safe-to-deploy"
 
 [[exemptions.rff-subtitle]]
@@ -1113,7 +1114,7 @@ version = "0.8.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.rff-subtitle]]
-version = "0.9.5"
+version = "0.9.15"
 criteria = "safe-to-deploy"
 
 [[exemptions.ring]]
@@ -1157,35 +1158,35 @@ version = "0.3.1"
 criteria = "safe-to-run"
 
 [[exemptions.rusty_alloc]]
-version = "2.6.0"
+version = "2.8.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.rusty_alloc-api]]
-version = "2.6.0"
+version = "2.8.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.rusty_expressions]]
-version = "0.2.2"
+version = "0.2.7"
 criteria = "safe-to-deploy"
 
 [[exemptions.rusty_h264]]
-version = "0.17.4"
+version = "1.0.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.rusty_h264-accel]]
-version = "0.17.4"
+version = "1.0.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.rusty_h264-common]]
-version = "0.17.4"
+version = "1.0.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.rusty_h264-decoder]]
-version = "0.17.4"
+version = "1.0.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.rusty_h264-encoder]]
-version = "0.17.4"
+version = "1.0.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.rusty_jbig2]]
@@ -1201,15 +1202,15 @@ version = "0.5.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.rusty_jpx]]
-version = "0.1.2"
+version = "0.1.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.rusty_json_turbo]]
-version = "0.2.0@git:77a58ed4c8e281f66e2d6b3a5b9ccd979ebec05b"
+version = "0.3.3@git:12c7db3f5c165d9499e791dcebaa3d2495749663"
 criteria = "safe-to-deploy"
 
 [[exemptions.rusty_json_turbo-accel]]
-version = "0.2.0@git:77a58ed4c8e281f66e2d6b3a5b9ccd979ebec05b"
+version = "0.3.3@git:12c7db3f5c165d9499e791dcebaa3d2495749663"
 criteria = "safe-to-deploy"
 
 [[exemptions.rusty_pdf_core]]
@@ -1217,15 +1218,15 @@ version = "0.2.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.rusty_png]]
-version = "0.3.2"
+version = "0.3.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.rusty_tiff]]
-version = "0.1.13"
+version = "0.1.15"
 criteria = "safe-to-deploy"
 
 [[exemptions.rusty_zlib]]
-version = "0.1.4@git:f79c32d23aac0f507120259c323c537ca1d89af5"
+version = "0.1.5@git:8f822929344827da1992af02cc8c19ea348e0366"
 criteria = "safe-to-deploy"
 
 [[exemptions.safe-transmute]]
@@ -1534,6 +1535,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.winapi-x86_64-pc-windows-gnu]]
 version = "0.4.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.windows-link]]
+version = "0.101.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.winsafe]]
