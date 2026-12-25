@@ -230,19 +230,19 @@ fn calibrate_bands(full: &OcrOutput, frame_h: usize) -> Vec<Band> {
     spans
         .into_iter()
         .map(|(y0, y1)| {
-            let lines: Vec<_> = full
-                .lines()
-                .filter(|l| {
-                    l.bbox.as_ref().is_some_and(|b| {
-                        let c = b.y + b.height / 2.0;
-                        c >= y0 as f32 && c < y1 as f32
-                    })
-                })
-                .cloned()
-                .collect();
+            let lines: Vec<_> = full.lines().filter(|l| middle_in(l, y0, y1)).cloned().collect();
             Band { y0, y1, cached: vec![ffai_core::types::OcrBlock { lines, bbox: None }] }
         })
         .collect()
+}
+
+/// Whether the middle of `line` is in rows `y0..y1`, which is what makes it a
+/// line of the band there.
+fn middle_in(line: &ffai_core::types::OcrLine, y0: usize, y1: usize) -> bool {
+    line.bbox.as_ref().is_some_and(|b| {
+        let c = b.y + b.height / 2.0;
+        c >= y0 as f32 && c < y1 as f32
+    })
 }
 
 /// The `known` bands brought up to date with the geometry of a sweep, whose
@@ -252,6 +252,9 @@ fn calibrate_bands(full: &OcrOutput, frame_h: usize) -> Vec<Band> {
 /// - a swept band over no known one is new;
 /// - a swept band over one known band widens it, and a second one over the same
 ///   band does too, so a band seen as two lines stays one;
+/// - a swept band that only reaches into the padding of one known band, and is
+///   a line of its own, also brings that line: the band then has two, and is
+///   not read as a single one;
 /// - a swept band over several leaves them as they are, each with its own text;
 /// - a known band the sweep saw nothing of is gone.
 ///
@@ -260,13 +263,24 @@ fn calibrate_bands(full: &OcrOutput, frame_h: usize) -> Vec<Band> {
 fn merge_sweep(known: Vec<Band>, swept: Vec<Band>) -> Vec<Band> {
     let mut known: Vec<(Band, bool)> = known.into_iter().map(|band| (band, false)).collect();
     let mut bands = Vec::with_capacity(swept.len());
-    for s in swept {
-        let mut over = known.iter_mut().filter(|(k, _)| s.y0 < k.y1 && s.y1 > k.y0);
+    for mut s in swept {
+        let (y0, y1) = (s.y0, s.y1);
+        let mut over = known.iter_mut().filter(|(k, _)| y0 < k.y1 && y1 > k.y0);
         match (over.next(), over.next()) {
             (None, _) => bands.push(s),
             (Some((k, seen)), None) => {
-                k.y0 = k.y0.min(s.y0);
-                k.y1 = k.y1.max(s.y1);
+                // A swept band around all of the known one is the same place
+                // seen larger, and its text is older than the band's.
+                if y0 > k.y0 || y1 < k.y1 {
+                    for block in &mut s.cached {
+                        block.lines.retain(|l| !middle_in(l, k.y0, k.y1));
+                    }
+                    s.cached.retain(|block| !block.lines.is_empty());
+                    let at = if y0 < k.y0 { 0 } else { k.cached.len() };
+                    k.cached.splice(at..at, s.cached);
+                }
+                k.y0 = k.y0.min(y0);
+                k.y1 = k.y1.max(y1);
                 *seen = true;
             }
             (Some((_, first)), Some((_, second))) => {
@@ -843,6 +857,22 @@ mod tests {
             assert_eq!(s.push_frame(&striped(SIZE, 0..8, 200), 2.0).unwrap().text(), want);
             assert_eq!(s.stats.sweeps_landed, 1);
             assert!(s.bands.is_sorted_by(|a, b| a.y1 <= b.y0), "disjoint and in order");
+        }
+    }
+
+    /// Lines closer than their padding: the one the first read missed reaches
+    /// into the band of the other. The band takes it in with its text, so it
+    /// counts two lines and is not read as a single one.
+    #[test]
+    fn a_line_found_beside_a_band_joins_it_with_its_text() {
+        let bands = |lines: &[(f32, f32, &str)]| calibrate_bands(&page_of(lines), 128);
+        let (a, c) = ((0.0, 20.0, "a"), (30.0, 20.0, "c"));
+        // Alone they are rows 0..28 and 22..58, together 0..25 and 25..58.
+        for known in [a, c] {
+            let merged = merge_sweep(bands(&[known]), bands(&[a, c]));
+            assert_eq!(merged.iter().map(|b| (b.y0, b.y1)).collect::<Vec<_>>(), [(0, 58)]);
+            let lines = merged[0].cached.iter().flat_map(|b| &b.lines);
+            assert_eq!(lines.map(|l| l.text.as_str()).collect::<Vec<_>>(), ["a", "c"]);
         }
     }
 
