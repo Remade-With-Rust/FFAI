@@ -170,26 +170,28 @@ impl candle_core::InplaceOp2 for KvAppend {
         let Some((dof, _)) = dl.contiguous_offsets() else {
             candle_core::bail!("ffai-kv-append expects a contiguous cache")
         };
-        let (_b, heads, cap, hd) = dl.shape().dims4()?;
-        let (_sb, sheads, seq, shd) = sl.shape().dims4()?;
-        if sheads != heads || shd != hd {
-            candle_core::bail!("ffai-kv-append: src {sheads}x{shd} vs dst {heads}x{hd}");
+        let (b, heads, cap, hd) = dl.shape().dims4()?;
+        let (sb, sheads, seq, shd) = sl.shape().dims4()?;
+        if sb != b || sheads != heads || shd != hd {
+            candle_core::bail!("ffai-kv-append: src {sb}x{sheads}x{shd} vs dst {b}x{heads}x{hd}");
         }
         if self.pos + seq > cap {
             candle_core::bail!("ffai-kv-append: pos {} + seq {seq} exceeds cap {cap}", self.pos);
         }
-        let &[_, head, row, 1] = sl.stride() else {
+        let &[item, head, row, 1] = sl.stride() else {
             candle_core::bail!("ffai-kv-append expects each row of the source in one piece")
         };
         if row != hd {
             candle_core::bail!("ffai-kv-append expects each head of the source in one piece");
         }
-        for h in 0..heads {
-            let d0 = dof + h * cap * hd + self.pos * hd;
-            let s0 = sl.start_offset() + h * head;
-            dst[d0..d0 + seq * hd].copy_from_slice(&src[s0..s0 + seq * hd]);
+        for bb in 0..b {
+            for h in 0..heads {
+                let d0 = dof + ((bb * heads + h) * cap + self.pos) * hd;
+                let s0 = sl.start_offset() + bb * item + h * head;
+                dst[d0..d0 + seq * hd].copy_from_slice(&src[s0..s0 + seq * hd]);
+            }
         }
-        crate::cost::copy((heads * seq * hd) as u64);
+        crate::cost::copy((b * heads * seq * hd) as u64);
         Ok(())
     }
 }
@@ -1724,7 +1726,10 @@ impl TextTower {
                 let want = index_pos + seq + 256;
                 let shape = (b, c.kv_heads, want, c.head_dim);
                 for slot in &mut self.kv {
-                    *slot = match slot.take() {
+                    // The old buffers stay in their slot until the new ones are
+                    // whole: a batch of another size is an error that leaves the
+                    // cache as it was.
+                    *slot = match slot.as_ref() {
                         // Carry the live prefix across; `kv_len` positions, once.
                         Some((pk, pv)) => {
                             let (nk, nv) = (
@@ -2462,6 +2467,49 @@ mod tests {
         let v = |t: &Tensor| t.flatten_all().and_then(|t| t.to_vec1::<f32>()).expect("logits");
         for (a, b) in v(&blocks).iter().zip(v(&whole)) {
             assert!((a - b).abs() < 1e-3, "{a} in blocks, {b} in one pass");
+        }
+    }
+
+    /// Two sequences at once: a cache that grows keeps the history of both.
+    #[test]
+    fn a_batch_that_outgrows_its_cache_keeps_every_history() {
+        let mut t = tiny_tower(50).expect("load");
+        let [a, b] = [7u32, 11].map(|k| {
+            let ids: Vec<u32> = (0..490u32).map(|i| (i * k + i / 5) % 50).collect();
+            t.embed(&Tensor::new(ids, &Device::Cpu).expect("ids")).expect("embed")
+        });
+        let both = Tensor::cat(&[&a, &b], 0).expect("batch");
+        let part = |from, n| both.narrow(1, from, n).and_then(|x| x.contiguous()).expect("part");
+        // Made for 200 + 256 positions, outgrown by the second block.
+        t.forward(&part(0, 200), 0).expect("first");
+        let got = t.forward(&part(200, 290), 200).and_then(|l| l.to_vec2::<f32>()).expect("logits");
+        for (n, x) in [a, b].iter().enumerate() {
+            // The same sequence alone, in one pass that never grows a cache.
+            t.reset();
+            let want = t.forward(x, 0).and_then(|l| l.to_vec2::<f32>()).expect("alone");
+            for (g, w) in got[n].iter().zip(&want[0]) {
+                assert!((g - w).abs() < 1e-3, "sequence {n}: {g} in the batch, {w} alone");
+            }
+        }
+    }
+
+    /// A cache that has to grow for a batch of another size does not, and the
+    /// sequence it holds goes on.
+    #[test]
+    fn a_batch_of_another_size_leaves_the_cache_as_it_was() {
+        let mut t = tiny_tower(50).expect("load");
+        let ids = Tensor::new(&[3u32, 1, 4, 1], &Device::Cpu).expect("ids");
+        let x = t.embed(&ids).expect("embed");
+        let part = |from, n| x.narrow(1, from, n).and_then(|x| x.contiguous()).expect("part");
+        t.forward(&part(0, 3), 0).expect("first");
+        // Made for 3 + 256 positions; these would need 303.
+        let two = Tensor::zeros((2, 300, tiny::CFG.hidden), DType::F32, &Device::Cpu).expect("two");
+        assert!(t.forward(&two, 3).is_err(), "two sequences on the cache of one");
+        let got = t.forward(&part(3, 1), 3).and_then(|l| l.to_vec2::<f32>()).expect("logits");
+        t.reset();
+        let want = t.forward(&x, 0).and_then(|l| l.to_vec2::<f32>()).expect("whole");
+        for (g, w) in got[0].iter().zip(&want[0]) {
+            assert!((g - w).abs() < 1e-3, "{g} after the error, {w} without it");
         }
     }
 
