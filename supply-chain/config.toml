@@ -416,12 +416,20 @@ criteria = "safe-to-deploy"
 version = "0.10.2"
 criteria = "safe-to-deploy"
 
+[[exemptions.ffai-argus]]
+version = "0.11.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.ffai-argus-wasm]]
 version = "0.1.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.ffai-argus-wasm]]
 version = "0.4.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.ffai-argus-wasm]]
+version = "0.4.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.ffai-bench]]
@@ -444,6 +452,10 @@ criteria = "safe-to-deploy"
 version = "0.8.4"
 criteria = "safe-to-deploy"
 
+[[exemptions.ffai-bench]]
+version = "0.8.5"
+criteria = "safe-to-deploy"
+
 [[exemptions.ffai-carmenta]]
 version = "0.10.2"
 criteria = "safe-to-deploy"
@@ -452,12 +464,20 @@ criteria = "safe-to-deploy"
 version = "0.14.1"
 criteria = "safe-to-deploy"
 
+[[exemptions.ffai-carmenta]]
+version = "0.14.2"
+criteria = "safe-to-deploy"
+
 [[exemptions.ffai-carmenta-wasm]]
 version = "0.2.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.ffai-carmenta-wasm]]
 version = "0.5.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.ffai-carmenta-wasm]]
+version = "0.5.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.ffai-cli]]
@@ -488,12 +508,20 @@ criteria = "safe-to-deploy"
 version = "0.11.5"
 criteria = "safe-to-deploy"
 
+[[exemptions.ffai-cli]]
+version = "0.11.6"
+criteria = "safe-to-deploy"
+
 [[exemptions.ffai-core]]
 version = "0.7.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.ffai-core]]
 version = "0.9.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.ffai-core]]
+version = "0.9.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.ffai-diana]]
@@ -510,6 +538,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.ffai-diana]]
 version = "0.11.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.ffai-diana]]
+version = "0.11.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.ffai-media]]
@@ -532,6 +564,10 @@ criteria = "safe-to-deploy"
 version = "0.7.4"
 criteria = "safe-to-deploy"
 
+[[exemptions.ffai-media]]
+version = "0.7.5"
+criteria = "safe-to-deploy"
+
 [[exemptions.ffai-mercury]]
 version = "1.0.4"
 criteria = "safe-to-deploy"
@@ -544,6 +580,10 @@ criteria = "safe-to-deploy"
 version = "1.2.2"
 criteria = "safe-to-deploy"
 
+[[exemptions.ffai-mercury]]
+version = "1.2.3"
+criteria = "safe-to-deploy"
+
 [[exemptions.ffai-mercury-wasm]]
 version = "0.1.2"
 criteria = "safe-to-deploy"
@@ -552,12 +592,20 @@ criteria = "safe-to-deploy"
 version = "0.4.1"
 criteria = "safe-to-deploy"
 
+[[exemptions.ffai-mercury-wasm]]
+version = "0.4.2"
+criteria = "safe-to-deploy"
+
 [[exemptions.ffai-models]]
 version = "0.6.5"
 criteria = "safe-to-deploy"
 
 [[exemptions.ffai-models]]
 version = "0.7.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.ffai-models]]
+version = "0.7.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.ffai-wasm]]
@@ -574,6 +622,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.ffai-wasm]]
 version = "0.5.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.ffai-wasm]]
+version = "0.5.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.find-msvc-tools]]
