@@ -234,6 +234,27 @@ impl Head {
         anchors: &AnchorGrid,
         max_det: usize,
     ) -> Result<Vec<DecodedBox>> {
+        self.decode_classes(boxes, scores, anchors, max_det, &[])
+    }
+
+    /// [`Self::decode`] for the wanted `classes` alone; an empty list means
+    /// every class, and ids the model does not have are ignored.
+    ///
+    /// The restriction comes BEFORE both top-k stages, so `max_det` counts
+    /// wanted detections only. Filtering the finished list instead lets the
+    /// other classes use up the places: in a crowd of people, a caller who
+    /// asked for dogs got none although the model had scored them.
+    /// Ultralytics selects first and filters afterwards, so with a class
+    /// filter this can return more than the reference does. Without one
+    /// nothing differs.
+    pub fn decode_classes(
+        &self,
+        boxes: &Tensor,
+        scores: &Tensor,
+        anchors: &AnchorGrid,
+        max_det: usize,
+        classes: &[u32],
+    ) -> Result<Vec<DecodedBox>> {
         let (_, _, a) = boxes.dims3()?;
         let nc = self.nc;
         // Borrow the head's outputs IN PLACE. `flatten_all().to_vec1()` copied
@@ -257,6 +278,24 @@ impl Head {
         // the ones that survive.
         let (s_store, s_layout) = scores.storage_and_layout();
         let s = crate::cpuop::storage_f32(&s_store, s_layout)?;
+
+        // With a class filter, the selection below runs on the wanted rows
+        // alone, as if the model had no other classes. `wanted` maps a row
+        // back to its class id.
+        let wanted: Vec<usize> = if classes.is_empty() {
+            Vec::new()
+        } else {
+            (0..nc).filter(|&c| classes.contains(&(c as u32))).collect()
+        };
+        let rows: Vec<f32>;
+        let (s, nc) = if classes.is_empty() {
+            (s, nc)
+        } else if wanted.is_empty() {
+            return Ok(Vec::new());
+        } else {
+            rows = wanted.iter().flat_map(|&c| &s[c * a..(c + 1) * a]).copied().collect();
+            (rows.as_slice(), wanted.len())
+        };
 
         // Stage one: best class per anchor, then the top `k` anchors.
         let k = max_det.min(a);
@@ -333,7 +372,7 @@ impl Head {
                     y0: (ay - t) * stride,
                     x1: (ax + r) * stride,
                     y1: (ay + btm) * stride,
-                    class_id: c as u32,
+                    class_id: wanted.get(c).copied().unwrap_or(c) as u32,
                     confidence: score,
                 }
             })
@@ -423,4 +462,71 @@ pub struct DecodedBox {
     pub y1: f32,
     pub class_id: u32,
     pub confidence: f32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::Device;
+
+    const A: usize = 40;
+    const NC: usize = 5;
+
+    fn head() -> Head {
+        Head { boxes: Vec::new(), scores: Vec::new(), nc: NC, strides: Vec::new() }
+    }
+
+    fn grid() -> AnchorGrid {
+        AnchorGrid { levels: [(5, 8, 8.0), (0, 0, 16.0), (0, 0, 32.0)] }
+    }
+
+    /// Distinct logits, so that no selection hangs on a tie. Class 0 is above
+    /// all the others at every anchor, like a crowd of one kind of object.
+    fn logits() -> Vec<f32> {
+        (0..NC * A)
+            .map(|i| {
+                let v = ((i * 73) % (NC * A)) as f32 / 100.0 - 3.0;
+                if i < A { v + 10.0 } else { v }
+            })
+            .collect()
+    }
+
+    fn run(s: Vec<f32>, k: usize, classes: &[u32]) -> Vec<DecodedBox> {
+        let b: Vec<f32> = (0..4 * A).map(|i| i as f32 * 0.25).collect();
+        let b = Tensor::from_vec(b, (1, 4, A), &Device::Cpu).unwrap();
+        let s = Tensor::from_vec(s, (1, NC, A), &Device::Cpu).unwrap();
+        head().decode_classes(&b, &s, &grid(), k, classes).unwrap()
+    }
+
+    #[test]
+    fn the_limit_counts_wanted_classes_only() {
+        // Class 0 takes all ten places when nothing is filtered ...
+        assert!(run(logits(), 10, &[]).iter().all(|d| d.class_id == 0));
+        // ... and must not take any from a caller who asked for class 3.
+        let got = run(logits(), 10, &[3]);
+        assert_eq!(got.len(), 10);
+        assert!(got.iter().all(|d| d.class_id == 3));
+    }
+
+    #[test]
+    fn a_filter_selects_as_if_the_model_had_no_other_classes() {
+        for classes in [&[3u32][..], &[1, 4], &[4, 2, 2], &[0, 1, 2, 3, 4], &[3, 99]] {
+            for k in [1, 7, 39, 40, 300] {
+                let mut only = logits();
+                for (c, row) in only.chunks_exact_mut(A).enumerate() {
+                    if !classes.contains(&(c as u32)) {
+                        row.fill(f32::NEG_INFINITY);
+                    }
+                }
+                let mut want = run(only, k, &[]);
+                want.retain(|d| classes.contains(&d.class_id));
+                assert_eq!(run(logits(), k, classes), want, "classes {classes:?}, limit {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_unknown_classes_select_nothing() {
+        assert!(run(logits(), 10, &[99]).is_empty());
+    }
 }
