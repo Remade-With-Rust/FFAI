@@ -77,6 +77,7 @@ included.
 | the same file, later | 29 → 37 | `flash_head_strided` and `flash_head_strided_io` (with their non-x86 stubs) are `unsafe fn` since they take the output as a raw pointer; the calls, the row slice and one test call | Class B below | `a_head_writes_its_own_band_and_no_other` |
 | [`asr/vocab_int8.rs`](src/asr/vocab_int8.rs) | 17 → 26 | The row loops `rows_grouped`, `rows_paired` and `rows_legacy`, and their non-x86 stubs | `Int8Vocab::new` declines a machine without AVX2, so there is no value to project with. Every group and row is sliced out of the weights with a bounds check before the kernel gets a pointer | `grouped_rows_match_legacy_rows_bitwise` |
 | [`tts/decoder_kernels.rs`](src/tts/decoder_kernels.rs) | 7 → 10 | The calls of `transpose_channel_avx2`, `leaky_span_mut_avx2` and `leaky_span_avx2` | The feature is the only obligation, detected before each call; the bodies are the safe portable loops | `transpose_channel_matches_every_tap`, `leaky_twins_match_scalar` |
+| [`tts/decoder_kernels.rs`](src/tts/decoder_kernels.rs) | 10 → 11 | `conv_strip_avx2`, the strip of 24, 16 or 8 columns that `conv_quad_avx2` had written out twice, and its calls | Interior columns only, so every tap reads inside its row; each strip writes the columns it was called for | `conv_quad_is_the_plain_sum_at_every_width`, bit for bit |
 
 A `#[target_feature]` function whose body is safe is declared as a safe `fn`: the compiler
 then asks for `unsafe` at every caller that does not have the feature itself, and only there.

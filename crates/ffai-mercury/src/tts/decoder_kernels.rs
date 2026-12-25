@@ -973,23 +973,79 @@ pub fn conv1d_depthwise_flat(
     (out, l_out)
 }
 
-/// The AVX2+FMA conv micro-kernel: four output channels × 32 output lanes
-/// held in 16 ymm accumulators across the whole (`c_in` × k) reduction — one
-/// broadcast + four loads feed sixteen FMAs. Only runs on the interior
-/// region (every tap in-range) at strip granularity; the tail of the
-/// interior falls back to 8-lane strips then scalar.
+/// `G` vectors of output columns for four output channels, summed in registers
+/// over every input channel and tap, then stored: row `q` at `dst + q * bt`.
 ///
-/// SAFETY contract: caller has verified avx2+fma at runtime; `tile` is
-/// exactly `4 * bt` long; `int_lo..int_hi` lies inside `[t0, t0+bt)` and
-/// for every t there, `t + j*dilation - pad` is a valid index into each
-/// channel row of `xv`.
+/// Three vectors are the widest that fit: 12 sums, 3 inputs and a weight are
+/// the 16 registers there are. With a fourth vector (21 values) half of the
+/// loop's instructions moved sums to the stack and back.
+///
+/// # Safety
+/// The CPU has AVX2 and FMA. For each of `c_in` rows, every `len` from `x`, the
+/// `8 * G` floats at `j * dilation` can be read for all `j < k`; `w` holds
+/// `c_in * k * 4` weights; and `8 * G` floats can be written in each of the four
+/// rows, every `bt` from `dst`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+// SAFETY: see above; called from `conv_quad_avx2` alone, for interior columns.
+unsafe fn conv_strip_avx2<const G: usize>(
+    x: *const f32,
+    len: usize,
+    mut w: *const f32, // packed [ci][j][4 channels]
+    dst: *mut f32,
+    bt: usize,
+    c_in: usize,
+    k: usize,
+    dilation: usize,
+) {
+    use std::arch::x86_64::{
+        _mm256_broadcast_ss, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_setzero_ps, _mm256_storeu_ps,
+    };
+    // SAFETY: the reads and writes are those the caller vouches for.
+    unsafe {
+        let mut acc = [[_mm256_setzero_ps(); G]; 4];
+        for ci in 0..c_in {
+            let row = x.add(ci * len);
+            for j in 0..k {
+                let at = row.add(j * dilation);
+                let mut src = [_mm256_setzero_ps(); G];
+                for (g, s) in src.iter_mut().enumerate() {
+                    *s = _mm256_loadu_ps(at.add(g * 8));
+                }
+                for (q, sums) in acc.iter_mut().enumerate() {
+                    let wq = _mm256_broadcast_ss(&*w.add(q));
+                    for (a, &s) in sums.iter_mut().zip(&src) {
+                        *a = _mm256_fmadd_ps(wq, s, *a);
+                    }
+                }
+                w = w.add(4);
+            }
+        }
+        // Stored, not added: these columns have no other writer.
+        for (q, sums) in acc.iter().enumerate() {
+            for (g, &a) in sums.iter().enumerate() {
+                _mm256_storeu_ps(dst.add(q * bt + g * 8), a);
+            }
+        }
+    }
+}
+
+/// Four output channels over the interior columns `int_lo..int_hi`, in strips
+/// of 24, 16 and 8 columns. The last few (under eight) are added to `tile` one
+/// by one, so they must hold zero.
+///
+/// # Safety
+/// The CPU has AVX2 and FMA. `tile` is `4 * bt` long and starts at column `t0`;
+/// `int_lo..int_hi` lies inside `t0..t0 + bt`; and for every `t` in it and every
+/// tap `j < k`, `t + j * dilation - pad` is a valid index into each of the
+/// `c_in` rows of `len` in `xv`. `wp` holds `c_in * k * 4` weights.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
-// SAFETY: caller must ensure avx2+fma (dispatched on
-// `is_x86_feature_detected!` above) and must pass only the INTERIOR region,
-// where every tap's input index is in range - the edge columns are handled by
-// the scalar path precisely because this kernel does not bounds-check them.
+// SAFETY: see above; the features are asked for before the call, and the edge
+// columns are handled by the scalar path, because nothing here checks them.
 unsafe fn conv_quad_avx2(
     xv: &[f32],
     len: usize,
@@ -1004,91 +1060,41 @@ unsafe fn conv_quad_avx2(
     int_lo: usize,
     int_hi: usize,
 ) {
-    // SAFETY: whole-body wrapper inserted by the edition-2024
-    // `unsafe_op_in_unsafe_fn` migration. This block adds no new obligation:
-    // the contract is stated on the `unsafe fn` signature above.
-    unsafe {
-        use std::arch::x86_64::{
-            _mm256_broadcast_ss, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_setzero_ps,
-            _mm256_storeu_ps,
-        };
-        let x = xv.as_ptr();
-        let w = wp.as_ptr();
-        let mut t = int_lo;
-        while t < int_hi {
-            let strip = (int_hi - t).min(32);
-            if strip == 32 {
-                let mut acc = [[_mm256_setzero_ps(); 4]; 4]; // [quad][lane-group]
-                let mut wi = 0usize;
-                for ci in 0..c_in {
-                    let row = x.add(ci * len + t - pad);
-                    for j in 0..k {
-                        let off = j * dilation;
-                        let s0 = _mm256_loadu_ps(row.add(off));
-                        let s1 = _mm256_loadu_ps(row.add(off + 8));
-                        let s2 = _mm256_loadu_ps(row.add(off + 16));
-                        let s3 = _mm256_loadu_ps(row.add(off + 24));
-                        // Four packed weights: one cache line, streamed in order.
-                        for q in 0..4 {
-                            let wq = _mm256_broadcast_ss(&*w.add(wi + q));
-                            acc[q][0] = _mm256_fmadd_ps(wq, s0, acc[q][0]);
-                            acc[q][1] = _mm256_fmadd_ps(wq, s1, acc[q][1]);
-                            acc[q][2] = _mm256_fmadd_ps(wq, s2, acc[q][2]);
-                            acc[q][3] = _mm256_fmadd_ps(wq, s3, acc[q][3]);
-                        }
-                        wi += 4;
-                    }
+    let (w, out) = (wp.as_ptr(), tile.as_mut_ptr());
+    let mut t = int_lo;
+    while t + 8 <= int_hi {
+        // SAFETY: the strip's columns are interior ones, so its taps read inside
+        // their rows and it writes inside the four rows of `tile`.
+        unsafe {
+            let (x, dst) = (xv.as_ptr().add(t - pad), out.add(t - t0));
+            t += match int_hi - t {
+                24.. => {
+                    conv_strip_avx2::<3>(x, len, w, dst, bt, c_in, k, dilation);
+                    24
                 }
-                // Vein 6: this strip is the ONLY writer of these tile cells
-                // (strips partition the interior; edges and the <8 tail are
-                // the scalar paths), and the register accumulator already
-                // holds the whole ci x j reduction. Storing it is what
-                // `0.0 + acc` evaluated to — the load+add pair per 8 outputs
-                // was reading zeros.
-                for q in 0..4 {
-                    let dst = tile.as_mut_ptr().add(q * bt + (t - t0));
-                    for (g, a) in acc[q].iter().enumerate() {
-                        _mm256_storeu_ps(dst.add(g * 8), *a);
-                    }
+                16.. => {
+                    conv_strip_avx2::<2>(x, len, w, dst, bt, c_in, k, dilation);
+                    16
                 }
-                t += 32;
-            } else if strip >= 8 {
-                // 8-lane tail strip: at short lengths (the flow's L≈190) the
-                // 32-lane kernel leaves ~26 positions, and running them scalar
-                // cost ~half the stage. One ymm per quad channel.
-                let mut acc = [_mm256_setzero_ps(); 4];
-                let mut wi = 0usize;
-                for ci in 0..c_in {
-                    let row = x.add(ci * len + t - pad);
-                    for j in 0..k {
-                        let s0 = _mm256_loadu_ps(row.add(j * dilation));
-                        for (q, a) in acc.iter_mut().enumerate() {
-                            let wq = _mm256_broadcast_ss(&*w.add(wi + q));
-                            *a = _mm256_fmadd_ps(wq, s0, *a);
-                        }
-                        wi += 4;
-                    }
+                _ => {
+                    conv_strip_avx2::<1>(x, len, w, dst, bt, c_in, k, dilation);
+                    8
                 }
-                for (q, a) in acc.iter().enumerate() {
-                    let dst = tile.as_mut_ptr().add(q * bt + (t - t0));
-                    _mm256_storeu_ps(dst, *a);
+            };
+        }
+    }
+    if t == int_hi {
+        return;
+    }
+    for ci in 0..c_in {
+        let xrow = &xv[ci * len..(ci + 1) * len];
+        for j in 0..k {
+            let off = j * dilation;
+            for q in 0..4 {
+                let wcoef = wp[(ci * k + j) * 4 + q];
+                for tt in t..int_hi {
+                    tile[q * bt + tt - t0] += wcoef * xrow[tt + off - pad];
                 }
-                t += 8;
-            } else {
-                // Final < 8 positions: scalar quad.
-                for ci in 0..c_in {
-                    let xrow = &xv[ci * len..(ci + 1) * len];
-                    for j in 0..k {
-                        let off = j * dilation;
-                        for q in 0..4 {
-                            let wcoef = wp[(ci * k + j) * 4 + q];
-                            for tt in t..int_hi {
-                                tile[q * bt + tt - t0] += wcoef * xrow[tt + off - pad];
-                            }
-                        }
-                    }
-                }
-                break;
             }
         }
     }
@@ -1891,6 +1897,73 @@ mod tests {
                 }
             }
             assert!(col[c * 3 * t].is_nan(), "wrote past the matrix");
+        }
+    }
+
+    /// Every width up to three of the widest strips, against one fused step at a
+    /// time (the last few columns take a product and a sum): the same bits, and
+    /// the columns outside the interior are left alone.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn conv_quad_is_the_plain_sum_at_every_width() {
+        if !(std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma"))
+        {
+            return;
+        }
+        let noise = |n: usize, by: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| ((i * by) % 1009) as f32 / 504.5 - 1.0)
+                .collect()
+        };
+        let c_in = 3;
+        for (k, pad, dilation) in [(1, 0, 1), (3, 1, 1), (3, 5, 5), (7, 3, 1)] {
+            let wp = noise(c_in * k * 4, 389);
+            for wide in 0..=73 {
+                let len = wide + dilation * (k - 1);
+                let xv = noise(c_in * len, 613);
+                // The tile starts two columns before the interior and ends one after.
+                let (t0, bt) = (pad.saturating_sub(2), wide + 3);
+                let (lo, hi) = (pad, pad + wide);
+                let whole = lo + wide / 8 * 8;
+                let mut want = vec![9f32; 4 * bt];
+                for q in 0..4 {
+                    for t in lo..hi {
+                        let mut sum = 0f32;
+                        for ci in 0..c_in {
+                            for j in 0..k {
+                                let (w, x) = (
+                                    wp[(ci * k + j) * 4 + q],
+                                    xv[ci * len + t + j * dilation - pad],
+                                );
+                                sum = if t < whole {
+                                    w.mul_add(x, sum)
+                                } else {
+                                    sum + w * x
+                                };
+                            }
+                        }
+                        want[q * bt + t - t0] = sum;
+                    }
+                }
+                let mut got = vec![9f32; 4 * bt];
+                for q in 0..4 {
+                    got[q * bt + whole - t0..q * bt + hi - t0].fill(0.0);
+                }
+                // SAFETY: AVX2 and FMA were probed above; the columns are those
+                // whose taps lie inside the `len` columns of `xv`.
+                #[allow(unsafe_code)]
+                unsafe {
+                    conv_quad_avx2(
+                        &xv, len, &wp, &mut got, bt, c_in, k, pad, dilation, t0, lo, hi,
+                    );
+                }
+                let same = got
+                    .iter()
+                    .zip(&want)
+                    .all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(same, "{wide} columns, {k} taps {dilation} apart");
+            }
         }
     }
 
