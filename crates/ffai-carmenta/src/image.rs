@@ -49,7 +49,7 @@ pub fn to_gray_f32(img: &ImageBuffer) -> Result<Vec<f32>> {
     // Whole pixels, not three indices per pixel: `chunks_exact` with the
     // format's own size leaves nothing to compare against the buffer's length.
     Ok(match img.format {
-        PixelFormat::Gray8 => data.iter().map(|&p| f32::from(p)).collect(),
+        PixelFormat::Gray8 => data[..n].iter().map(|&p| f32::from(p)).collect(),
         PixelFormat::Rgb8 => data[..3 * n].chunks_exact(3).map(|p| luma(p[0], p[1], p[2])).collect(),
         PixelFormat::Rgba8 => data[..4 * n].chunks_exact(4).map(|p| luma(p[0], p[1], p[2])).collect(),
     })
@@ -1104,6 +1104,23 @@ mod tests {
             }
             let img = ImageBuffer { width: 3, height: 1, format, data: vec![7; 12] };
             assert!(to_gray_f32(&img).is_ok(), "3x1 {format:?}");
+        }
+    }
+
+    /// Bytes behind the last pixel are not pixels: the plane is as large as the
+    /// image in every format, and the ink of a line is found where it is.
+    #[test]
+    fn spare_bytes_are_not_in_the_gray_plane() {
+        // Black on white, columns 90..95 of 200, and more black behind the end.
+        let (w, h) = (200usize, 8usize);
+        let line: Vec<u8> = (0..w * h).map(|i| if (90..95).contains(&(i % w)) { 0 } else { 255 }).collect();
+        for (format, bpp) in [(PixelFormat::Gray8, 1), (PixelFormat::Rgb8, 3), (PixelFormat::Rgba8, 4)] {
+            let mut data: Vec<u8> = line.iter().flat_map(|&p| std::iter::repeat_n(p, bpp)).collect();
+            data.resize(data.len() + 9000, 0);
+            let img = ImageBuffer { width: w as u32, height: h as u32, format, data };
+            let gray = to_gray_f32(&img).unwrap();
+            assert_eq!(gray.len(), w * h, "{format:?}");
+            assert_eq!(ink_extent(&gray, w, h), (74, 111), "{format:?}");
         }
     }
 
