@@ -1004,17 +1004,18 @@ fn to_rgb8(img: &ImageBuffer) -> Result<Vec<u8>> {
             img.width, img.height
         )));
     }
-    let n = img.width as usize * img.height as usize;
-    let want = n * img.format.bytes_per_pixel();
-    if img.data.len() < want {
+    // Two u32 sizes and a pixel's bytes can multiply past a usize, and a product
+    // that wrapped would let a short buffer through.
+    let need = u128::from(img.width) * u128::from(img.height) * img.format.bytes_per_pixel() as u128;
+    let Some(want) = usize::try_from(need).ok().filter(|&n| n <= img.data.len()) else {
         return Err(Error::Media(format!(
-            "argus: {}x{} {:?} needs {want} bytes, buffer has {}",
+            "argus: {}x{} {:?} needs {need} bytes, buffer has {}",
             img.width,
             img.height,
             img.format,
             img.data.len()
         )));
-    }
+    };
     Ok(match img.format {
         PixelFormat::Rgb8 => img.data[..want].to_vec(),
         PixelFormat::Rgba8 => crate::preprocess::drop_alpha(&img.data[..want]),
@@ -1317,6 +1318,19 @@ pub(crate) mod tests {
         // three stages later inside the resampler.
         let e = to_rgb8(&img(PixelFormat::Rgb8, vec![1, 2, 3])).unwrap_err();
         assert!(format!("{e}").contains("needs 6 bytes"), "{e}");
+    }
+
+    #[test]
+    fn a_size_past_a_usize_is_an_error_too() {
+        // 2^31 * 2^31 * 4 is 2^64: in 64 bits it wraps to no bytes at all.
+        let e = to_rgb8(&ImageBuffer {
+            width: 1 << 31,
+            height: 1 << 31,
+            format: PixelFormat::Rgba8,
+            data: Vec::new(),
+        })
+        .unwrap_err();
+        assert!(format!("{e}").contains("needs 18446744073709551616 bytes"), "{e}");
     }
 
     #[test]
