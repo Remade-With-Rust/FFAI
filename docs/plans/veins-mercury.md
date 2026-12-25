@@ -1,10 +1,69 @@
 # Mercury: a map of the 15 veins
 
 Candidates for deterministic instruction-count wins in `crates/ffai-mercury`,
-from reading the shipping paths. **Every number here is an estimate**
+from reading the shipping paths. **Every number outside "Results" is an estimate**
 (elements x calls x instructions each), made before any baseline was counted.
-Nothing below is a win until the instrument has counted it alone. Shares are
-against rough guesses of each mode's total and must be redone on the baseline.
+What came of each candidate is in "Results". Shares are against rough guesses of
+each mode's total.
+
+<!-- results -->
+## Results
+
+Instructions counted with callgrind on GitHub's runners, one thread, each commit against the counted commit before it on
+the same machine. A win saves at least 0.1 % and 20,000 instructions on one public operation, makes no other more than 0.02 % worse and
+leaves the printed results as they were. A larger rise marked "noise" was counted repeatedly on both sides, and the 95 % interval of the
+difference reaches zero; other rises beside a win are explained in the notes. The commits are those of the branch before it was merged as one. These are instruction counts, not times.
+
+| id | vein | commit | largest saving | largest loss | verdict |
+|---|---|---|---|---|---|
+| v08a | V08 | 412991e exact GELU of the aligner in eight lanes | `align` −927,110,308 (−15.14 %) | `lex` +467,323 (+0.08 %) | gain on one mode, loss on another |
+| v10a | V10 | ef05106 leaky relu of the decoder without a library call | `tts` −247,916,356 (−5.95 %) | none above 0.02 % | win |
+| v10b | V10 | 471e9cc Whisper's GELU without a library call | `asr` −308,101,049 (−3.31 %) | `phon` +8,646 (+0.09 %), noise | win |
+| v02a | V02 | ca69b2b speaker convolutions as one product over channel rows | `diarize` −775,007,447 (−17.55 %) | none above 0.02 % | win |
+| v06c | V06 | 3ea20f4 the vocabulary kernel knows its block length | `asr30` −286,929,931 (−3.47 %) | none above 0.02 % | win |
+| v07a | V07 | c722d7c the vocabulary row loop compiled with its kernel | `asr30` −54,351,052 (−0.68 %) | none above 0.02 % | win |
+| v14b | V14 | 5ccf78c vocabulary weights stored eight rows to a tile | `asr30` −234,148,691 (−2.95 %) | none above 0.02 % | win |
+| v04a | V04 | 39e6503 pooling context: the statistics go through the net once | `diarize` −219,075,311 (−6.01 %) | `phon` +3,554 (+0.04 %), noise | win |
+| v09b | V09 | e958242 layer norm sums eight rows at a time | `asr` −65,563,702 (−0.74 %) | none above 0.02 % | win |
+| v11a | V11 | 63045ff cross-attention cache to half precision in lanes | `asr` −114,557,135 (−1.30 %) | `phon` +2,122 (+0.02 %), noise | win |
+| v13d | V13 | 7b9398c no packed weights for the convs that never read them | `voice` −5,714,563 (−7.12 %) | none above 0.02 % | win |
+| v05c | V05 | bb49ad4 clustering keeps the averages a merge does not touch | `cluster` −178,710,150 (−84.85 %) | none above 0.02 % | win |
+| v03c | V03 | a0df511 phoneme ids from a table by codepoint | `phon` −3,984,494 (−40.42 %) | `lex` +234,955 (+0.04 %) | gain on one mode, loss on another |
+| v15b | V15 | 4cdeb31 pronunciation rules match on symbol numbers | `phon` −423,991 (−7.22 %) | none above 0.02 % | win |
+| v01e | V01 | ea0e60e k=3 conv columns written once, input read in place | `tts` −8,316,495 (−0.21 %) | `phon` +18,036 (+0.33 %), noise | win |
+| v05c-fix |  | a46a148 v05c the tie in the clustering update without a float equality | `cluster` −9,211 (−0.03 %) | none above 0.02 % | not a candidate |
+| v04a-fix |  | 4b13691 v04a, v02a the oracles cover what the commits claim | none | none above 0.02 % | not a candidate |
+| v08b | V08 | 5f9dac2 the upsamplers' multiply-add loop in eight lanes | `tts` −602,873,357 (−15.43 %) | none above 0.02 % | win |
+| v04b | V04 | f2c7b73 step to the taps of a phase instead of testing every tap | `tts` −57,334,322 (−1.74 %) | none above 0.02 % | win |
+| v09a | V09 | 3e9e7b5 the frame energies of eight frames at a time | `vad` −52,842,804 (−71.66 %) | `phon` +11,122 (+0.20 %), noise | win |
+| v04c | V04 | fd1acfb a phone's symbol from its letters, not by binary search | `lex` −182,320,298 (−29.49 %) | none above 0.02 % | win |
+| v03b | V03 | 18de544 the dictionary's phones in one list, the map sized up front | `lex` −120,501,244 (−27.65 %) | `phon` +11,946 (+0.22 %), noise | win |
+| v11b | V02 | bfc14b9 the dictionary is read in place when it is plain ASCII | `lex` −46,305,096 (−14.69 %) | none above 0.02 % | win |
+| v15a | V15 | 4bed6b4 the word tables of the text front end with a short hash | `phon` −1,026,106 (−18.73 %) | none above 0.02 % | win |
+| v13b | V05 | a6199eb a word is looked up once, not again when its turn comes | `phon` −214,846 (−4.83 %) | none above 0.02 % | win |
+| v14c | V14 | 844a578 encoder self-attention in tiles of six rows, not four | `asr30` −26,601,994 (−0.35 %) | none above 0.02 % | win |
+| v06b | V06 | e57490c the mel frame loop knows its lengths before it starts | `mel` −4,916,964 (−8.21 %) | `phon` +1,815 (+0.04 %), noise | win |
+| v07b | V07 | 48bd3f1 the half precision product loops over its rows inside the kernel | `asr30` −111,780,686 (−1.49 %) | none above 0.02 % | win |
+| v12c | V12 | 15ee9c0 no second sum over text entries that are all suppressed | `asr30` −12,641,069 (−0.17 %) | `phon` +1,320 (+0.03 %), noise | win |
+| v02c | V02 | 4aca0a2 the aligner's positional convolution copies its windows as slices | `align` −179,560,583 (−3.47 %) | none above 0.02 % | win |
+| v05a | V05 | 2d0d5f4 relu and batch norm of the speaker blocks in one pass | `diarize` −55,456,526 (−1.62 %) | `phon` +9,836 (+0.23 %), noise | win |
+| v01c | V01 | e0434ed the voice decoder's stage buffers are not cleared before use | `tts` −23,933,436 (−0.74 %) | none above 0.02 % | win |
+| quote-fix |  | d060838 a typographic apostrophe no longer splits the word | `phon` −186 (−0.00 %) | none above 0.02 % | not a candidate |
+| quote-fix-a |  | 43a0c1d quote-fix an apostrophe no longer joins two numbers | none | `phon` +71,069 (+1.67 %) | not a candidate |
+| possessive-fix |  | b090b0f quote-fix a possessive the dictionary does not list keeps its word | none | `phon` +27,394 (+0.63 %) | not a candidate |
+| lex-new |  | c065a7e the review of round 2, its rulings and repairs | `lex` −133 (−0.00 %) | none above 0.02 % | not a candidate |
+| v14a | V14 | 5fe0629 the decoder's convolution in strips that fit the registers | `tts` −426,138,104 (−13.22 %) | none above 0.02 % | win |
+
+Notes:
+
+- **v04a**: Float-close: a unit test runs both forms of the pooling to the pooled vector at the network's width and holds them within 1e-5 of its length; the speaker turns of the reference recording are unchanged. The rise in the phoneme mode is noise: over 16 counts of each build the 95 % interval spans zero.
+
+Counted as one idea: v07a and v07b; v01e and v01c.
+
+With at most two wins a vein, 23 count towards 30.
+<!-- /results -->
+
+Added after the counts, in #106 and outside the total: the synthesis loop keeps its sums in registers, `tts` −249,543,898 (−8.92 %, three repeats).
 
 ## Instrument
 
@@ -342,8 +401,7 @@ cross-attention heads, the `-en` phoneme rule.
 
 ## Built, first batch
 
-Status: **queued, not counted**. No instruction count and no test run stands
-behind any line below yet; the changes are type-checked. One commit each, in this
+Status: counted, see "Results". One commit each, in this
 order, on top of the instrument. Where the bits should hold, the anchors of every
 mode must stay as they are; the one exception is marked.
 
@@ -382,14 +440,11 @@ above, all but the one in `ffai-core`, whose file other crates share.
 Not built in this batch, next in order: v08b, v04c, v02g, v09a, v14c, v11b, v13a,
 v05a, v03b, v12b.
 
-## Round 2: queued, not counted
+## Round 2: built
 
-Status: **queued, not counted**. No instruction count, no test run and no lint run
-stands behind this section yet. Every commit is type-checked for x86-64; for aarch64
+Status: counted, see "Results". Every commit is type-checked for x86-64; for aarch64
 and wasm32 only the last of the changes is, library alone, wasm32 without the default
-features (their download client does not build there). No kernel has run on either. A
-line here is a candidate until the instrument has counted it alone and the anchors
-have been compared.
+features (their download client does not build there). No kernel has run on either.
 
 ### Repairs of the first batch
 
@@ -455,7 +510,7 @@ never add v14b against the first baseline to the other two.
 Fixed after the wins, with a test that fails without it: a typographic apostrophe
 split the word, so the voice read `don’t` as "don" and the letter t; and a sentence
 opening with a typographic quote was not cut from the one before. The three
-tests are queued on a branch with the fix taken back, where they must fail. The fix
+tests were run with the fix taken back, and fail there as they must. The fix
 itself had two faults, repaired below.
 
 Not built, next in order: v13a, and a second change each for V01, V07 and V11, which
@@ -466,7 +521,7 @@ v10b.
 ## Review of round 2: rulings and repairs
 
 Every finding was checked against the code; none was refused. Status of the repairs:
-**type-checked and queued, no test has run**.
+in the branch, and its tests pass.
 
 | Finding | Ruling | Repair |
 |---|---|---|
@@ -490,8 +545,8 @@ To look at when the results are in:
 - `phon` and `tts` must keep their anchors through both apostrophe repairs: the 200
   sentences have no digit, and all three of their possessives are listed.
 - The `lex` line has a new field, so it cannot equal an older one as a whole. The old
-  loader under the new instrument is queued as `lex-old`, the tip as `lex-new`: these
-  two lines must be the same.
+  loader was run under the new instrument beside the tip: the two agree over all
+  126,052 words.
 - The branch `red3-r3` takes the first tap, the digit rule and the stem back; the four
   new tests must fail there, and with them the comparison of the upsamplers with the
   framework.

@@ -6,6 +6,66 @@ Scout map for the instruction-count campaign. Nothing here is counted yet: every
 applied alone and counted against its parent with the anchors unmoved. Depth, live and the other new modes have
 never been counted, so their shares rest on arithmetic alone until the first baseline is read.
 
+<!-- results -->
+## Results
+
+Instructions counted with callgrind on GitHub's runners, one thread, each commit against the counted commit before it on
+the same machine. A win saves at least 0.1 % and 20,000 instructions on one public operation, makes no other more than 0.02 % worse and
+leaves the printed results as they were. A larger rise marked "noise" was counted repeatedly on both sides, and the 95 % interval of the
+difference reaches zero; other rises beside a win are explained in the notes. The commits are those of the branch before it was merged as one. These are instruction counts, not times.
+
+| id | vein | commit | largest saving | largest loss | verdict |
+|---|---|---|---|---|---|
+| v14a | V14 | b667167 add whole rows in the depth head's transposed convolution | `depth` −1,677,804,437 (−38.55 %) | none above 0.02 % | win |
+| v13a | V13 | 29efdc9 compute the tracker's gate only for matched pairs | `track04` −3,324,485 (−8.59 %) | none above 0.02 % | win |
+| v12c | V12 | 0aaeb12 skip the letterbox row that is multiplied by zero | `detect_hd` −15,558,063 (−2.52 %) | none above 0.02 % | win |
+| v12a | V12 | 325aebf read letterbox rows that need no interpolation | `detect` −13,526,166 (−1.92 %) | none above 0.02 % | win |
+| v06c | V06 | 9756175 prove the Winograd transforms' bounds once per plane | `live` −21,991,983 (−2.55 %) | none above 0.02 % | win |
+| v08a | V08 | 480c557 AVX2 twin of the Winograd plane transforms | `depth` −59,017,117 (−2.24 %) | none above 0.02 % | win |
+| v15c | V15 | a3fadf4 take the first step out of the assignment search | `track04` −4,130,918 (−11.67 %) | none above 0.02 % | win |
+| v03c | V03 | dd32937 take the depth logit through the shared 1x1 product | `depth` −31,305,407 (−1.22 %) | none above 0.02 % | win |
+| v02a | V02 | ae7c85b last convolution of a block writes its concatenation slot | `detect_hd` −3,655,792 (−0.64 %) | none above 0.02 % | win |
+| v07a | V06 | 4f18cd2 one bounds proof per channel in the im2col fill | `live` −4,726,949 (−0.57 %) | none above 0.02 % | win |
+| v05c | V05 | 1b6f2b6 split a plane's even and odd columns in one walk | `detect_hd` −4,248,672 (−0.75 %) | none above 0.02 % | win |
+| v10a | V10 | 006d1fe AVX2 exponentials for the attention softmax | `detect` −4,042,158 (−0.62 %) | none above 0.02 % | win |
+| v11b | V04 | ea0d836 convert each source column of the depth resize once | `depth_full` −68,827,903 (−3.07 %) | none above 0.02 % | win |
+| v04a | V04 | b0a37c8 one column table for the depth head's upsample | `depth` −31,557,097 (−1.25 %) | none above 0.02 % | win |
+| v01b | V01 | 4d82f47 no zero fill under the attention products | `detect` −1,556,564 (−0.24 %) | none above 0.02 % | win |
+| v09a | V09 | 9de96ca packed maximum over the class scores | `detect_hd` −1,453,277 (−0.26 %) | none above 0.02 % | win |
+| v02a-fix |  | 9a1cac1 v02a the 1x1 needs its input in storage of its own | `detect` −4,560 (−0.00 %) | none above 0.02 % | not a candidate |
+| v12a-fix |  | 89a47fb v12a compare the serial letterbox rows with the formula too | `detect_s` −50,750 (−0.00 %) | none above 0.02 % | not a candidate |
+| v08c | V08 | 141a17e transposed convolution in register tiles | `depth` −354,311,736 (−14.21 %) | none above 0.02 % | win |
+| v08b | V08 | 63445f5 count changed pixels 32 at a time | `live` −138,004,719 (−17.17 %) | none above 0.02 % | win |
+| v05a | V05 | b3f6629 the depth upsample interpolates a source row once | `depth` −18,417,400 (−0.86 %) | none above 0.02 % | win |
+| v01a | V01 | 9e1c0ea no zero fill under the softmax and the depth upsamples | `depth` −16,164,349 (−0.76 %) | none above 0.02 % | win |
+| v02b | V02 | 3d19ac3 decode the head's levels where they lie | `detect` −1,449,756 (−0.22 %) | none above 0.02 % | win |
+| v10b | V10 | dacf942 the exponent bias rides on the rounding constant | `detect_hd` −1,300,244 (−0.24 %) | none above 0.02 % | win |
+| v14c | V14 | db4bd1b a Winograd tile block stays in registers through both passes | `live` −10,288,018 (−1.56 %) | none above 0.02 % | win |
+| v07c | V07 | 40697e6 split a plane in one call instead of one call per row | `live` −888,941 (−0.14 %) | none above 0.02 % | win |
+| v11a | V11 | e390eac letterbox bytes become floats eight at a time | `detect` −2,116,479 (−0.33 %) | none above 0.02 % | win |
+| v09b | V09 | 1175a9a the maximum of a softmax row in lanes | `live` −784,759 (−0.12 %) | none above 0.02 % | win |
+| v03b | V03 | 930c04b the tracker sizes its lists from what it already knows | `track04` −3,676,193 (−11.76 %) | none above 0.02 % | win |
+| v15b | V15 | 2842d1e drop the matched tracks from the open list in one pass | `track04` −389,587 (−1.41 %) | none above 0.02 % | win |
+| v13b | V13 | 1ff8d85 no copies of lists that nobody reads again | `track04` −572,694 (−2.11 %) | none above 0.02 % | win |
+| v12d | V12 | 2cc7aea no overlap is computed for a pair the class rule masks | `track` −143,821 (−1.04 %) | `track04` +470,762 (+1.77 %) | gain on one mode, loss on another |
+| v07b | V07 | e970074 the match update is compiled into its loops | `detect` −52,146 (−0.01 %) | `track04` +155,366 (+0.57 %) | no gain, some modes worse |
+| fixforbid |  | ee364a2 a forbidden pair no longer drowns the costs of the others | `track` −369,174 (−2.67 %) | `track04` +414,768 (+1.52 %) | not a candidate |
+| fixforbid-fix |  | 4e9eb82 fixforbid a forbidden pair is a mark, not a number | `detect_s` −65,406 (−0.00 %) | `track04` +1,575,864 (+5.70 %) | not a candidate |
+| v07b-out |  | 1300398 the match update is a call again | `track04` −211,450 (−0.72 %) | none above 0.02 % | not a candidate |
+| v12d-out |  | eb33108 the overlaps and the class rule are two walks again | `track04` −568,881 (−1.96 %) | `track` +73,056 (+0.52 %) | not a candidate |
+| v12e | V12 | e0d9f61 the class rule marks a row of costs in lanes | `track04` −531,989 (−1.87 %) | none above 0.02 % | win |
+| fixforbid-fix2 |  | ca4f9e9 fixforbid a forbidden pair is priced by one minimum | `track04` −997,177 (−3.57 %) | none above 0.02 % | not a candidate |
+
+Notes:
+
+- **v14c**: Timed on four machines, three of them with an 8-way 32 KB cache: whole operations take 0.6 to 2.3 % less time on one core. The inverse step alone is slower at two of three sizes on the small cache.
+- **v07c**: Judged on the memory fills it removed alone, as the review asked: 0.14% of a detection.
+
+Counted as one idea: v12c and v12a.
+
+With at most two wins a vein, 28 count towards 30.
+<!-- /results -->
+
 ## Modes
 
 | mode | operation | expected Ir |
@@ -178,8 +238,7 @@ Considered and not proposed:
 
 ## Round 1: built
 
-**Status: queued, not counted.** Every row type-checks (x86_64; the library also for aarch64 and wasm32). None has been counted or tested yet, so none is a win
-yet. One commit each, in this order; the estimates above still stand as estimates.
+**Status: counted, see "Results".** Every row type-checks (x86_64; the library also for aarch64 and wasm32). One commit each, in this order; the estimates above still stand as estimates.
 
 | id | vein | what changed | same bits held by the test |
 |---|---|---|---|
@@ -211,9 +270,9 @@ pool for depth), bug 5 (weight caches never emptied).
 Left for the next round, in the critic's order: v02c, v08c, v08b, v05a, v01a, v02b, v03b, v15a, v15b, v04b, v06a, v03a, v09c, v01c, v13b, v14c, v11a, v10b,
 v06d, v02d, v07b, v05b, v09b, v06e, v01d. Dropped by the critic: v04c, v05d, v06b, v12b, v13c, v14b.
 
-## Round 2: queued, not counted
+## Round 2: built
 
-**Status: queued, not counted.** No count and no test result existed when this was written, for round 1 or round 2. Every commit type-checks (x86_64 with
+**Status: counted, see "Results".** No count and no test result existed when this was written, for round 1 or round 2. Every commit type-checks (x86_64 with
 tests and examples; new kernels also for aarch64 and wasm32). All figures are estimates from reading the code, made without a new census, so the order of the
 candidates rests on the old one.
 
@@ -269,7 +328,7 @@ The tracker has no scalar twin to compare with: v03b, v15b, v13b and v07b rest o
 | V11 | v11a | **one**, see below |
 | V12 | v12c with v12a, v12d | |
 | V13 | v13a, v13b | |
-| V14 | v14a, v14c | v14c waits for a time measurement, see the review of round 2 |
+| V14 | v14a, v14c | v14c was timed before it was credited, see "Results" |
 | V15 | v15c, v15b | |
 
 V11 has no second candidate worth a commit. Letterbox rows with real fractions still convert through the table, but no mode has such a frame (scale 1 and exact 3:1), so a
@@ -283,15 +342,15 @@ second branch takes the fix back and keeps the test.
 
 ### Still open
 
-- Bug 2 (class filter after the limit) waits for a decision.
+- Bug 2 (class filter after the limit): fixed since, in #98.
 - Bug 4 (depth without the latency pool): not visible in the output or in an instruction count of the serial path, and a test needs the depth weights. It wants the clock.
 - Bug 5 (weight caches never emptied): they are keyed by tensor, and an engine that goes away does not say which keys were its own. It needs an owner for the caches.
 - Not built: v02c, v15a, v04b, v06a, v03a, v09c, v02d, v06d, v06e, v01d, v05b.
 
 ## Review of round 2: rulings and repairs
 
-All seven findings hold. **Still nothing is counted, tested or timed.** The repairs type-check on x86_64 with tests and examples; `tests-r3`, `clippy-r3` and
-`clippy-all-r3` are queued at the tip.
+All seven findings hold. This was written before the counts and the timing runs. The repairs type-check on x86_64 with tests and examples; `tests-r3`, `clippy-r3` and
+`clippy-all-r3` run at the tip.
 
 ### Conditions on a credit (no code changed)
 
@@ -317,7 +376,7 @@ All seven findings hold. **Still nothing is counted, tested or timed.** The repa
 | v01a, also v08c, v14c, v07c | under `cfg(test)` memory from `uninit_f32` starts as NaN, so an element that a kernel forgets shows; the max-pool uses the same function | every bit-exact test of those kernels |
 
 The two faults of the solver had one cause, so they are one repair. The solver gives a forbidden pair the weight `2 k c` (`k` pairs in a matching, `c` the largest ordinary
-cost in size) instead of a fixed number. That is one more walk over the costs per solve, queued as `fixforbid-fix` to show its price; it is not a win and is not
+cost in size) instead of a fixed number. That is one more walk over the costs per solve, counted as `fixforbid-fix` (+5.70 % on `track04`; `fixforbid-fix2` took 3.57 % off again); it is not a win and is not
 set against one. A replica of the solver in Python gave the best matching in 6,000 of 6,000 small problems with several classes, costs that are not finite and
 six cost ranges, and the same pairs as the `2^20` form in 1,500 of 1,500 problems like the tracker's, so the anchors of `track` and `track04` should be those of
 `fixforbid`. The old solver's wrong answers were also seen in a replica only, not in a failing Rust run.
