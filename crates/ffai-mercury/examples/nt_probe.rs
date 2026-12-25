@@ -3,6 +3,9 @@
 //! NT needs dot products + horizontal reduction, the structure that measured
 //! 46 GFLOP/s vs 73 early on. But with 4x4 register tiling the reduction is
 //! amortised 64:1, which the naive version was not.
+#![cfg_attr(not(target_arch = "x86_64"), allow(dead_code, unused_imports))]
+
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 use std::time::Instant;
 const HD: usize = 64;
@@ -17,6 +20,7 @@ fn t(n: usize, mut f: impl FnMut()) -> f64 {
     b
 }
 /// current: kt is (HD, seq), AXPY over keys
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn axpy_form(q: &[f32], kt: &[f32], s: &mut [f32], rows: usize, cols: usize, seq: usize) {
     for i in 0..rows {
@@ -39,6 +43,7 @@ unsafe fn axpy_form(q: &[f32], kt: &[f32], s: &mut [f32], rows: usize, cols: usi
     }
 }
 /// NT: k is (seq, HD) natural. 4x4 tile, vectorise over HD, 16 reduces per tile.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn nt_form(q: &[f32], k: &[f32], s: &mut [f32], rows: usize, cols: usize) {
     let mut i = 0;
@@ -77,6 +82,12 @@ unsafe fn nt_form(q: &[f32], k: &[f32], s: &mut [f32], rows: usize, cols: usize)
         i += 4;
     }
 }
+#[cfg(not(target_arch = "x86_64"))]
+fn main() {
+    println!("this one measures AVX2 kernels, which exist on x86-64 alone");
+}
+
+#[cfg(target_arch = "x86_64")]
 fn main() {
     let (rows, cols, seq) = (64usize, 256usize, 1500usize);
     let q = vec![0.5f32; rows * HD];
