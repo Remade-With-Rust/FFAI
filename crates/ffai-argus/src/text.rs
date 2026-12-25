@@ -1390,6 +1390,9 @@ pub struct TextTower {
     kv_len: usize,
     /// Allocated capacity along the position axis.
     kv_cap: usize,
+    /// Sequences at once in the caches: one runs on `own_kv` where it can, more
+    /// always on `kv`.
+    kv_batch: usize,
 }
 
 impl TextTower {
@@ -1472,6 +1475,7 @@ impl TextTower {
             kv: (0..cfg.layers).map(|_| None).collect(),
             kv_len: 0,
             kv_cap: 0,
+            kv_batch: 0,
         })
     }
 
@@ -1488,7 +1492,8 @@ impl TextTower {
     /// Logits for the LAST position.
     ///
     /// # Errors
-    /// Propagates candle's tensor errors.
+    /// Embeddings of another width than the tower's, or a block that goes on from
+    /// another number of sequences than its own; propagates candle's tensor errors.
     pub fn forward(&mut self, embeds: &Tensor, index_pos: usize) -> CandleResult<Tensor> {
         let (b, seq, width) = embeds.dims3()?;
         let c = self.cfg;
@@ -1496,6 +1501,15 @@ impl TextTower {
         // tower's width for granted, and panic on any other.
         if width != c.hidden {
             candle_core::bail!("embeddings {width} wide for a tower of {}", c.hidden);
+        }
+        // The caches belong to so many sequences: another number has no history in
+        // them, and can only begin.
+        if b != self.kv_batch {
+            if index_pos > 0 && self.kv_len > 0 {
+                candle_core::bail!("{b} sequences at {index_pos} on the cache of {}", self.kv_batch);
+            }
+            self.reset();
+            self.kv_batch = b;
         }
         // A profiled run keeps to the path that times its operations.
         if (b, seq) == (1, 1) && self.own_attention && !prof::on() {
@@ -1732,8 +1746,7 @@ impl TextTower {
                 let shape = (b, c.kv_heads, want, c.head_dim);
                 for slot in &mut self.kv {
                     // The old buffers stay in their slot until the new ones are
-                    // whole: a batch of another size is an error that leaves the
-                    // cache as it was.
+                    // whole, so that an error leaves the cache as it was.
                     *slot = match slot.as_ref() {
                         // Carry the live prefix across; `kv_len` positions, once.
                         Some((pk, pv)) => {
@@ -2498,23 +2511,50 @@ mod tests {
         }
     }
 
-    /// A cache that has to grow for a batch of another size does not, and the
-    /// sequence it holds goes on.
+    /// Another number of sequences cannot go on from the ones in the cache, and
+    /// those go on as if it had not been asked.
     #[test]
     fn a_batch_of_another_size_leaves_the_cache_as_it_was() {
-        let mut t = tiny_tower(50).expect("load");
-        let ids = Tensor::new(&[3u32, 1, 4, 1], &Device::Cpu).expect("ids");
-        let x = t.embed(&ids).expect("embed");
-        let part = |from, n| x.narrow(1, from, n).and_then(|x| x.contiguous()).expect("part");
-        t.forward(&part(0, 3), 0).expect("first");
-        // Made for 3 + 256 positions; these would need 303.
-        let two = Tensor::zeros((2, 300, tiny::CFG.hidden), DType::F32, &Device::Cpu).expect("two");
-        assert!(t.forward(&two, 3).is_err(), "two sequences on the cache of one");
-        let got = t.forward(&part(3, 1), 3).and_then(|l| l.to_vec2::<f32>()).expect("logits");
-        t.reset();
-        let want = t.forward(&x, 0).and_then(|l| l.to_vec2::<f32>()).expect("whole");
-        for (g, w) in got[0].iter().zip(&want[0]) {
-            assert!((g - w).abs() < 1e-3, "{g} after the error, {w} without it");
+        for cfg in [tiny::CFG, tiny::WIDE] {
+            let [mut t, _] = both_ways(cfg);
+            let ids = Tensor::new(&[3u32, 1, 4, 1], &Device::Cpu).expect("ids");
+            let x = t.embed(&ids).expect("embed");
+            let part = |from, n| x.narrow(1, from, n).and_then(|x| x.contiguous()).expect("part");
+            t.forward(&part(0, 3), 0).expect("first");
+            // Made for 3 + 256 positions: one more fits, 300 do not.
+            for n in [1, 300] {
+                let two = Tensor::zeros((2, n, cfg.hidden), DType::F32, &Device::Cpu).expect("two");
+                assert!(t.forward(&two, 3).is_err(), "two sequences of {n} on the cache of one");
+            }
+            let got = t.forward(&part(3, 1), 3).and_then(|l| l.to_vec2::<f32>()).expect("logits");
+            t.reset();
+            let want = t.forward(&x, 0).and_then(|l| l.to_vec2::<f32>()).expect("whole");
+            let size = want[0].iter().fold(0f32, |m, v| m.max(v.abs()));
+            for (g, w) in got[0].iter().zip(&want[0]) {
+                assert!((g - w).abs() <= 1e-4 * size, "{g} after the error, {w} without it");
+            }
+        }
+    }
+
+    /// At position 0 any number of sequences may begin, whatever ran before.
+    #[test]
+    fn a_batch_of_another_size_begins_anew() {
+        for cfg in [tiny::CFG, tiny::WIDE] {
+            let [mut t, _] = both_ways(cfg);
+            let [mut fresh, _] = both_ways(cfg);
+            // Each longer than the headroom of the caches before it.
+            for (b, n) in [(1, 3), (2, 300), (1, 600)] {
+                let ids: Vec<u32> = (0..b * n).map(|i| i * 7 % 50).collect();
+                let x = t.embed(&Tensor::new(ids, &Device::Cpu).expect("ids")).expect("embed");
+                let x = x.reshape((b as usize, n as usize, cfg.hidden)).expect("batch");
+                fresh.reset();
+                let [got, want] = [&mut t, &mut fresh]
+                    .map(|t| t.forward(&x, 0).and_then(|l| l.flatten_all()?.to_vec1::<f32>()).expect("logits"));
+                let size = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+                for (g, w) in got.iter().zip(&want) {
+                    assert!((g - w).abs() <= 1e-4 * size, "{b} of {n}: {g} after others, {w} alone");
+                }
+            }
         }
     }
 
