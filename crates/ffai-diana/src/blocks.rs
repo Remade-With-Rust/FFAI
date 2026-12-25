@@ -247,6 +247,12 @@ impl ConvAct {
 
 
 impl ConvAct {
+    /// Whether the activation is candle's own, which `forward` applies after
+    /// the kernel. A path that ends with the epilogue would leave it out.
+    fn activates_apart(&self) -> bool {
+        self.act && silu_disabled()
+    }
+
     /// A 1x1 conv written straight into channels `[c0, c0 + c_out)` of `dst`
     /// (a `(1, C, h, w)` concatenation buffer): the GEMM lands in its slot and
     /// the epilogue runs on that slot, so the concatenation copies nothing
@@ -255,7 +261,11 @@ impl ConvAct {
     /// `Some` only when this conv takes the fused pointwise path; the caller
     /// falls back to `forward` + a copy otherwise.
     pub(crate) fn forward_into(&self, x: &Tensor, dst: &Tensor, c0: usize) -> Result<Option<Tensor>> {
-        let pw = self.kind == ConvKind::Pointwise && !self.depthwise && !pointwise_disabled() && !fuse_disabled();
+        let pw = self.kind == ConvKind::Pointwise
+            && !self.depthwise
+            && !pointwise_disabled()
+            && !fuse_disabled()
+            && !self.activates_apart();
         if !pw {
             return Ok(None);
         }
@@ -270,9 +280,9 @@ impl ConvAct {
         let dst_mat = dst.reshape((c_dst, h * wd))?;
         crate::cpuop::matmul2_into(&dst_mat, c0, &w_mat, &x_mat)?;
         let slot = dst_mat.narrow(0, c0, c_out)?;
-        let act = self.act && !silu_disabled();
-        if self.bias_v.is_some() || act {
-            slot.inplace_op1(&crate::epilogue::Epilogue { bias: self.bias_v.clone(), per_channel: h * wd, act })?;
+        if self.bias_v.is_some() || self.act {
+            let epilogue = crate::epilogue::Epilogue { bias: self.bias_v.clone(), per_channel: h * wd, act: self.act };
+            slot.inplace_op1(&epilogue)?;
         }
         Ok(Some(dst.narrow(1, c0, c_out)?))
     }
@@ -293,11 +303,14 @@ impl ConvAct {
                 crate::conv3x3::conv3x3_residual(x, self.conv.weight(), self.conv.bias(), true, res)
             });
         }
-        let pw = self.kind == ConvKind::Pointwise && !self.depthwise && !pointwise_disabled() && !fuse_disabled();
+        let pw = self.kind == ConvKind::Pointwise
+            && !self.depthwise
+            && !pointwise_disabled()
+            && !fuse_disabled()
+            && !self.activates_apart();
         if pw {
-            let act = self.act && !silu_disabled();
             return crate::profile::timed(|p| &p.conv1x1, || {
-                pointwise_matmul_res(x, self.conv.weight(), self.conv.bias(), self.bias_v.as_deref(), act, Some(res))
+                pointwise_matmul_res(x, self.conv.weight(), self.conv.bias(), self.bias_v.as_deref(), self.act, Some(res))
             });
         }
         crate::cpuop::add_assign(self.forward(x)?, res)
@@ -311,7 +324,7 @@ impl ConvAct {
         let kernel = match self.kind {
             // The 3x3 fuses only with its activation; see `forward_residual`.
             ConvKind::Dense3x3 => act && !conv3x3_disabled() && crate::conv3x3::writes_into(),
-            ConvKind::Pointwise => !pointwise_disabled(),
+            ConvKind::Pointwise => !pointwise_disabled() && !self.activates_apart(),
             _ => false,
         };
         kernel
@@ -1156,5 +1169,20 @@ mod slot_tests {
                 assert!(bits(&got) == bits(&want), "{kind:?} c={c} {h}x{w}");
             }
         }
+    }
+
+    /// `FFAI_DIANA_NO_SILU` picks candle's activation, it does not drop one:
+    /// the blocks still match the copying form. The knob is read once per
+    /// process, so the test above runs again in a process of its own.
+    #[test]
+    fn slots_match_the_copying_form_with_candles_silu() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["blocks::slot_tests::slots_match_the_copying_form", "--exact"])
+            .env("FFAI_DIANA_NO_SILU", "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        // Not the exit code alone: a name that matches no test passes too.
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
     }
 }
