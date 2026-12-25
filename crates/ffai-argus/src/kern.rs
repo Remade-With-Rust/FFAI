@@ -5,7 +5,7 @@
 //! weights into its own order on every call, and its 16x6 microkernel takes
 //! strides on both sides, so a step of 12 multiply-adds costs it 29
 //! instructions. Here the weights are put in the kernel's order once, at load,
-//! 32 outputs to a panel, and a step of 12 costs 20.
+//! 32 outputs to a panel, and a step of 12 costs 23.
 //!
 //! Three activation rows meet a panel at a time: 12 sums in registers, three
 //! broadcasts and one weight vector make the sixteen. The panel is cut to
@@ -21,6 +21,9 @@ use std::mem::MaybeUninit;
 pub const WIDE: usize = 32;
 /// Activation rows to a register tile.
 const ROWS: usize = 3;
+/// Most rows to take through all the panels at once: more of them would not
+/// keep their part of the activation in the L2 cache.
+const MOST_ROWS: usize = 32 * ROWS;
 /// Inputs a panel is cut to: 24 KB of weights.
 const DEPTH: usize = 192;
 /// Multiply-adds below which a product is not worth sharing out; gemm's own
@@ -171,7 +174,9 @@ impl Panels {
         };
         let threads = crate::par::current_num_threads();
         if threads == 1 || rows * n * self.ins < SERIAL_BELOW {
-            part(x, from, n, dst);
+            for (d, x) in dst.chunks_mut(MOST_ROWS * n).zip(x.chunks(MOST_ROWS * self.ins)) {
+                part(x, from, n, d);
+            }
         } else if rows == 1 {
             // One row of a large weight waits for memory, so the panels are
             // shared out, in pairs.
@@ -200,10 +205,10 @@ pub const unsafe fn as_room(floats: &mut [f32]) -> &mut [MaybeUninit<f32>] {
     }
 }
 
-/// Rows a task: two tasks a thread, whole register tiles, and no more rows than
-/// keep their part of the activation in the L2 cache.
+/// Rows a task: two tasks a thread, whole register tiles, and no more than
+/// [`MOST_ROWS`].
 fn task_rows(rows: usize, threads: usize) -> usize {
-    rows.div_ceil(2 * threads).next_multiple_of(ROWS).min(32 * ROWS)
+    rows.div_ceil(2 * threads).next_multiple_of(ROWS).min(MOST_ROWS)
 }
 
 /// The shape of one product: `outs` outputs from `ins` inputs, a panel of
@@ -356,6 +361,12 @@ unsafe fn strips<const STEP: usize>(
 /// `R` rows by one panel, `R` up to 3: `4 * R` sums stay in registers over the
 /// whole depth.
 ///
+/// Three rows need all sixteen registers, and their loop takes one input a turn
+/// for that reason. Unrolled by four, the compiler moves the loads of one input
+/// up among the products of the one before, runs out of registers and keeps one
+/// of the sums on the stack. Every input then waits for a store and a load: few
+/// more instructions, and twice the time.
+///
 /// # Safety
 /// AVX2 and FMA; `R` rows of `depth` floats every `xs` at `x`; 32 floats every
 /// `STEP` at `w`, `depth` times; `R` rows of 32 floats every `ds` at `dst`,
@@ -404,12 +415,13 @@ unsafe fn tile<const R: usize, const STEP: usize>(
             }
         };
     }
+    let fours = if R < ROWS { depth / 4 } else { 0 };
     // SAFETY: `depth` inputs are read, four and then one at a time, and the
     // pointers move on by what was read. A panel can start inside a row of
     // `STEP` floats, and then `w` ends past that row's end, which may be the end
     // of the allocation: it wraps, and is not read from there.
     unsafe {
-        for _ in 0..depth / 4 {
+        for _ in 0..fours {
             input!(0);
             input!(1);
             input!(2);
@@ -417,7 +429,7 @@ unsafe fn tile<const R: usize, const STEP: usize>(
             x = x.add(4);
             w = w.wrapping_add(4 * STEP);
         }
-        for _ in 0..depth % 4 {
+        for _ in 4 * fours..depth {
             input!(0);
             x = x.add(1);
             w = w.wrapping_add(STEP);
