@@ -132,6 +132,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     qkv_shape_probe()?;
     blocked_attention_probe()?;
     qkv_layout_probe()?;
+    #[cfg(target_arch = "x86_64")]
     gelu_simd_probe();
     qkv_layout_signtest()?;
     Ok(())
@@ -300,6 +301,7 @@ fn qkv_layout_probe() -> candle_core::Result<()> {
 /// in the range reduction lower to libm CALLS, and a call cannot vectorise. The
 /// AVX2 build turns both into single instructions (`vroundps`, `vmaxps`/
 /// `vminps`) and widens the Horner chains to 8 lanes with FMA.
+#[cfg(target_arch = "x86_64")]
 fn gelu_simd_probe() {
     let n = 1024 * 3072;
     let src: Vec<f32> = (0..n).map(|i| ((i % 977) as f32 - 488.0) / 61.0).collect();
