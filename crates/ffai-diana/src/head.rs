@@ -234,24 +234,52 @@ impl Head {
         anchors: &AnchorGrid,
         max_det: usize,
     ) -> Result<Vec<DecodedBox>> {
-        self.decode_parts(&[(boxes, scores)], anchors, max_det)
+        self.decode_classes(boxes, scores, anchors, max_det, &[])
     }
 
-    /// [`Self::decode`] of the per-level outputs of [`Self::forward`] as they
-    /// are, without [`Self::concat_levels`]: same rows, same order.
+    /// [`Self::decode`] for the wanted `classes` alone; an empty list means
+    /// every class, and ids the model does not have are ignored.
+    ///
+    /// The restriction comes BEFORE both top-k stages, so `max_det` counts
+    /// wanted detections only. Filtering the finished list instead lets the
+    /// other classes use up the places: in a crowd of people, a caller who
+    /// asked for dogs got none although the model had scored them.
+    /// Ultralytics selects first and filters afterwards, so with a class
+    /// filter this can return more than the reference does. Without one
+    /// nothing differs.
+    pub fn decode_classes(
+        &self,
+        boxes: &Tensor,
+        scores: &Tensor,
+        anchors: &AnchorGrid,
+        max_det: usize,
+        classes: &[u32],
+    ) -> Result<Vec<DecodedBox>> {
+        self.decode_parts(&[(boxes, scores)], anchors, max_det, classes)
+    }
+
+    /// [`Self::decode_classes`] of the per-level outputs of [`Self::forward`]
+    /// as they are, without [`Self::concat_levels`]: same rows, same order.
     pub fn decode_levels(
         &self,
         per_level: &[(Tensor, Tensor)],
         anchors: &AnchorGrid,
         max_det: usize,
+        classes: &[u32],
     ) -> Result<Vec<DecodedBox>> {
         let parts: Vec<(&Tensor, &Tensor)> = per_level.iter().map(|(b, s)| (b, s)).collect();
-        self.decode_parts(&parts, anchors, max_det)
+        self.decode_parts(&parts, anchors, max_det, classes)
     }
 
     /// The decode over `(boxes, scores)` parts that follow each other in
     /// anchor order; each holds `4` and `nc` rows of its own anchors.
-    fn decode_parts(&self, parts: &[(&Tensor, &Tensor)], anchors: &AnchorGrid, max_det: usize) -> Result<Vec<DecodedBox>> {
+    fn decode_parts(
+        &self,
+        parts: &[(&Tensor, &Tensor)],
+        anchors: &AnchorGrid,
+        max_det: usize,
+        classes: &[u32],
+    ) -> Result<Vec<DecodedBox>> {
         let nc = self.nc;
         // Borrow the head's outputs IN PLACE. `flatten_all().to_vec1()` copied
         // `(4 + nc) * A` floats — half a megabyte per image at the n tier —
@@ -268,6 +296,27 @@ impl Head {
             views.push(Part { first: a, a: here, b: &b[..4 * here], s: &s[..nc * here] });
             a += here;
         }
+
+        // With a class filter, the selection below runs on the wanted rows
+        // alone, as if the model had no other classes. `wanted` maps a row
+        // back to its class id.
+        let wanted: Vec<usize> = if classes.is_empty() {
+            Vec::new()
+        } else {
+            (0..nc).filter(|&c| classes.contains(&(c as u32))).collect()
+        };
+        let rows: Vec<Vec<f32>>;
+        let nc = if classes.is_empty() {
+            nc
+        } else if wanted.is_empty() {
+            return Ok(Vec::new());
+        } else {
+            rows = views.iter().map(|p| wanted.iter().flat_map(|&c| &p.s[c * p.a..(c + 1) * p.a]).copied().collect()).collect();
+            for (p, s) in views.iter_mut().zip(&rows) {
+                p.s = s;
+            }
+            wanted.len()
+        };
 
         // RAW LOGITS. The sigmoid is deferred to the survivors.
         //
@@ -354,7 +403,7 @@ impl Head {
                     y0: (ay - t) * stride,
                     x1: (ax + r) * stride,
                     y1: (ay + btm) * stride,
-                    class_id: c as u32,
+                    class_id: wanted.get(c).copied().unwrap_or(c) as u32,
                     confidence: score,
                 }
             })
@@ -556,6 +605,7 @@ unsafe fn raise_maxima_avx2(rows: &[f32], maxes: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use candle_core::Device;
 
     /// The levels as they are and the levels joined: the same rows in the same
     /// order, with scores coarse enough to tie at every cut.
@@ -575,8 +625,8 @@ mod tests {
         for sizes in [[(8usize, 12usize), (4, 6), (2, 3)], [(1, 1), (1, 1), (1, 1)], [(20, 20), (10, 10), (5, 5)]] {
             let mut levels = Vec::new();
             for (h, w) in sizes {
-                let b = Tensor::from_vec(draw(4 * h * w, 40.0), (1, 4, h, w), &candle_core::Device::Cpu).unwrap();
-                let c = Tensor::from_vec(draw(nc * h * w, 24.0), (1, nc, h, w), &candle_core::Device::Cpu).unwrap();
+                let b = Tensor::from_vec(draw(4 * h * w, 40.0), (1, 4, h, w), &Device::Cpu).unwrap();
+                let c = Tensor::from_vec(draw(nc * h * w, 24.0), (1, nc, h, w), &Device::Cpu).unwrap();
                 levels.push((b, c));
             }
             let grid = head.anchors(&levels).unwrap();
@@ -584,7 +634,12 @@ mod tests {
             for k in [1usize, 2, 10, 100, 300, 1000] {
                 let want = head.decode(&b, &c, &grid, k).unwrap();
                 assert!(!want.is_empty());
-                assert_eq!(head.decode_levels(&levels, &grid, k).unwrap(), want, "{sizes:?} k={k}");
+                assert_eq!(head.decode_levels(&levels, &grid, k, &[]).unwrap(), want, "{sizes:?} k={k}");
+                for classes in [&[3u32][..], &[6, 1, 1], &[0, 1, 2, 3, 4, 5, 6], &[2, 99], &[99]] {
+                    let want = head.decode_classes(&b, &c, &grid, k, classes).unwrap();
+                    let got = head.decode_levels(&levels, &grid, k, classes).unwrap();
+                    assert_eq!(got, want, "{sizes:?} k={k} classes {classes:?}");
+                }
             }
         }
     }
@@ -624,5 +679,66 @@ mod tests {
                 assert_eq!(bits(&portable), bits(&want), "portable a={a} nc={nc}");
             }
         }
+    }
+
+    const A: usize = 40;
+    const NC: usize = 5;
+
+    fn head() -> Head {
+        Head { boxes: Vec::new(), scores: Vec::new(), nc: NC, strides: Vec::new() }
+    }
+
+    fn grid() -> AnchorGrid {
+        AnchorGrid { levels: [(5, 8, 8.0), (0, 0, 16.0), (0, 0, 32.0)] }
+    }
+
+    /// Distinct logits, so that no selection hangs on a tie. Class 0 is above
+    /// all the others at every anchor, like a crowd of one kind of object.
+    fn logits() -> Vec<f32> {
+        (0..NC * A)
+            .map(|i| {
+                let v = ((i * 73) % (NC * A)) as f32 / 100.0 - 3.0;
+                if i < A { v + 10.0 } else { v }
+            })
+            .collect()
+    }
+
+    fn run(s: Vec<f32>, k: usize, classes: &[u32]) -> Vec<DecodedBox> {
+        let b: Vec<f32> = (0..4 * A).map(|i| i as f32 * 0.25).collect();
+        let b = Tensor::from_vec(b, (1, 4, A), &Device::Cpu).unwrap();
+        let s = Tensor::from_vec(s, (1, NC, A), &Device::Cpu).unwrap();
+        head().decode_classes(&b, &s, &grid(), k, classes).unwrap()
+    }
+
+    #[test]
+    fn the_limit_counts_wanted_classes_only() {
+        // Class 0 takes all ten places when nothing is filtered ...
+        assert!(run(logits(), 10, &[]).iter().all(|d| d.class_id == 0));
+        // ... and must not take any from a caller who asked for class 3.
+        let got = run(logits(), 10, &[3]);
+        assert_eq!(got.len(), 10);
+        assert!(got.iter().all(|d| d.class_id == 3));
+    }
+
+    #[test]
+    fn a_filter_selects_as_if_the_model_had_no_other_classes() {
+        for classes in [&[3u32][..], &[1, 4], &[4, 2, 2], &[0, 1, 2, 3, 4], &[3, 99]] {
+            for k in [1, 7, 39, 40, 300] {
+                let mut only = logits();
+                for (c, row) in only.chunks_exact_mut(A).enumerate() {
+                    if !classes.contains(&(c as u32)) {
+                        row.fill(f32::NEG_INFINITY);
+                    }
+                }
+                let mut want = run(only, k, &[]);
+                want.retain(|d| classes.contains(&d.class_id));
+                assert_eq!(run(logits(), k, classes), want, "classes {classes:?}, limit {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_unknown_classes_select_nothing() {
+        assert!(run(logits(), 10, &[99]).is_empty());
     }
 }

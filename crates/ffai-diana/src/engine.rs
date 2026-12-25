@@ -321,7 +321,6 @@ impl Yolo26 {
         let mut detections: Vec<Detection> = out
             .into_iter()
             .filter(|d| d.confidence >= opts.confidence)
-            .filter(|d| opts.classes.is_empty() || opts.classes.contains(&d.class_id))
             .map(|d| {
                 let (x0, y0) = lb.invert(d.x0, d.y0);
                 let (x1, y1) = lb.invert(d.x1, d.y1);
@@ -401,5 +400,7 @@ fn forward(m: &Model, input: &Tensor, opts: &DetectOptions) -> Result<Vec<crate:
     } else {
         opts.max_detections.min(m.cfg.max_det).max(1)
     };
-    timed(|p| &p.decode, || m.head.decode_levels(&per_level, &anchors, k).map_err(candle_err))
+    // The class filter goes in here, not over the result: `k` is the number of
+    // detections the caller gets, so it must not count classes they left out.
+    timed(|p| &p.decode, || m.head.decode_levels(&per_level, &anchors, k, &opts.classes).map_err(candle_err))
 }
