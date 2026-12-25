@@ -104,17 +104,33 @@ pub const FORBIDDEN: f32 = f32::INFINITY;
 ///
 /// With `k` pairs in a matching and `c` the largest ordinary cost in size, one
 /// pair less that may not match changes the others by `(2 k - 1) c` at most.
-fn forbidden_price(cost: &CostMat) -> f64 {
-    // Sizes compare like their bits, and an integer maximum vectorizes.
-    let bound = f32::INFINITY.to_bits();
-    let largest = cost.d.iter().fold(0, |most: u32, c| {
-        let size = c.abs().to_bits();
-        most.max(if size < bound { size } else { 0 })
-    });
-    if largest == 0 {
+fn forbidden_price(cost: &CostMat, largest: f32) -> f64 {
+    if largest == 0.0 {
         return 1.0;
     }
-    2.0 * cost.n.min(cost.m) as f64 * f64::from(f32::from_bits(largest))
+    2.0 * cost.n.min(cost.m) as f64 * f64::from(largest)
+}
+
+/// The largest ordinary cost in size, and whether a cost is minus infinity.
+fn survey(costs: &[f32]) -> (f32, bool) {
+    // In lanes, as a float maximum vectorizes only when it is written so.
+    const LANES: usize = 4;
+    let (mut most, mut least) = ([0.0f32; LANES], [0.0f32; LANES]);
+    let mut take = |i: usize, c: f32| {
+        let size = if c.abs() < f32::INFINITY { c.abs() } else { 0.0 };
+        most[i] = if size > most[i] { size } else { most[i] };
+        least[i] = if c < least[i] { c } else { least[i] };
+    };
+    let (blocks, rest) = costs.as_chunks::<LANES>();
+    for block in blocks {
+        for (i, &c) in block.iter().enumerate() {
+            take(i, c);
+        }
+    }
+    for &c in rest {
+        take(0, c);
+    }
+    (most.into_iter().fold(0.0, f32::max), least.contains(&f32::NEG_INFINITY))
 }
 
 /// [`forbid_cross_class`] on the flat form.
@@ -300,10 +316,21 @@ fn solve(rank_cost: &CostMat, gate_at: impl Fn(usize, usize) -> f32, max_cost: f
     // swapping the indices, swap the pairs back.
     let swapped = rows > cols;
     let (n, m) = if swapped { (cols, rows) } else { (rows, cols) };
+    let (largest, below_all) = survey(&rank_cost.d);
+    if below_all {
+        // Minus infinity forbids like the other one, but a minimum keeps it.
+        let d = rank_cost.d.iter().map(|&c| if c == f32::NEG_INFINITY { FORBIDDEN } else { c }).collect();
+        return solve(&CostMat { d, ..*rank_cost }, gate_at, max_cost);
+    }
     // Every cost the search sees is a finite number. With `n <= m` a row then
-    // always reaches a free column.
-    let forbidden = forbidden_price(rank_cost);
-    let price = |c: f32| if c.is_finite() { f64::from(c) } else { forbidden };
+    // always reaches a free column. The price is above every ordinary cost, so
+    // the smaller of the two is the cost of an ordinary pair and the price of
+    // a forbidden one; a NaN is not smaller.
+    let forbidden = forbidden_price(rank_cost, largest);
+    let price = |c: f32| {
+        let c = f64::from(c);
+        if c < forbidden { c } else { forbidden }
+    };
     let rank = |i: usize, j: usize| price(if swapped { rank_cost.at(j, i) } else { rank_cost.at(i, j) });
     const INF: f64 = f64::INFINITY;
 
@@ -614,7 +641,7 @@ mod tests {
             let cost = CostMat { n, m, d };
             for max_cost in [0.8, f32::INFINITY] {
                 let at = |i: usize, j: usize| cost.at(i, j);
-                let want = solve_in_one_loop(n, m, forbidden_price(&cost), at, at, max_cost);
+                let want = solve_in_one_loop(n, m, forbidden_price(&cost, survey(&cost.d).0), at, at, max_cost);
                 assert_eq!(solve(&cost, at, max_cost), want, "{cost:?}");
             }
         }
