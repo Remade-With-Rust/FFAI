@@ -977,8 +977,8 @@ pub fn conv1d_depthwise_flat(
 /// over every input channel and tap, then stored: row `q` at `dst + q * bt`.
 ///
 /// Three vectors are the widest that fit: 12 sums, 3 inputs and a weight are
-/// the 16 registers there are. With a fourth vector (21 values) half of the
-/// loop's instructions moved sums to the stack and back.
+/// the 16 registers there are. With a fourth vector (21 values) 22 of the 50
+/// instructions of the loop only moved values, seven of them to the stack.
 ///
 /// # Safety
 /// The CPU has AVX2 and FMA. For each of `c_in` rows, every `len` from `x`, the
