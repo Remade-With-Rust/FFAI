@@ -1490,8 +1490,13 @@ impl TextTower {
     /// # Errors
     /// Propagates candle's tensor errors.
     pub fn forward(&mut self, embeds: &Tensor, index_pos: usize) -> CandleResult<Tensor> {
-        let (b, seq, _) = embeds.dims3()?;
+        let (b, seq, width) = embeds.dims3()?;
         let c = self.cfg;
+        // Here for all paths: the kernels of [`TextTower::step`] take rows of the
+        // tower's width for granted, and panic on any other.
+        if width != c.hidden {
+            candle_core::bail!("embeddings {width} wide for a tower of {}", c.hidden);
+        }
         // A profiled run keeps to the path that times its operations.
         if (b, seq) == (1, 1) && self.own_attention && !prof::on() {
             let logits = crate::mm::with_floats(&embeds.contiguous()?, |x| self.step(x, index_pos))??;
@@ -2574,6 +2579,16 @@ mod tests {
             let ids: Vec<u32> = (0..len).collect();
             let x = ours.embed(&Tensor::new(&ids[..], &Device::Cpu).expect("ids")).expect("embed");
             assert!(ours.forward(&x, 0).is_err(), "3 heads over 2, {len} positions");
+        }
+    }
+
+    /// One position takes the path on slices, more than one the path on blocks.
+    #[test]
+    fn embeddings_of_another_width_are_an_error() {
+        let [mut ours, _] = both_ways(tiny::WIDE);
+        for len in [1, 3] {
+            let x = Tensor::zeros((1, len, 100), DType::F32, &Device::Cpu).expect("x");
+            assert!(ours.forward(&x, 0).is_err(), "{len} positions, 100 wide");
         }
     }
 
