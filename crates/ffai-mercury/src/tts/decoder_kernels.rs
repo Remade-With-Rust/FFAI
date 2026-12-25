@@ -1916,8 +1916,8 @@ mod tests {
                 .map(|i| ((i * by) % 1009) as f32 / 504.5 - 1.0)
                 .collect()
         };
-        let c_in = 3;
-        for (k, pad, dilation) in [(1, 0, 1), (3, 1, 1), (3, 5, 5), (7, 3, 1)] {
+        let c_in = 3usize;
+        for (k, pad, dilation) in [(1usize, 0usize, 1usize), (3, 1, 1), (3, 5, 5), (7, 3, 1)] {
             let wp = noise(c_in * k * 4, 389);
             for wide in 0..=73 {
                 let len = wide + dilation * (k - 1);
