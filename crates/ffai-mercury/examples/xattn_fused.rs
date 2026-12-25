@@ -20,6 +20,8 @@
 //! cargo run --release -p ffai-mercury --example xattn_fused
 //! ```
 
+#![cfg_attr(not(target_arch = "x86_64"), allow(dead_code, unused_imports))]
+
 use std::time::Instant;
 
 use ffai_core::candle::{Device, Tensor};
@@ -162,6 +164,7 @@ unsafe fn xattn_head(
     _mm256_storeu_ps(op.add(56), a7);
 }
 
+#[cfg(target_arch = "x86_64")]
 fn fused(q: &[f32], kt: &[f32], v: &[f32], out: &mut [f32], heads: usize, keys: usize) {
     let mut scratch = vec![0f32; keys];
     for h in 0..heads {
@@ -184,6 +187,12 @@ fn t(mut f: impl FnMut()) -> f64 {
     s.elapsed().as_secs_f64() * 1e3
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+fn main() {
+    println!("this one compares AVX2 kernels, which exist on x86-64 alone");
+}
+
+#[cfg(target_arch = "x86_64")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
         println!("no AVX2/FMA");

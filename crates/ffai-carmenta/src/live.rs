@@ -303,31 +303,31 @@ fn decimated_gray(img: &ImageBuffer) -> Result<Vec<f32>> {
     crate::image::checked_pixels(img)?;
     let (w, h) = (img.width as usize, img.height as usize);
     let bpp = img.format.bytes_per_pixel();
-    let (ws, hs) = (w.div_ceil(2), h.div_ceil(2));
     // Every second row, and in it the first pixel of every pair (an odd width
-    // ends on a pair of one). The format is asked once per frame and a pair's
-    // length once per pair, not both of them for every sample. A row is appended
-    // whole: a buffer cleared first would cost more than the loop saves.
-    let mut out = Vec::with_capacity(ws * hs);
-    let rows = img.data[..w * h * bpp].chunks(2 * w * bpp);
-    match img.format {
-        ffai_core::types::PixelFormat::Gray8 => {
-            for row in rows {
-                out.extend(row[..w].chunks(2).map(|pair| f32::from(pair[0])));
-            }
-        }
-        ffai_core::types::PixelFormat::Rgb8 | ffai_core::types::PixelFormat::Rgba8 => {
-            for row in rows {
-                let whole = row[..w * bpp].chunks_exact(2 * bpp);
-                let rest = whole.remainder();
-                out.extend(whole.map(|p| crate::image::luma(p[0], p[1], p[2])));
-                if let [r, g, b, ..] = rest {
-                    out.push(crate::image::luma(*r, *g, *b));
-                }
-            }
+    // ends on a pair of one). A row is appended whole: a buffer cleared first
+    // would cost more than the loop saves.
+    let mut out = Vec::with_capacity(w.div_ceil(2) * h.div_ceil(2));
+    for row in img.data[..w * h * bpp].chunks(2 * w * bpp) {
+        let row = &row[..w * bpp];
+        match img.format {
+            ffai_core::types::PixelFormat::Gray8 => gray_pairs::<2>(row, |p| f32::from(p[0]), &mut out),
+            ffai_core::types::PixelFormat::Rgb8 => gray_pairs::<6>(row, |p| crate::image::luma(p[0], p[1], p[2]), &mut out),
+            ffai_core::types::PixelFormat::Rgba8 => gray_pairs::<8>(row, |p| crate::image::luma(p[0], p[1], p[2]), &mut out),
         }
     }
     Ok(out)
+}
+
+/// The grey of the first pixel of every pair of a row, `PAIR` bytes to a pair.
+/// The size is a constant, so a pair is read without a length check.
+fn gray_pairs<const PAIR: usize>(row: &[u8], gray: impl Fn(&[u8; PAIR]) -> f32, out: &mut Vec<f32>) {
+    let (pairs, rest) = row.as_chunks::<PAIR>();
+    out.extend(pairs.iter().map(&gray));
+    if !rest.is_empty() {
+        let mut last = [0; PAIR];
+        last[..rest.len()].copy_from_slice(rest);
+        out.push(gray(&last));
+    }
 }
 
 /// Copy a horizontal band of rows out of a frame (any pixel format).

@@ -25,6 +25,8 @@
 //! cargo run --release -p ffai-mercury --example vocab_int8
 //! ```
 
+#![cfg_attr(not(target_arch = "x86_64"), allow(dead_code, unused_imports))]
+
 use std::time::Instant;
 
 use ffai_core::candle::{DType, Device, Tensor};
@@ -76,6 +78,7 @@ impl Int8Vocab {
         self.vocab * D + self.vocab * 4 + self.vocab * 4
     }
 
+    #[cfg(target_arch = "x86_64")]
     fn forward(&self, x: &[f32], out: &mut [f32]) {
         // 7-bit activations, offset into u8 so `maddubs` can take them.
         let amax = x.iter().fold(0f32, |m, &v| m.max(v.abs()));
@@ -146,6 +149,12 @@ fn t(mut f: impl FnMut()) -> f64 {
     s.elapsed().as_secs_f64() * 1e3
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+fn main() {
+    println!("this one measures AVX2 kernels, which exist on x86-64 alone");
+}
+
+#[cfg(target_arch = "x86_64")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !is_x86_feature_detected!("avx2") {
         println!("no AVX2");

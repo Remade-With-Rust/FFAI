@@ -1019,6 +1019,22 @@ unsafe fn conv_strip_avx2<const G: usize>(
                     for (a, &s) in sums.iter_mut().zip(&src) {
                         *a = _mm256_fmadd_ps(wq, s, *a);
                     }
+                    // Twelve sums, three sources and one weight fill the sixteen
+                    // registers. Left to itself the compiler loads the next
+                    // weight before this one is finished, needs a seventeenth,
+                    // and moves sums about and through the stack: 33
+                    // instructions a tap for these 23. The empty statement holds
+                    // no instruction. It asks for the row's sums in registers,
+                    // which finishes the row first.
+                    if G == 3 {
+                        std::arch::asm!(
+                            "/* {0} {1} {2} */",
+                            inout(ymm_reg) sums[0],
+                            inout(ymm_reg) sums[1],
+                            inout(ymm_reg) sums[2],
+                            options(nomem, nostack, preserves_flags)
+                        );
+                    }
                 }
                 w = w.add(4);
             }

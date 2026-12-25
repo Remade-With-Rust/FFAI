@@ -18,6 +18,8 @@
 //! cargo run --release -p ffai-mercury --example flash_probe
 //! ```
 
+#![cfg_attr(not(target_arch = "x86_64"), allow(dead_code, unused_imports))]
+
 use std::time::Instant;
 
 use ffai_core::candle::{Device, Tensor};
@@ -344,6 +346,7 @@ fn flash_head(q: &[f32], kt: &[f32], v: &[f32], out: &mut [f32], seq: usize, sca
 }
 
 /// `kt` is (heads, HD, seq) — head-dim major.
+#[cfg(target_arch = "x86_64")]
 fn flash_attention(q: &[f32], kt: &[f32], v: &[f32], out: &mut [f32], heads: usize, seq: usize) {
     let scale = 1.0 / (HD as f32).sqrt();
     let per_head = seq * HD;
@@ -365,6 +368,12 @@ fn best<T>(n: usize, mut f: impl FnMut() -> T) -> f64 {
     b
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+fn main() {
+    println!("this one measures AVX2 kernels, which exist on x86-64 alone");
+}
+
+#[cfg(target_arch = "x86_64")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
         println!("AVX2/FMA not available — kernel not applicable on this machine");

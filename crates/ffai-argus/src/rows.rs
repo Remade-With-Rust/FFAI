@@ -440,7 +440,7 @@ mod tests {
 
     #[test]
     fn softmax_rows_match_the_scalar_ones() {
-        if !crate::kern::have_fma() {
+        if cfg!(target_arch = "x86_64") && !crate::kern::have_fma() {
             return;
         }
         for n in (1..70).chain([255, 1024, 1143]) {
@@ -450,8 +450,8 @@ mod tests {
             // Past the row, a score that would be the largest.
             let mut got = x;
             got.resize(n.next_multiple_of(8), 1e3);
-            // SAFETY: AVX2 and FMA were asked for above.
-            #[allow(unsafe_code)]
+            // SAFETY: AVX2 and FMA were asked for above. Elsewhere it is a safe function.
+            #[allow(unsafe_code, unused_unsafe)]
             let sum = unsafe { Exp::new().softmax_row(&mut got, n) };
             assert!(got[n..].iter().all(|&x| x == 0.0), "{n}: zeros after the row");
             // As the caller uses them: divided by the row's sum.
@@ -464,6 +464,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn rms_rows_match_the_scalar_ones() {
         if !crate::kern::have_fma() {
