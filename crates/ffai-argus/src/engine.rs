@@ -867,6 +867,7 @@ impl Turn {
 
     /// The whole turn for `segs`.
     fn slots(&self, tokenizer: &tokenizers::Tokenizer, segs: &[Seg<'_>]) -> Result<Vec<Slot>> {
+        // Enough for a 17-tile still and a question, in 1 KB.
         let mut slots: Vec<Slot> = Vec::with_capacity(128);
         // Text not yet tokenized. `open` is set until something follows the
         // opening, because what follows decides how the opening is tokenized.
@@ -928,7 +929,7 @@ fn assemble(
     }
     // Each text row straight from the table into the prompt.
     if let Some(table) = dec.embedding_table() {
-        return Ok((positions, merge_blocks(TextRows::Table(table), blocks, &slots)?));
+        return Ok((positions, merge_blocks(TextRows::Table(table), blocks, &slots, (n_text, n_image))?));
     }
     // candle's tower keeps its table private, so it embeds the text positions
     // into a tensor of their own first.
@@ -941,7 +942,7 @@ fn assemble(
         .collect();
     let id_tensor = Tensor::from_vec(text_ids, (1, n_text), &m.device)?;
     let text_embeds = dec.embed(&id_tensor)?;
-    Ok((positions, merge_blocks(TextRows::Embedded(&text_embeds), blocks, &slots)?))
+    Ok((positions, merge_blocks(TextRows::Embedded(&text_embeds), blocks, &slots, (n_text, n_image))?))
 }
 
 impl SmolVlm {
