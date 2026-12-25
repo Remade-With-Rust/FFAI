@@ -98,10 +98,166 @@ fn batch_norm_1d(size: usize, vb: VarBuilder) -> Result<BatchNorm> {
     .map_err(|e| model_err("batch_norm", e))
 }
 
+/// `conv.forward(x)` for the convolutions this network is made of (batch 1,
+/// stride 1, one group), as one matrix product over channel-major rows.
+///
+/// candle gathers every window into a `(time, channels * kernel)` matrix one
+/// element at a time, then copies the `(time, out)` product back to
+/// channel-major. Written as `W . X` with `X` the `(channels * kernel, time)`
+/// matrix, neither pass exists: each row of `X` is a channel shifted by its
+/// tap, a slice copy, and with a kernel of one `X` is the input itself. Every
+/// output element is the same products summed in the same order.
+///
+/// Anything else, and inputs of a few frames (where the matrix product takes
+/// other paths), goes to candle.
+fn conv1d_rows(conv: &Conv1d, x: &Tensor) -> CandleResult<Tensor> {
+    /// Below this many frames the shapes reach the product's small-size paths,
+    /// whose order of summation depends on the orientation.
+    const MIN_FRAMES: usize = 8;
+    let cfg = conv.config();
+    let w = conv.weight();
+    let (c_out, c_in, k) = w.dims3()?;
+    let (batch, channels, t) = x.dims3()?;
+    let span = cfg.dilation * (k - 1);
+    if batch != 1
+        || cfg.stride != 1
+        || cfg.groups != 1
+        || channels != c_in
+        || t < MIN_FRAMES
+        || t + 2 * cfg.padding < span + MIN_FRAMES
+        || x.dtype() != DType::F32
+        || !x.is_contiguous()
+        || !matches!(x.device(), Device::Cpu)
+    {
+        return conv.forward(x);
+    }
+    let t_out = t + 2 * cfg.padding - span;
+    let col = if k == 1 && cfg.padding == 0 {
+        x.reshape((c_in, t))?
+    } else {
+        let rows = crate::buf::with_f32(x, |xv| {
+            crate::buf::filled_f32(c_in * k * t_out, |col| {
+                im2col_rows(xv, (c_in, t), k, cfg.dilation, cfg.padding, col);
+            })
+        })?;
+        Tensor::from_vec(rows, (c_in * k, t_out), x.device())?
+    };
+    let y = w.reshape((c_out, c_in * k))?.matmul(&col)?;
+    let y = match conv.bias() {
+        Some(b) => y.broadcast_add(&b.reshape((c_out, 1))?)?,
+        None => y,
+    };
+    y.reshape((1, c_out, t_out))
+}
+
+/// Row `c * k + j` of `col` is channel `c` read at `time + j * dilation -
+/// padding`, zero outside the signal. Writes every element of `col`.
+fn im2col_rows(
+    x: &[f32],
+    (c_in, t): (usize, usize),
+    k: usize,
+    dilation: usize,
+    padding: usize,
+    col: &mut [f32],
+) {
+    let t_out = col.len() / (c_in * k);
+    for (r, row) in col.chunks_exact_mut(t_out).enumerate() {
+        let (c, j) = (r / k, r % k);
+        let src = &x[c * t..(c + 1) * t];
+        let tap = j * dilation;
+        // Output times whose tap falls inside `0..t`.
+        let lo = padding.saturating_sub(tap).min(t_out);
+        let hi = (t + padding).saturating_sub(tap).min(t_out).max(lo);
+        row[..lo].fill(0.0);
+        if hi > lo {
+            row[lo..hi].copy_from_slice(&src[lo + tap - padding..hi + tap - padding]);
+        }
+        row[hi..].fill(0.0);
+    }
+}
+
 /// Conv1d → `ReLU` → `BatchNorm`. The unit the whole network is built from.
 struct TdnnBlock {
     conv: Conv1d,
     norm: BatchNorm,
+    /// The numbers of `norm`, for [`relu_norm_rows`].
+    channels: Vec<ChannelNorm>,
+}
+
+/// One channel of a `BatchNorm` in evaluation: `(x - mean) / std * weight + bias`.
+#[derive(Clone, Copy)]
+struct ChannelNorm {
+    mean: f32,
+    /// `sqrt(var + eps)`.
+    std: f32,
+    weight: f32,
+    bias: f32,
+}
+
+impl ChannelNorm {
+    fn of(norm: &BatchNorm) -> CandleResult<Vec<Self>> {
+        let Some((weight, bias)) = norm.weight_and_bias() else {
+            ffai_core::candle::bail!("the network's batch norms are affine")
+        };
+        let mean = norm.running_mean().to_vec1::<f32>()?;
+        let std = (norm.running_var() + norm.eps())?
+            .sqrt()?
+            .to_vec1::<f32>()?;
+        let (weight, bias) = (weight.to_vec1::<f32>()?, bias.to_vec1::<f32>()?);
+        let scale = weight.into_iter().zip(bias);
+        Ok(mean
+            .into_iter()
+            .zip(std)
+            .zip(scale)
+            .map(|((mean, std), (weight, bias))| Self {
+                mean,
+                std,
+                weight,
+                bias,
+            })
+            .collect())
+    }
+}
+
+/// `ReLU`, then batch norm, over rows of one channel each, in one pass.
+///
+/// The framework makes five: the `ReLU` and one broadcast per step of the
+/// formula, each into a new tensor. The steps here are the same four rounded
+/// operations per element, in that order.
+fn relu_norm_rows(x: &[f32], channels: &[ChannelNorm], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the one feature the function asks for, probed above.
+        #[allow(unsafe_code)]
+        unsafe {
+            relu_norm_rows_avx2(x, channels, out);
+        }
+        return;
+    }
+    relu_norm_span(x, channels, out);
+}
+
+/// [`relu_norm_span`] in eight lanes: the same operations, the same bits.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn relu_norm_rows_avx2(x: &[f32], channels: &[ChannelNorm], out: &mut [f32]) {
+    relu_norm_span(x, channels, out);
+}
+
+/// The body for every architecture, laid out by the compiler in the lanes the
+/// caller's features give (four with NEON, wasm SIMD or SSE2).
+#[inline(always)]
+fn relu_norm_span(x: &[f32], channels: &[ChannelNorm], out: &mut [f32]) {
+    let t = x.len() / channels.len().max(1);
+    if t == 0 {
+        return;
+    }
+    let rows = x.chunks_exact(t).zip(out.chunks_exact_mut(t));
+    for ((x, out), n) in rows.zip(channels) {
+        for (o, &v) in out.iter_mut().zip(x) {
+            *o = (v.max(0.0) - n.mean) / n.std * n.weight + n.bias;
+        }
+    }
 }
 
 impl TdnnBlock {
@@ -129,14 +285,34 @@ impl TdnnBlock {
             vb.pp("conv").pp("conv"),
         )
         .map_err(|e| model_err("tdnn conv", e))?;
+        let norm = batch_norm_1d(out_ch, vb.pp("norm").pp("norm"))?;
+        let channels = ChannelNorm::of(&norm).map_err(|e| model_err("batch_norm", e))?;
         Ok(Self {
             conv,
-            norm: batch_norm_1d(out_ch, vb.pp("norm").pp("norm"))?,
+            norm,
+            channels,
         })
     }
 
     fn forward(&self, x: &Tensor) -> CandleResult<Tensor> {
-        self.norm.forward_t(&self.conv.forward(x)?.relu()?, false)
+        self.finish(&conv1d_rows(&self.conv, x)?)
+    }
+
+    /// `ReLU` and `BatchNorm`, for a caller that ran the convolution itself.
+    fn finish(&self, y: &Tensor) -> CandleResult<Tensor> {
+        let (batch, channels, _) = y.dims3()?;
+        if batch != 1
+            || channels != self.channels.len()
+            || y.dtype() != DType::F32
+            || !y.is_contiguous()
+            || !matches!(y.device(), Device::Cpu)
+        {
+            return self.norm.forward_t(&y.relu()?, false);
+        }
+        let out = crate::buf::with_f32(y, |x| {
+            crate::buf::filled_f32(x.len(), |out| relu_norm_rows(x, &self.channels, out))
+        })?;
+        Tensor::from_vec(out, y.shape(), y.device())
     }
 }
 
@@ -311,8 +487,53 @@ impl AttentiveStatsPooling {
         })
     }
 
+    /// The attention TDNN's convolution over `[x; mean; std]`, where the
+    /// statistics are the same in every frame.
+    ///
+    /// The kernel is one frame wide, so the product splits by input channel:
+    /// `W . [x; m; s] = Wx . x + Wms . [m; s]`, and the second term is one
+    /// vector for the whole utterance. Two thirds of the product, and the
+    /// `(3 * channels, frames)` tensor built to hold the repeats, go.
+    ///
+    /// Equal to [`Self::with_context_by_cat`] up to the order of summation.
+    fn with_context(&self, x: &Tensor, mean: &Tensor, std: &Tensor) -> CandleResult<Tensor> {
+        let conv = &self.tdnn.conv;
+        let (batch, c, t) = x.dims3()?;
+        let (c_out, c_in, k) = conv.weight().dims3()?;
+        if batch != 1 || k != 1 || c_in != 3 * c || conv.config().padding != 0 {
+            return self.with_context_by_cat(x, mean, std);
+        }
+        let w = conv.weight().reshape((c_out, c_in))?;
+        let stats = Tensor::cat(&[mean, std], 1)?.reshape((2 * c, 1))?;
+        let shared = w.narrow(1, c, 2 * c)?.matmul(&stats)?;
+        let shared = match conv.bias() {
+            Some(b) => (shared + b.reshape((c_out, 1))?)?,
+            None => shared,
+        };
+        w.narrow(1, 0, c)?
+            .matmul(&x.reshape((c, t))?)?
+            .broadcast_add(&shared)?
+            .reshape((1, c_out, t))
+    }
+
+    /// The plain form: repeat the statistics over time, concatenate, convolve.
+    /// Serves the shapes [`Self::with_context`] does not, and is its oracle.
+    fn with_context_by_cat(&self, x: &Tensor, mean: &Tensor, std: &Tensor) -> CandleResult<Tensor> {
+        let shape = x.dims3()?;
+        let ctx = Tensor::cat(&[x, &mean.expand(shape)?, &std.expand(shape)?], 1)?;
+        conv1d_rows(&self.tdnn.conv, &ctx)
+    }
+
     fn forward(&self, x: &Tensor) -> CandleResult<Tensor> {
-        let t = x.dim(2)?;
+        self.pool(x, Self::with_context)
+    }
+
+    /// The pooling, over whichever form of the context convolution is given.
+    fn pool(
+        &self,
+        x: &Tensor,
+        context: fn(&Self, &Tensor, &Tensor, &Tensor) -> CandleResult<Tensor>,
+    ) -> CandleResult<Tensor> {
         let eps = 1e-12f64;
 
         let mean = x.mean_keepdim(2)?;
@@ -320,13 +541,11 @@ impl AttentiveStatsPooling {
         let std = (var + eps)?.sqrt()?;
 
         // Global context: every frame sees the utterance-level statistics.
-        let mean_b = mean.expand((x.dim(0)?, x.dim(1)?, t))?;
-        let std_b = std.expand((x.dim(0)?, x.dim(1)?, t))?;
-        let ctx = Tensor::cat(&[x, &mean_b, &std_b], 1)?;
-
-        let attn = self
-            .conv
-            .forward(&ffai_core::fastops::tanh(&self.tdnn.forward(&ctx)?)?)?;
+        let ctx = context(self, x, &mean, &std)?;
+        let attn = conv1d_rows(
+            &self.conv,
+            &ffai_core::fastops::tanh(&self.tdnn.finish(&ctx)?)?,
+        )?;
         // Softmax over TIME, not channels: the weights answer "which frames
         // matter", and normalising the wrong axis produces a plausible tensor
         // with no meaning.
@@ -492,6 +711,159 @@ mod tests {
             let l_in = 100;
             let l_out = (l_in + 2 * pad - d * (k - 1) - 1) + 1;
             assert_eq!(l_out, l_in, "kernel {k} dilation {d} changed length");
+        }
+    }
+
+    /// `ReLU` and batch norm in one pass: the framework's bits, with every
+    /// constant of the norm at work, and with the plain loop.
+    #[test]
+    fn relu_norm_matches_the_five_ops() {
+        let dev = Device::Cpu;
+        for (c, t) in [(1usize, 1usize), (3, 7), (24, 8), (128, 151), (40, 33)] {
+            let random = |mean: f32, std: f32| Tensor::randn(mean, std, c, &dev).expect("random");
+            // `finish` does not read the convolution.
+            let unused = Tensor::zeros((c, 1, 1), DType::F32, &dev).expect("weight");
+            let var = random(0.0, 1.0).sqr().expect("variance");
+            let (weight, bias) = (random(1.0, 0.5), random(0.0, 1.0));
+            let norm =
+                BatchNorm::new(c, random(0.3, 0.4), var, weight, bias, 1e-5).expect("batch norm");
+            let block = TdnnBlock {
+                conv: Conv1d::new(unused, None, Conv1dConfig::default()),
+                channels: ChannelNorm::of(&norm).expect("constants"),
+                norm,
+            };
+            let y = Tensor::randn(0f32, 1.5, (1, c, t), &dev).expect("input");
+            let bits = |y: Tensor| -> Vec<u32> {
+                let y = y.flatten_all().and_then(|y| y.to_vec1::<f32>());
+                y.expect("values").into_iter().map(f32::to_bits).collect()
+            };
+            let got = bits(block.finish(&y).expect("one pass"));
+            let relu = y.relu().expect("relu");
+            let want = bits(block.norm.forward_t(&relu, false).expect("five ops"));
+            assert_eq!(got, want, "{c} channels, {t} frames");
+            let mut plain = vec![0f32; c * t];
+            let x: Vec<f32> = y.flatten_all().and_then(|y| y.to_vec1()).expect("values");
+            relu_norm_span(&x, &block.channels, &mut plain);
+            let plain: Vec<u32> = plain.into_iter().map(f32::to_bits).collect();
+            assert_eq!(plain, want);
+        }
+    }
+
+    #[test]
+    fn conv1d_rows_matches_candle() {
+        let dev = Device::Cpu;
+        // (in, out, kernel, dilation, padding, frames): the shapes of the real
+        // network, then no padding, an even kernel, and short inputs.
+        for (c_in, c_out, k, dil, pad, t) in [
+            (80usize, 256usize, 5usize, 1usize, 2usize, 151usize),
+            (128, 128, 3, 2, 2, 151),
+            (128, 128, 3, 3, 3, 150),
+            (128, 128, 3, 4, 4, 97),
+            (256, 256, 1, 1, 0, 151),
+            (1500, 128, 1, 1, 0, 150),
+            (128, 1500, 1, 1, 0, 150),
+            (16, 24, 3, 2, 0, 40),
+            (16, 24, 4, 1, 1, 40),
+            (16, 24, 3, 4, 4, 9),
+            (16, 24, 3, 1, 1, 3),
+        ] {
+            let x = Tensor::randn(0f32, 1.0, (1, c_in, t), &dev).expect("x");
+            let w = Tensor::randn(0f32, 0.1, (c_out, c_in, k), &dev).expect("w");
+            let b = Tensor::randn(0f32, 0.1, c_out, &dev).expect("b");
+            let cfg = Conv1dConfig {
+                padding: pad,
+                dilation: dil,
+                ..Default::default()
+            };
+            for bias in [Some(b), None] {
+                let conv = Conv1d::new(w.clone(), bias, cfg);
+                let want = conv.forward(&x).expect("candle");
+                let got = conv1d_rows(&conv, &x).expect("rows");
+                assert_eq!(got.dims(), want.dims());
+                let flat = |t: Tensor| -> Vec<f32> {
+                    t.flatten_all().expect("flat").to_vec1().expect("vec")
+                };
+                let (got, want) = (flat(got), flat(want));
+                // The same products in the same order are the same bits. Only
+                // outputs of 256 elements or fewer reach a path of the matrix
+                // product that depends on the orientation.
+                if c_out * t > 256 {
+                    let same = |(a, b): (&f32, &f32)| a.to_bits() == b.to_bits();
+                    assert!(
+                        got.iter().zip(&want).all(same),
+                        "{c_in} -> {c_out} k{k} d{dil} p{pad} t{t}: not the same bits"
+                    );
+                }
+                let worst = got
+                    .iter()
+                    .zip(&want)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f32, f32::max);
+                assert!(worst < 2e-5, "k{k} d{dil} p{pad} t{t}: off by {worst:e}");
+            }
+        }
+    }
+
+    /// The split product against the concatenated one it replaces, at the real
+    /// shape and on a short input.
+    #[test]
+    fn context_split_matches_the_concatenation() {
+        let dev = Device::Cpu;
+        let (c, att) = (3072usize, 128usize);
+        let map = VarMap::new();
+        let vb = VarBuilder::from_varmap(&map, DType::F32, &dev);
+        let asp = AttentiveStatsPooling::load(c, att, vb).expect("loads");
+        for t in [5usize, 151] {
+            let x = Tensor::randn(0f32, 1.0, (1, c, t), &dev).expect("x");
+            let mean = Tensor::randn(0f32, 0.5, (1, c, 1), &dev).expect("mean");
+            let std = Tensor::rand(0f32, 2.0, (1, c, 1), &dev).expect("std");
+            let flat =
+                |t: Tensor| -> Vec<f32> { t.flatten_all().expect("flat").to_vec1().expect("vec") };
+            let got = asp.with_context(&x, &mean, &std).expect("split");
+            let want = asp.with_context_by_cat(&x, &mean, &std).expect("cat");
+            assert_eq!(got.dims(), want.dims());
+            let (got, want) = (flat(got), flat(want));
+            let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let worst = got
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(
+                worst <= 2e-5 * scale,
+                "t {t}: off by {worst:e} of {scale:e}"
+            );
+        }
+    }
+
+    /// What the split does to the pooled vector, through the attention's norm,
+    /// tanh, second convolution, softmax and the weighted statistics. After the
+    /// pooling come only a batch norm and one product, both linear.
+    #[test]
+    fn pooling_is_the_same_vector_with_either_context() {
+        let dev = Device::Cpu;
+        let (c, att) = (3072usize, 128usize);
+        let vb = VarBuilder::from_varmap(&VarMap::new(), DType::F32, &dev);
+        let asp = AttentiveStatsPooling::load(c, att, vb).expect("loads");
+        for t in [9usize, 151] {
+            let x = Tensor::randn(0.2f32, 1.0, (1, c, t), &dev).expect("x");
+            let flat = |t: Tensor| -> Vec<f64> {
+                let v: Vec<f32> = t.flatten_all().expect("flat").to_vec1().expect("vec");
+                v.into_iter().map(f64::from).collect()
+            };
+            let got = flat(asp.forward(&x).expect("split"));
+            let want = flat(
+                asp.pool(&x, AttentiveStatsPooling::with_context_by_cat)
+                    .expect("cat"),
+            );
+            assert_eq!(got.len(), 2 * c);
+            let dot = |a: &[f64], b: &[f64]| -> f64 { a.iter().zip(b).map(|(a, b)| a * b).sum() };
+            let apart: Vec<f64> = got.iter().zip(&want).map(|(a, b)| a - b).collect();
+            let off = (dot(&apart, &apart) / dot(&want, &want)).sqrt();
+            assert!(off < 1e-5, "t {t}: {off:e} of the vector's length apart");
+            // The clustering compares embeddings by cosine distance.
+            let cos = dot(&got, &want) / (dot(&got, &got) * dot(&want, &want)).sqrt();
+            assert!(1.0 - cos < 1e-9, "t {t}: cosine {cos}");
         }
     }
 

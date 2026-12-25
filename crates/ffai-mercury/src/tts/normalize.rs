@@ -6,8 +6,12 @@
 //! extends this stage; the Harvard corpus contains no digits at all, so
 //! nothing here is corpus-tuned).
 
-/// Expand digit runs into words, leaving everything else untouched.
-/// `"route 66"` → `"route sixty six"`.
+/// Expand digit runs into words and write typographic apostrophes as the one the
+/// word tables are spelled with, leaving everything else untouched.
+/// `"route 66"` → `"route sixty six"`, `"don’t"` → `"don't"`.
+///
+/// In front of a digit the mark, in any spelling, is a space: there it is a foot,
+/// a minute, a thousands mark or a quote, and `5'10` is two numbers, not one word.
 #[must_use]
 pub fn normalize(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -54,11 +58,21 @@ pub fn normalize(text: &str) -> String {
                 }
                 out.pop();
             }
+        } else if is_apostrophe(c) {
+            let before_digit = chars.peek().is_some_and(char::is_ascii_digit);
+            out.push(if before_digit { ' ' } else { '\'' });
         } else {
             out.push(c);
         }
     }
     out
+}
+
+/// The plain apostrophe and the characters text arrives with in its place: the
+/// typographic apostrophe (also a closing quote), its opening partner and the
+/// modifier letter. As a quote around a word the mark is dropped by the tokenizer.
+const fn is_apostrophe(c: char) -> bool {
+    matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{02bc}')
 }
 
 // Every `n as usize` below is bounded by the `match` arm that guards it -
@@ -132,5 +146,26 @@ mod tests {
         assert_eq!(normalize("2026 items"), "two thousand twenty six items");
         assert_eq!(normalize("103"), "one hundred three");
         assert_eq!(normalize("no digits here."), "no digits here.");
+    }
+
+    #[test]
+    fn typographic_apostrophes_become_the_plain_one() {
+        assert_eq!(normalize("don\u{2019}t"), "don't");
+        assert_eq!(normalize("\u{2018}it\u{02bc}s\u{2019}"), "'it's'");
+    }
+
+    /// Feet and inches, minutes and seconds, thousands: the numbers on either
+    /// side of the mark stay apart. Behind a number the mark is an apostrophe.
+    #[test]
+    fn an_apostrophe_does_not_join_two_numbers() {
+        for mark in ['\'', '\u{2018}', '\u{2019}', '\u{02bc}'] {
+            let text = |s: &str| normalize(&s.replace('\'', &mark.to_string()));
+            assert_eq!(text("5'10\""), "five ten\"");
+            assert_eq!(text("26'46"), "twenty six forty six");
+            assert_eq!(text("10'000"), "ten zero");
+            assert_eq!(text("the '90s"), "the  ninetys");
+            assert_eq!(text("80's"), "eighty's");
+            assert_eq!(text("a 6' fence"), "a six' fence");
+        }
     }
 }

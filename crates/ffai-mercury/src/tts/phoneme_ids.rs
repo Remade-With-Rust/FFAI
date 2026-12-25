@@ -16,8 +16,21 @@ use std::path::Path;
 
 use ffai_core::error::{Error, Result};
 
+/// Codepoints below this are looked up by index: ASCII, Latin, the IPA block,
+/// the stress and length marks, the combining marks and Greek. That is all of
+/// espeak's IPA but a handful (`ᵻ`, the arrows), which go through a map.
+const DIRECT: usize = 0x400;
+
+/// Codepoint → ids, resolved when the voice is loaded.
+///
+/// The lookup is per character, so only keys of one codepoint can match; a
+/// longer key in the config was never reachable and is not kept.
 pub struct PhonemeIdMap {
-    map: HashMap<String, Vec<i64>>,
+    direct: Vec<Option<Box<[i64]>>>,
+    rest: HashMap<char, Box<[i64]>>,
+    pad: i64,
+    bos: i64,
+    eos: i64,
 }
 
 impl PhonemeIdMap {
@@ -35,17 +48,29 @@ impl PhonemeIdMap {
             .get("phoneme_id_map")
             .and_then(|m| m.as_object())
             .ok_or_else(|| Error::Model("voice config has no phoneme_id_map".into()))?;
-        let mut map = HashMap::new();
+        let mut map = Self {
+            direct: vec![None; DIRECT],
+            rest: HashMap::new(),
+            pad: 0,
+            bos: 1,
+            eos: 2,
+        };
         for (k, ids) in obj {
-            let ids: Vec<i64> = ids
+            let ids: Box<[i64]> = ids
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter_map(serde_json::Value::as_i64)
                 .collect();
-            map.insert(k.clone(), ids);
+            let mut chars = k.chars();
+            if let (Some(c), None) = (chars.next(), chars.next()) {
+                map.insert(c, ids);
+            }
         }
-        Ok(Self { map })
+        map.pad = map.first_id('_').unwrap_or(map.pad);
+        map.bos = map.first_id('^').unwrap_or(map.bos);
+        map.eos = map.first_id('$').unwrap_or(map.eos);
+        Ok(map)
     }
 
     /// One sentence of IPA (one codepoint cluster per char, as
@@ -55,27 +80,43 @@ impl PhonemeIdMap {
     /// character into no audio at all.
     #[must_use]
     pub fn sentence_to_ids(&self, ipa: &str) -> (Vec<i64>, usize) {
-        let pad = self.id_of("_").unwrap_or(0);
-        let bos = self.id_of("^").unwrap_or(1);
-        let eos = self.id_of("$").unwrap_or(2);
-        let mut ids = vec![bos];
+        // A pad and an id for each codepoint. The byte length is at least the
+        // number of codepoints, so this does not grow unless a key has several
+        // ids.
+        let mut ids = Vec::with_capacity(2 * ipa.len() + 3);
+        ids.push(self.bos);
         let mut unknown = 0usize;
         for c in ipa.chars() {
-            match self.map.get(c.to_string().as_str()) {
-                Some(v) => {
-                    ids.push(pad);
-                    ids.extend(v);
+            match self.ids_of(c) {
+                Some(&[id]) => ids.extend([self.pad, id]),
+                Some(several) => {
+                    ids.push(self.pad);
+                    ids.extend_from_slice(several);
                 }
                 None => unknown += 1,
             }
         }
-        ids.push(pad);
-        ids.push(eos);
+        ids.extend([self.pad, self.eos]);
         (ids, unknown)
     }
 
-    fn id_of(&self, key: &str) -> Option<i64> {
-        self.map.get(key).and_then(|v| v.first().copied())
+    fn insert(&mut self, c: char, ids: Box<[i64]>) {
+        match self.direct.get_mut(c as usize) {
+            Some(slot) => *slot = Some(ids),
+            None => {
+                self.rest.insert(c, ids);
+            }
+        }
+    }
+
+    fn ids_of(&self, c: char) -> Option<&[i64]> {
+        self.direct
+            .get(c as usize)
+            .map_or_else(|| self.rest.get(&c).map(|v| &**v), Option::as_deref)
+    }
+
+    fn first_id(&self, c: char) -> Option<i64> {
+        self.ids_of(c).and_then(|v| v.first().copied())
     }
 }
 
@@ -97,5 +138,50 @@ mod tests {
 
         let (_, unknown) = map.sentence_to_ids("ðəQ");
         assert_eq!(unknown, 1, "unknown codepoints are counted, not fatal");
+    }
+
+    /// The lookup before it was resolved at load: one `String` and one hash of
+    /// it per character.
+    fn by_string(map: &HashMap<String, Vec<i64>>, ipa: &str) -> (Vec<i64>, usize) {
+        let id_of = |key: &str| map.get(key).and_then(|v| v.first().copied());
+        let pad = id_of("_").unwrap_or(0);
+        let mut ids = vec![id_of("^").unwrap_or(1)];
+        let mut unknown = 0;
+        for c in ipa.chars() {
+            match map.get(c.to_string().as_str()) {
+                Some(v) => {
+                    ids.push(pad);
+                    ids.extend(v);
+                }
+                None => unknown += 1,
+            }
+        }
+        ids.push(pad);
+        ids.push(id_of("$").unwrap_or(2));
+        (ids, unknown)
+    }
+
+    #[test]
+    fn table_matches_the_string_map() {
+        // Keys on both sides of the direct table's end, keys with several ids
+        // and with none, and a key of two codepoints that no character reaches.
+        let configs = [
+            r#"{"phoneme_id_map": {"^": [1], "$": [2], "_": [0], " ": [3], "ð": [41],
+                "ˈ": [120], "ː": [122], "θ": [126], "Ͽ": [7], "Ѐ": [8], "ᵻ": [128],
+                "↓": [9, 10], "ʔ": [11, 12, 13], "ɡ": [], "n̩": [77], "": [78]}}"#,
+            // No framing keys, or framing keys without ids: the defaults hold.
+            r#"{"phoneme_id_map": {"a": [5], "_": []}}"#,
+            r#"{"phoneme_id_map": {"^": [30, 31], "$": [32], "_": [33, 34], "a": [5]}}"#,
+        ];
+        let every: String = (0..0x3000u32).filter_map(char::from_u32).collect();
+        for json in configs {
+            let map = PhonemeIdMap::from_json(json).unwrap();
+            let v: serde_json::Value = serde_json::from_str(json).unwrap();
+            let strings: HashMap<String, Vec<i64>> =
+                serde_json::from_value(v["phoneme_id_map"].clone()).unwrap();
+            for ipa in ["", "ˈaʔn̩↓ ᵻθ", "😀a", every.as_str()] {
+                assert_eq!(map.sentence_to_ids(ipa), by_string(&strings, ipa));
+            }
+        }
     }
 }

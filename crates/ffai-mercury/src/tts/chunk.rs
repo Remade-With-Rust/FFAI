@@ -41,7 +41,8 @@ pub fn sentences(text: &str) -> Vec<String> {
                 Some(rel) => {
                     let has_ws = rel > 0 || i + 1 == chars.len();
                     let nc = chars[i + 1 + rel];
-                    has_ws && (nc.is_uppercase() || nc.is_ascii_digit() || nc == '"' || nc == '\'')
+                    let quote = matches!(nc, '"' | '\'' | '\u{201c}' | '\u{2018}');
+                    has_ws && (nc.is_uppercase() || nc.is_ascii_digit() || quote)
                 }
             };
             if is_boundary && !is_abbrev {
@@ -80,6 +81,23 @@ mod tests {
                 "Dr. Smith spoke!",
                 "Was it loud?",
                 "Yes; quite loud."
+            ]
+        );
+    }
+
+    /// An opening quote starts a sentence in either spelling.
+    #[test]
+    fn a_typographic_quote_starts_a_sentence() {
+        assert_eq!(
+            sentences("It stopped. \"Was it loud?\" 'Go. 'Yes"),
+            vec!["It stopped.", "\"Was it loud?\" 'Go.", "'Yes"]
+        );
+        assert_eq!(
+            sentences("It stopped. \u{201c}Was it loud?\u{201d} \u{2018}Go. \u{2018}Yes"),
+            vec![
+                "It stopped.",
+                "\u{201c}Was it loud?\u{201d} \u{2018}Go.",
+                "\u{2018}Yes"
             ]
         );
     }

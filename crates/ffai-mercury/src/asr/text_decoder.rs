@@ -369,6 +369,38 @@ fn gelu_scalar(t: f32) -> f32 {
     0.5 * t * (1.0 + (num / den).clamp(-1.0, 1.0))
 }
 
+/// [`gelu_scalar`] over a span: the portable loop, and the oracle of its twin.
+#[inline(always)]
+fn gelu_span_scalar(src: &[f32], out: &mut [f32]) {
+    for (o, &t) in out.iter_mut().zip(src) {
+        *o = gelu_scalar(t);
+    }
+}
+
+/// [`gelu_span_scalar`] compiled where FMA is an instruction. The kernel holds
+/// one `mul_add`, a library call per element otherwise, and the loop cannot
+/// widen around a call. One fused operation either way: the same bits. aarch64
+/// has FMA in its baseline and needs no twin.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn gelu_span_avx2(src: &[f32], out: &mut [f32]) {
+    gelu_span_scalar(src, out);
+}
+
+/// `out[i] = gelu_scalar(src[i])`.
+fn gelu_span(src: &[f32], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        // SAFETY: both features probed on the line above.
+        #[allow(unsafe_code)]
+        unsafe {
+            gelu_span_avx2(src, out);
+        }
+        return;
+    }
+    gelu_span_scalar(src, out);
+}
+
 /// A candle custom op, so the kernel reads the tensor's storage directly.
 ///
 /// The first version round-tripped through `to_vec1` → `Vec` → `from_vec`,
@@ -394,10 +426,11 @@ impl ffai_core::candle::CustomOp1 for FastGelu {
         // Chunked so each core owns a contiguous span; the inner loop is pure
         // arithmetic and vectorizes.
         const CHUNK: usize = 8192;
-        let (start, end) = layout.contiguous_offsets().unwrap_or_else(|| {
-            let s = layout.start_offset();
-            (s, s + layout.shape().elem_count())
-        });
+        // A strided view read as if it were dense gives wrong numbers and no
+        // error, so refuse it, as `FastSoftmax` does.
+        let (start, end) = layout.contiguous_offsets().ok_or_else(|| {
+            ffai_core::candle::Error::Msg("fast_gelu needs a contiguous input".into())
+        })?;
 
         let out = match storage {
             CpuStorage::F32(src) => {
@@ -406,11 +439,7 @@ impl ffai_core::candle::CustomOp1 for FastGelu {
                 let out = crate::buf::filled_f32(src.len(), |out| {
                     out.par_chunks_mut(CHUNK)
                         .zip(src.par_chunks(CHUNK))
-                        .for_each(|(o, i)| {
-                            for (o, &t) in o.iter_mut().zip(i.iter()) {
-                                *o = gelu_scalar(t);
-                            }
-                        });
+                        .for_each(|(o, i)| gelu_span(i, o));
                 });
                 CpuStorage::F32(out)
             }
@@ -1038,8 +1067,9 @@ impl Attention {
     /// Cross-attention: keys/values come from the encoder and are constant for
     /// the whole window, so they are projected once and reused.
     ///
-    /// The cache holds them **already split into heads, transposed and
-    /// scaled** — the finished operands, not the raw projections. Caching the
+    /// The cache holds them **already split into heads and transposed** — the
+    /// finished operands, not the raw projections; the scale is on the query
+    /// alone. Caching the
     /// raw projections still leaves a reshape + transpose + scale + copy over
     /// 1500 encoder frames on every token, which measured as 63 % of decoder
     /// time once the vocabulary projection was fixed.
@@ -1097,13 +1127,6 @@ impl Attention {
                 // is the distinction §6.16's failed f16 K/V chain missed —
                 // it did f16 MATH, and the softmax between the matmuls ran
                 // 82 % slower for it.
-                // f16 cache, widened by F16C as it streams so the
-                // accumulation still happens in f32. Halves the largest
-                // remaining per-token read in decode, 18.4 -> 9.2 MB.
-                //
-                // NOT the f16 K/V chain that failed in 6.16 — that did f16
-                // MATH, and the softmax between the matmuls ran 82 %
-                // slower for it. Here only the bytes are half.
                 //
                 // Measured: cross-attn 0.064 -> 0.055 s (1.16x on the
                 // stage); pipeline 13/21, z = +1.1, ratio 1.003x —
@@ -1121,7 +1144,7 @@ impl Attention {
                 super::adaptive::attention_kv_dtype(k.dim(1)?, k.dim(3)?, k.dim(2)?, k.device())
             };
             let (k, v) = if kv_dtype == DType::F16 {
-                (k.to_dtype(DType::F16)?, v.to_dtype(DType::F16)?)
+                (super::f16_gemv::to_f16(&k)?, super::f16_gemv::to_f16(&v)?)
             } else {
                 (k, v)
             };
@@ -1146,8 +1169,9 @@ impl Attention {
         // context — the microbenchmark of these same ops disagreed with the
         // stage total by 79 %, and when they disagree the stage wins.
         // Fused streaming kernel for the decode shape (one query row, many
-        // keys) — 2.37x the three ops below, 41/41, z=+6.4. Declines when the
-        // KV cache is f16, so the fallback stays live.
+        // keys) — 2.37x the three ops below, 41/41, z=+6.4. It reads an f32 or an
+        // f16 cache; it declines a query of several rows and a machine
+        // without AVX2, so the fallback stays live.
         if let Some(ctx) =
             super::profile::timed(&p.xa_qk, || super::flash_attn::attend(&q, &k, &v, false))?
         {
@@ -1953,6 +1977,24 @@ mod flat_kv_tests {
     }
 
     #[test]
+    fn gelu_span_matches_scalar() {
+        let mut x: Vec<f32> = (0..20_003)
+            .map(|i| (i as f32 - 10_000.0) * 1.1e-3)
+            .collect();
+        x.extend([0.0, -0.0, 1e-42, 80.0, -80.0, 1e20, -1e20, f32::NAN]);
+        assert_ne!(x.len() % 8, 0, "the length must leave a tail");
+        let mut fast = vec![0f32; x.len()];
+        super::gelu_span(&x, &mut fast);
+        for (&t, a) in x.iter().zip(&fast) {
+            let b = super::gelu_scalar(std::hint::black_box(t));
+            assert!(
+                a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()),
+                "gelu({t}): {a} against {b}"
+            );
+        }
+    }
+
+    #[test]
     fn append_grow_materialize_and_snapshot_match_the_tensor_layout() {
         let (heads, hd, max) = (6usize, 64usize, 448usize);
         let n_state = heads * hd;
@@ -2018,6 +2060,32 @@ mod flat_kv_tests {
                 5
             )
             .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ffai_core::candle::Device;
+
+    use super::*;
+
+    #[test]
+    fn fast_gelu_refuses_a_strided_view_and_reads_a_dense_one() {
+        let x = Tensor::arange(-3f32, 3f32, &Device::Cpu)
+            .unwrap()
+            .reshape((2, 3))
+            .unwrap();
+        let turned = x.t().unwrap();
+        // Read as dense, this returned the rows of `x` under the shape of its
+        // transpose.
+        assert!(fast_gelu(&turned).is_err());
+
+        let dense = fast_gelu(&turned.contiguous().unwrap()).unwrap();
+        let want = fast_gelu(&x).unwrap().t().unwrap();
+        assert_eq!(
+            dense.to_vec2::<f32>().unwrap(),
+            want.to_vec2::<f32>().unwrap()
         );
     }
 }

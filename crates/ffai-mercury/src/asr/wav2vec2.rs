@@ -30,6 +30,7 @@ use ffai_core::candle::{DType, Device, Result as CandleResult, Tensor};
 use ffai_core::error::{Error, Result};
 
 use super::align::Emissions;
+use super::layer_norm;
 
 fn model_err(what: &str, e: impl std::fmt::Display) -> Error {
     Error::Model(format!("wav2vec2 {what}: {e}"))
@@ -166,10 +167,10 @@ impl ConvLayer {
             (Some(gn), _) => gn.forward(&x)?,
             // The "layer" variant normalises over the channel axis, so the
             // tensor is transposed into (batch, time, channel) and back.
-            (_, Some(ln)) => ln.forward(&x.transpose(1, 2)?)?.transpose(1, 2)?,
+            (_, Some(ln)) => layer_norm::forward(ln, &x.transpose(1, 2)?)?.transpose(1, 2)?,
             _ => x,
         };
-        ffai_core::fastops::gelu_erf(&x)
+        ffai_core::fastops::gelu_erf_wide(&x)
     }
 }
 
@@ -324,22 +325,26 @@ impl EncoderLayer {
     fn forward(&self, x: &Tensor) -> CandleResult<Tensor> {
         if self.stable {
             // Pre-norm (large): normalise going in, residual stays clean.
-            let h = (x + self.attn.forward(&self.attn_norm.forward(x)?)?)?;
+            let h = (x + self
+                .attn
+                .forward(&layer_norm::forward(&self.attn_norm, x)?)?)?;
             // GELU goes AFTER `ff_in`, not before it. The first version of this
             // migration put it before — a valid-looking rearrangement that
             // changes the network, and the pre-norm test caught it. Unwrapping a
             // method chain into a nested call is exactly where that inverts.
-            let ff = self.ff_out.forward(&ffai_core::fastops::gelu_erf(
-                &self.ff_in.forward(&self.final_norm.forward(&h)?)?,
+            let ff = self.ff_out.forward(&ffai_core::fastops::gelu_erf_wide(
+                &self
+                    .ff_in
+                    .forward(&layer_norm::forward(&self.final_norm, &h)?)?,
             )?)?;
             &h + ff
         } else {
             // Post-norm (base): normalise after each residual.
-            let h = self.attn_norm.forward(&(x + self.attn.forward(x)?)?)?;
-            let ff = self
-                .ff_out
-                .forward(&ffai_core::fastops::gelu_erf(&self.ff_in.forward(&h)?)?)?;
-            self.final_norm.forward(&(&h + ff)?)
+            let h = layer_norm::forward(&self.attn_norm, &(x + self.attn.forward(x)?)?)?;
+            let ff = self.ff_out.forward(&ffai_core::fastops::gelu_erf_wide(
+                &self.ff_in.forward(&h)?,
+            )?)?;
+            layer_norm::forward(&self.final_norm, &(&h + ff)?)
         }
     }
 }
@@ -350,6 +355,9 @@ impl EncoderLayer {
 /// effective kernel has to be reconstructed at load time.
 struct PosConv {
     conv: Conv1d,
+    /// Each group's kernel as the `(1, taps, outputs)` right side of a product:
+    /// views of the weight above.
+    groups: Vec<Tensor>,
     trim_last: bool,
 }
 
@@ -403,6 +411,18 @@ impl PosConv {
             .get(cfg.hidden, "bias")
             .map_err(|e| model_err("pos_conv bias", e))?;
 
+        let (c_in, k) = (v_shape.1, v_shape.2);
+        let outputs = cfg.hidden / cfg.pos_conv_groups;
+        let groups = (0..cfg.pos_conv_groups)
+            .map(|g| {
+                weight
+                    .narrow(0, g * outputs, outputs)?
+                    .reshape((1, outputs, c_in * k))?
+                    .transpose(1, 2)
+            })
+            .collect::<CandleResult<Vec<_>>>()
+            .map_err(|e| model_err("pos_conv kernel groups", e))?;
+
         let conv = Conv1d::new(
             weight,
             Some(bias),
@@ -417,22 +437,86 @@ impl PosConv {
         // every timestamp by 20 ms.
         Ok(Self {
             conv,
+            groups,
             trim_last: cfg.pos_conv_kernel.is_multiple_of(2),
         })
     }
 
     fn forward(&self, x: &Tensor) -> CandleResult<Tensor> {
         // (b, t, c) -> (b, c, t) for convolution, and back.
-        let h = self.conv.forward(&x.transpose(1, 2)?.contiguous()?)?;
+        let x = x.transpose(1, 2)?.contiguous()?;
+        if x.dim(0)? == 1 && x.dtype() == DType::F32 && matches!(x.device(), Device::Cpu) {
+            return ffai_core::fastops::gelu_erf_wide(&self.convolve_by_slices(&x)?);
+        }
+        self.forward_by_conv(&x)
+    }
+
+    /// The convolution of a `(1, c, t)` input, `(1, t, c)`.
+    ///
+    /// candle's own way for this shape: per group one product of the windows,
+    /// `(frame, channel * tap)`, with the group's kernel. It gathers those
+    /// windows one element at a time, 98,304 of them per frame here, though the
+    /// 128 taps of a channel lie next to one another in the input. They are
+    /// copied as the slice they are, the product is the same call on the same
+    /// numbers, and its `(frame, output)` rows are the layout the encoder wants,
+    /// so they are not turned round and back.
+    fn convolve_by_slices(&self, x: &Tensor) -> CandleResult<Tensor> {
+        let cfg = self.conv.config();
+        let (_, c_in, k) = self.conv.weight().dims3()?;
+        let (_, _, t) = x.dims3()?;
+        let frames = t + 2 * cfg.padding - (k - 1);
+        let products = crate::buf::with_f32(x, |xv| {
+            self.groups
+                .iter()
+                .zip(xv.chunks_exact(c_in * t))
+                .map(|(kernel, xv)| {
+                    let windows = crate::buf::filled_f32(frames * c_in * k, |windows| {
+                        gather_windows(xv, t, k, cfg.padding, c_in, windows);
+                    });
+                    Tensor::from_vec(windows, (1, frames, c_in * k), x.device())?.matmul(kernel)
+                })
+                .collect::<CandleResult<Vec<_>>>()
+        })??;
+        let mut y = Tensor::cat(&products, 2)?;
+        if let Some(bias) = self.conv.bias() {
+            y = y.broadcast_add(bias)?;
+        }
+        y.narrow(1, 0, frames - usize::from(self.trim_last))
+    }
+
+    /// The framework's convolution, for any batch: `(b, c, t)` to `(b, t, c)`.
+    fn forward_by_conv(&self, x: &Tensor) -> CandleResult<Tensor> {
+        let h = self.conv.forward(x)?;
         let h = if self.trim_last {
             let t = h.dim(2)?;
             h.narrow(2, 0, t - 1)?
         } else {
             h
         };
-        ffai_core::fastops::gelu_erf(&h)?
+        ffai_core::fastops::gelu_erf_wide(&h)?
             .transpose(1, 2)?
             .contiguous()
+    }
+}
+
+/// For every frame and channel the `k` samples from `frame - padding` on, zero
+/// outside the signal. `x` holds rows of `t` samples, one per channel, and
+/// `windows` a multiple of `c_in * k` elements, all of which are written.
+fn gather_windows(x: &[f32], t: usize, k: usize, padding: usize, c_in: usize, windows: &mut [f32]) {
+    for (frame, window) in windows.chunks_exact_mut(c_in * k).enumerate() {
+        // The taps that fall inside the signal.
+        let lo = padding.saturating_sub(frame).min(k);
+        let hi = (t + padding).saturating_sub(frame).min(k).max(lo);
+        for (taps, src) in window.chunks_exact_mut(k).zip(x.chunks_exact(t)) {
+            if lo == 0 && hi == k {
+                taps.copy_from_slice(&src[frame - padding..frame - padding + k]);
+                continue;
+            }
+            taps.fill(0.0);
+            if hi > lo {
+                taps[lo..hi].copy_from_slice(&src[frame + lo - padding..frame + hi - padding]);
+            }
+        }
     }
 }
 
@@ -535,9 +619,7 @@ impl Wav2Vec2Ctc {
             .transpose(1, 2)
             .and_then(|t| t.contiguous())
             .map_err(|e| model_err("transpose", e))?;
-        let h = self
-            .feat_norm
-            .forward(&feats)
+        let h = layer_norm::forward(&self.feat_norm, &feats)
             .and_then(|t| self.feat_proj.forward(&t))
             .map_err(|e| model_err("feature projection", e))?;
 
@@ -547,9 +629,7 @@ impl Wav2Vec2Ctc {
             .map_err(|e| model_err("pos_conv", e))?;
         let mut h = (&h + pos).map_err(|e| model_err("pos_conv residual", e))?;
         if !self.cfg.stable_layer_norm {
-            h = self
-                .encoder_norm
-                .forward(&h)
+            h = layer_norm::forward(&self.encoder_norm, &h)
                 .map_err(|e| model_err("encoder norm", e))?;
         }
         for (i, layer) in self.layers.iter().enumerate() {
@@ -558,9 +638,7 @@ impl Wav2Vec2Ctc {
                 .map_err(|e| model_err(&format!("encoder layer {i}"), e))?;
         }
         if self.cfg.stable_layer_norm {
-            h = self
-                .encoder_norm
-                .forward(&h)
+            h = layer_norm::forward(&self.encoder_norm, &h)
                 .map_err(|e| model_err("encoder norm", e))?;
         }
         self.lm_head
@@ -615,6 +693,49 @@ mod tests {
         let vb = VarBuilder::from_varmap(&map, DType::F32, &Device::Cpu);
         let model = Wav2Vec2Ctc::load(cfg.clone(), vb, Device::Cpu).expect("tiny model loads");
         (model, map)
+    }
+
+    /// The windows gathered by slices and the framework's convolution: the same
+    /// bits, for signals shorter and longer than the kernel, even and odd.
+    #[test]
+    fn pos_conv_by_slices_matches_the_convolution() {
+        for (hidden, groups, kernel) in [(32, 4, 16), (32, 4, 15), (96, 2, 128)] {
+            let cfg = Config {
+                hidden,
+                pos_conv_groups: groups,
+                pos_conv_kernel: kernel,
+                ..tiny()
+            };
+            let random = |shape: &[usize]| {
+                Tensor::randn(0f32, 1.0, shape, &Device::Cpu).expect("random tensor")
+            };
+            let weights = std::collections::HashMap::from([
+                ("conv.weight_g".to_string(), random(&[1, 1, kernel])),
+                (
+                    "conv.weight_v".to_string(),
+                    random(&[hidden, hidden / groups, kernel]),
+                ),
+                ("conv.bias".to_string(), random(&[hidden])),
+            ]);
+            let vb = VarBuilder::from_tensors(weights, DType::F32, &Device::Cpu);
+            let conv = PosConv::load(&cfg, vb).expect("loads");
+            for t in [1usize, 2, 7, 40, 131, 300] {
+                let x = Tensor::randn(0f32, 1.0, (1, t, hidden), &Device::Cpu).expect("input");
+                let got = conv.forward(&x).expect("by slices");
+                let turned = x.transpose(1, 2).and_then(|x| x.contiguous());
+                let want = conv
+                    .forward_by_conv(&turned.expect("transpose"))
+                    .expect("by convolution");
+                assert_eq!(got.dims(), &[1, t, hidden]);
+                assert_eq!(want.dims(), got.dims());
+                let bits = |y: &Tensor| -> Vec<u32> {
+                    let y = y.flatten_all().and_then(|y| y.to_vec1::<f32>());
+                    y.expect("values").into_iter().map(f32::to_bits).collect()
+                };
+                assert_eq!(bits(&got), bits(&want), "kernel {kernel}, {t} frames");
+                assert!(bits(&got).iter().any(|&b| b != 0));
+            }
+        }
     }
 
     #[test]

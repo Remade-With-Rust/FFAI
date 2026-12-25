@@ -54,6 +54,17 @@ pub fn filled_f32(n: usize, fill: impl FnOnce(&mut [f32])) -> Vec<f32> {
     v
 }
 
+/// `buf` becomes `n` f32 written by `fill`, which MUST write every element: a
+/// scratch buffer that is reused from one turn of a loop to the next, with no
+/// zero pass before the first.
+pub fn refill_f32(buf: &mut Vec<f32>, n: usize, fill: impl FnOnce(&mut [f32])) {
+    if buf.len() == n {
+        fill(buf);
+    } else {
+        *buf = filled_f32(n, fill);
+    }
+}
+
 /// [`filled_f32`] for `half::f16`, same contract.
 pub fn filled_f16(n: usize, fill: impl FnOnce(&mut [half::f16])) -> Vec<half::f16> {
     let mut v: Vec<half::f16> = Vec::with_capacity(n);
@@ -77,6 +88,21 @@ pub fn filled_f16(n: usize, fill: impl FnOnce(&mut [half::f16])) -> Vec<half::f1
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refill_writes_a_new_buffer_and_then_the_same_one() {
+        let mut buf = Vec::new();
+        refill_f32(&mut buf, 5, |d| d.fill(1.5));
+        assert_eq!(buf, vec![1.5; 5]);
+        let at = buf.as_ptr();
+        refill_f32(&mut buf, 5, |d| {
+            assert_eq!(d.to_vec(), vec![1.5; 5]);
+            d.fill(-2.0);
+        });
+        assert_eq!((buf.as_ptr(), &buf), (at, &vec![-2.0; 5]));
+        refill_f32(&mut buf, 3, |d| d.copy_from_slice(&[1.0, 2.0, 3.0]));
+        assert_eq!(buf, vec![1.0, 2.0, 3.0]);
+    }
 
     #[test]
     fn filled_matches_a_zeroed_then_written_buffer() {

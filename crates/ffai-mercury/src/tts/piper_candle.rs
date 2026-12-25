@@ -12,10 +12,10 @@
 //! - Synthesis knobs default to the VOICE CONFIG's own values, so matched
 //!   comparisons against piper compare implementations, not settings.
 //!
-//! Weights: converted from the voice's own `.onnx` by
-//! `corpora/refs/dump_piper_weights.py` into the model cache — see
-//! `models/piper-vits-lessac-medium.toml`. Weights are data, never vendored.
-
+//! Weights: read from the voice's own `.onnx` by [`super::onnx`], with no
+//! conversion step — see `models/piper-vits-lessac-medium.toml`. Weights are
+//! data, never vendored.
+//!
 //! Cast policy (gate H-15): `cast_possible_truncation`, `cast_sign_loss` and
 //! `cast_possible_wrap` are allowed in this module. Every value converted here
 //! is a MODEL-INTERNAL dimension, index or accumulator - bounded by weights the
@@ -158,6 +158,16 @@ fn clone_err(e: &Error) -> Error {
     Error::Model(e.to_string())
 }
 
+/// `gap` samples of silence onto `samples`. The length is the caller's, so one
+/// that no memory can hold is an error and not a panic.
+fn push_silence(samples: &mut Vec<f32>, gap: usize) -> Result<()> {
+    samples
+        .try_reserve(gap)
+        .map_err(|e| Error::Other(format!("silence of {gap} samples between sentences: {e}")))?;
+    samples.resize(samples.len() + gap, 0.0);
+    Ok(())
+}
+
 impl TtsEngine for PiperCandle {
     fn info(&self) -> EngineInfo {
         EngineInfo {
@@ -201,7 +211,7 @@ impl TtsEngine for PiperCandle {
             let (ids, unknown) = loaded.vits.id_map.sentence_to_ids(&ipa);
             total_unknown += unknown;
             if i > 0 {
-                samples.extend(std::iter::repeat_n(0.0f32, gap));
+                push_silence(&mut samples, gap)?;
             }
             samples.extend(loaded.vits.synthesize_ids(&ids, &synth)?);
         }
@@ -221,6 +231,17 @@ impl TtsEngine for PiperCandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gap_no_memory_can_hold_is_an_error() {
+        let mut samples = vec![1.0f32];
+        push_silence(&mut samples, 2).unwrap();
+        assert_eq!(samples, vec![1.0, 0.0, 0.0]);
+        // What `sentence_silence_s: f32::INFINITY` comes to.
+        let endless = (f32::INFINITY * 22_050.0) as usize;
+        assert!(push_silence(&mut samples, endless).is_err());
+        assert_eq!(samples.len(), 3);
+    }
 
     #[test]
     fn the_voice_and_lexicon_resolve_without_a_working_directory() {

@@ -57,23 +57,42 @@ use ffai_core::candle::{
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
     __m128i, __m256i, _mm_add_epi32, _mm_cvtepi32_ps, _mm_cvtsi128_si32, _mm_hadd_epi32,
-    _mm_loadu_ps, _mm_mul_ps, _mm_shuffle_epi32, _mm_storeu_ps, _mm256_add_epi32,
-    _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_madd_epi16,
-    _mm256_maddubs_epi16, _mm256_set1_epi16, _mm256_setzero_si256,
+    _mm_loadu_ps, _mm_mul_ps, _mm_shuffle_epi32, _mm_storeu_ps, _mm256_add_epi32, _mm256_add_ps,
+    _mm256_castsi256_si128, _mm256_cvtepi32_ps, _mm256_extracti128_si256, _mm256_hadd_epi32,
+    _mm256_loadu_ps, _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_mul_ps,
+    _mm256_permute2x128_si256, _mm256_set1_epi16, _mm256_set1_ps, _mm256_setzero_ps,
+    _mm256_setzero_si256, _mm256_storeu_ps, _mm256_sub_ps,
 };
+
+/// Rows whose weights are stored together and projected in one pass.
+const GROUP: usize = 8;
+/// Weights per block in a grouped row: one 256-bit load.
+const BLOCK: usize = 32;
 
 /// Block-symmetric int8 vocabulary weights.
 pub struct Int8Vocab {
     shared: std::sync::Arc<Shared>,
 }
 
+// Only the x86-64 kernels read the weights; elsewhere `new` declines.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 struct Shared {
+    /// The int8 weights. Rows `0..grouped` are stored in groups of
+    /// [`GROUP`], each group block by block: the [`BLOCK`] weights of row 0's
+    /// first block, of row 1's, .. row 7's, then the second block. A group
+    /// fills the bytes its rows would fill row by row, so row `v >= grouped`
+    /// is at `v * d` as usual.
     qw: Vec<i8>,
     /// One scale per 32-weight BLOCK, not per row. A single row scale is set
     /// by that row's largest magnitude, so one outlier coarsens all 384
     /// weights beside it; corpus WER moved 7.87 -> 7.93 % and left only
     /// 0.027 pp of gate margin. Per-block scales are why `Q8_0` uses them.
+    ///
+    /// Stored like `qw`: `[block][row]` within a group.
     bscale: Vec<f32>,
+    /// Rows stored in groups: a multiple of [`GROUP`], 0 unless a block is
+    /// [`BLOCK`] weights.
+    grouped: usize,
     /// Per-row activation-offset correction, `64 * sum_b scale_b * blocksum_b`.
     /// Independent of the activation, so it is folded once at load rather than
     /// carried as a per-block sum the kernel would have to read.
@@ -136,6 +155,11 @@ impl Int8Vocab {
             .to_vec1()?;
 
         let nblocks = d / blk;
+        let grouped = if blk == BLOCK {
+            vocab - vocab % GROUP
+        } else {
+            0
+        };
         let mut q = vec![0i8; vocab * d];
         let mut bscale = vec![0f32; vocab * nblocks];
         let mut corr = vec![0f32; vocab];
@@ -146,9 +170,16 @@ impl Int8Vocab {
                 let bw = &row[b * blk..(b + 1) * blk];
                 let amax = bw.iter().fold(0f32, |m, &x| m.max(x.abs()));
                 let sc = if amax > 0.0 { amax / 127.0 } else { 1.0 };
-                bscale[v * nblocks + b] = sc;
+                // Where this block's weights and scale live: see `Shared::qw`.
+                let (at, scale_at) = if v < grouped {
+                    let (g, r) = (v - v % GROUP, v % GROUP);
+                    (g * d + (b * GROUP + r) * BLOCK, g * nblocks + b * GROUP + r)
+                } else {
+                    (v * d + b * blk, v * nblocks + b)
+                };
+                bscale[scale_at] = sc;
                 let mut bsum = 0i32;
-                let qblk = &mut q[v * d + b * blk..][..blk];
+                let qblk = &mut q[at..][..blk];
                 for (slot, &bwk) in qblk.iter_mut().zip(bw) {
                     let qi = (bwk / sc).round().clamp(-127.0, 127.0) as i8;
                     *slot = qi;
@@ -168,6 +199,7 @@ impl Int8Vocab {
             shared: std::sync::Arc::new(Shared {
                 qw: q,
                 bscale,
+                grouped,
                 corr,
                 vocab,
                 d,
@@ -248,58 +280,193 @@ fn project(q: &Shared, x: &[f32], out: &mut [f32]) {
     let (d, nb) = (q.d, q.nblocks);
     let blk = d / nb;
     let legacy = super::knobs::VEINS_OFF.get();
+    // The shipping block length as a constant, any other as an argument.
+    let rows = match (legacy, blk) {
+        (true, _) => rows_legacy,
+        (false, BLOCK) => rows_grouped,
+        (false, _) => rows_paired::<0>,
+    };
     out.par_chunks_mut(512).enumerate().for_each(|(ci, o)| {
-        let v0 = ci * 512;
-        let mut i = 0;
-        // Vein 8: two vocabulary rows per pass share every load of the
-        // activation (`xu`); the arithmetic per row is untouched, so this is
-        // bit-identical and simply issues fewer instructions.
-        while i + 2 <= o.len() && !legacy {
-            let (va, vb) = (v0 + i, v0 + i + 1);
-            // SAFETY: avx2 - `Int8Vocab::new` only constructs this when `have_avx2()`
-            // passes, and both entry points go through it. The slices handed to the
-            // kernel are derived from `nblocks`/`blk`, which partition the quantized
-            // weight buffer exactly.
-            let (acc_a, acc_b) = unsafe {
-                dot_i8_blocked_x2(
-                    &q.qw[va * d..(va + 1) * d],
-                    &q.qw[vb * d..(vb + 1) * d],
-                    &q.bscale[va * nb..(va + 1) * nb],
-                    &q.bscale[vb * nb..(vb + 1) * nb],
-                    &xu,
-                    nb,
-                    blk,
-                )
-            };
-            o[i] = (acc_a - q.corr[va]) * sx;
-            o[i + 1] = (acc_b - q.corr[vb]) * sx;
-            i += 2;
-        }
-        for (i, slot) in o.iter_mut().enumerate().skip(i) {
-            let v = v0 + i;
-            // SAFETY: as above.
-            let acc = unsafe {
-                if legacy {
-                    dot_i8_blocked_legacy(
-                        &q.qw[v * d..(v + 1) * d],
-                        &q.bscale[v * nb..(v + 1) * nb],
-                        &xu,
-                        nb,
-                        blk,
-                    )
-                } else {
-                    dot_i8_blocked(
-                        &q.qw[v * d..(v + 1) * d],
-                        &q.bscale[v * nb..(v + 1) * nb],
-                        &xu,
-                        nb,
-                        blk,
-                    )
-                }
-            };
-            *slot = (acc - q.corr[v]) * sx;
+        // SAFETY: avx2 - `Int8Vocab::new` only constructs this when `have_avx2()`
+        // passes, and both entry points go through it. `xu` holds `d` bytes.
+        unsafe {
+            rows(q, &xu, sx, ci * 512, o);
         }
     });
+}
+
+/// Rows `v0..v0 + o.len()` of the projection, eight at a time.
+///
+/// One load of an activation block serves eight rows, and the eight block sums
+/// come out of one reduction in one register, next to their eight scales. Per
+/// row the arithmetic is the other kernels': an exact integer sum per block,
+/// one f32 product, one f32 add, in block order.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+// SAFETY: caller must ensure avx2, `xu.len() == q.d`, a block length of
+// `BLOCK`, and `v0` a multiple of `GROUP`. The group slices are bounds-checked
+// against `q` here.
+unsafe fn rows_grouped(q: &Shared, xu: &[u8], sx: f32, v0: usize, o: &mut [f32]) {
+    debug_assert!(v0.is_multiple_of(GROUP) && xu.len() == q.nblocks * BLOCK);
+    let (gd, gn) = (GROUP * q.d, GROUP * q.nblocks);
+    let full = q.grouped.saturating_sub(v0).min(o.len());
+    let (head, tail) = o.split_at_mut(full);
+    for (i, out) in head.chunks_exact_mut(GROUP).enumerate() {
+        let g = v0 / GROUP + i;
+        let w = &q.qw[g * gd..(g + 1) * gd];
+        let scales = &q.bscale[g * gn..(g + 1) * gn];
+        let corr = &q.corr[g * GROUP..(g + 1) * GROUP];
+        // SAFETY: avx2 by this function's contract. Block `b < nblocks` reads
+        // `BLOCK` bytes of `xu` (`d` bytes long), `GROUP * BLOCK` of `w`
+        // (`GROUP * d`) and `GROUP` floats of `scales` (`GROUP * nblocks`);
+        // `corr` and `out` hold `GROUP` floats.
+        unsafe {
+            let ones = _mm256_set1_epi16(1);
+            let mut acc = _mm256_setzero_ps();
+            for b in 0..q.nblocks {
+                let x0 = _mm256_loadu_si256(xu.as_ptr().add(b * BLOCK).cast::<__m256i>());
+                let wb = w.as_ptr().add(b * GROUP * BLOCK).cast::<__m256i>();
+                let part = |r: usize| {
+                    _mm256_madd_epi16(
+                        _mm256_maddubs_epi16(x0, _mm256_loadu_si256(wb.add(r))),
+                        ones,
+                    )
+                };
+                // Pairwise adds leave rows 0-3 (4-7) in order, one half of
+                // each sum per 128-bit lane.
+                let lo = _mm256_hadd_epi32(
+                    _mm256_hadd_epi32(part(0), part(1)),
+                    _mm256_hadd_epi32(part(2), part(3)),
+                );
+                let hi = _mm256_hadd_epi32(
+                    _mm256_hadd_epi32(part(4), part(5)),
+                    _mm256_hadd_epi32(part(6), part(7)),
+                );
+                let sums = _mm256_add_epi32(
+                    _mm256_permute2x128_si256::<0x20>(lo, hi),
+                    _mm256_permute2x128_si256::<0x31>(lo, hi),
+                );
+                let scale = _mm256_loadu_ps(scales.as_ptr().add(b * GROUP));
+                acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_cvtepi32_ps(sums), scale));
+            }
+            let shifted = _mm256_sub_ps(acc, _mm256_loadu_ps(corr.as_ptr()));
+            _mm256_storeu_ps(out.as_mut_ptr(), _mm256_mul_ps(shifted, _mm256_set1_ps(sx)));
+        }
+    }
+    if !tail.is_empty() {
+        // SAFETY: avx2 and the length of `xu` by this function's contract; the
+        // rows from `q.grouped` on are stored one after the other.
+        unsafe {
+            rows_paired::<BLOCK>(q, xu, sx, v0 + full, tail);
+        }
+    }
+}
+
+/// Rows `v0..v0 + o.len()` of the projection, two at a time, for rows stored
+/// one after the other (`v0 >= q.grouped`).
+///
+/// The loop over rows is compiled with the kernel's own feature set, so the
+/// kernel is inlined into it: one frame and one set of constants per 512 rows,
+/// where it was a call with ten arguments for every two.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+// SAFETY: caller must ensure avx2 and `xu.len() == q.d`. The row slices are
+// bounds-checked against `q` here.
+unsafe fn rows_paired<const BLK: usize>(q: &Shared, xu: &[u8], sx: f32, v0: usize, o: &mut [f32]) {
+    debug_assert!(v0 >= q.grouped);
+    let (d, nb) = (q.d, q.nblocks);
+    let blk = d / nb;
+    let mut pairs = o.chunks_exact_mut(2);
+    let mut v = v0;
+    // Vein 8: two vocabulary rows per pass share every load of the
+    // activation (`xu`); the arithmetic per row is untouched, so this is
+    // bit-identical and simply issues fewer instructions.
+    for pair in &mut pairs {
+        // SAFETY: avx2 and the length of `xu` by this function's contract. The
+        // slices are derived from `nblocks`/`blk`, which partition the
+        // quantized weight buffer exactly.
+        let (acc_a, acc_b) = unsafe {
+            dot_i8_blocked_x2::<BLK>(
+                &q.qw[v * d..(v + 1) * d],
+                &q.qw[(v + 1) * d..(v + 2) * d],
+                &q.bscale[v * nb..(v + 1) * nb],
+                &q.bscale[(v + 1) * nb..(v + 2) * nb],
+                xu,
+                nb,
+                blk,
+            )
+        };
+        pair[0] = (acc_a - q.corr[v]) * sx;
+        pair[1] = (acc_b - q.corr[v + 1]) * sx;
+        v += 2;
+    }
+    for slot in pairs.into_remainder() {
+        // SAFETY: as above.
+        let acc = unsafe {
+            dot_i8_blocked(
+                &q.qw[v * d..(v + 1) * d],
+                &q.bscale[v * nb..(v + 1) * nb],
+                xu,
+                nb,
+                blk,
+            )
+        };
+        *slot = (acc - q.corr[v]) * sx;
+        v += 1;
+    }
+}
+
+/// The `FFAI_VEINS=off` arm: one row at a time through the original kernel.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+// SAFETY: as `rows_paired`.
+unsafe fn rows_legacy(q: &Shared, xu: &[u8], sx: f32, v0: usize, o: &mut [f32]) {
+    let (d, nb) = (q.d, q.nblocks);
+    let blk = d / nb;
+    // A grouped row, put back in a row of its own.
+    let (mut row, mut scales) = (vec![0i8; d], vec![0f32; nb]);
+    for (i, slot) in o.iter_mut().enumerate() {
+        let v = v0 + i;
+        let (w, sc) = if v < q.grouped {
+            let (g, r) = (v - v % GROUP, v % GROUP);
+            for b in 0..nb {
+                let at = g * d + (b * GROUP + r) * BLOCK;
+                row[b * BLOCK..(b + 1) * BLOCK].copy_from_slice(&q.qw[at..at + BLOCK]);
+                scales[b] = q.bscale[g * nb + b * GROUP + r];
+            }
+            (&row[..], &scales[..])
+        } else {
+            (&q.qw[v * d..(v + 1) * d], &q.bscale[v * nb..(v + 1) * nb])
+        };
+        // SAFETY: as in `rows_paired`.
+        let acc = unsafe { dot_i8_blocked_legacy(w, sc, xu, nb, blk) };
+        *slot = (acc - q.corr[v]) * sx;
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+// SAFETY: non-x86 stub: `Int8Vocab::new` declines every machine without AVX2,
+// so no projection exists to call this with.
+unsafe fn rows_paired<const BLK: usize>(
+    _q: &Shared,
+    _xu: &[u8],
+    _sx: f32,
+    _v0: usize,
+    _o: &mut [f32],
+) {
+    unreachable!("guarded by have_avx2()")
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+// SAFETY: non-x86 stub, as above.
+unsafe fn rows_grouped(_q: &Shared, _xu: &[u8], _sx: f32, _v0: usize, _o: &mut [f32]) {
+    unreachable!("guarded by have_avx2()")
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+// SAFETY: non-x86 stub, as above.
+unsafe fn rows_legacy(_q: &Shared, _xu: &[u8], _sx: f32, _v0: usize, _o: &mut [f32]) {
+    unreachable!("guarded by have_avx2()")
 }
 
 struct Int8VocabOp {
@@ -476,11 +643,17 @@ unsafe fn dot_i8_blocked(w: &[i8], bscale: &[f32], xu: &[u8], nblocks: usize, bl
 /// Two rows at once (vein 8): one load of each activation block feeds both
 /// rows' `maddubs`. Per-row arithmetic and order are exactly
 /// [`dot_i8_blocked`]'s.
+///
+/// `BLK` is the block length where the caller knows it at compile time (0:
+/// read `blk`). At 32, the shipping length, a block is one load and one
+/// multiply, and the loop over it, with its counter, test and the clear-then-add
+/// of its accumulators, is gone.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+#[inline]
 #[allow(clippy::too_many_arguments)]
 // SAFETY: as `dot_i8_blocked`, for both rows.
-unsafe fn dot_i8_blocked_x2(
+unsafe fn dot_i8_blocked_x2<const BLK: usize>(
     wa: &[i8],
     wb: &[i8],
     sa: &[f32],
@@ -491,6 +664,7 @@ unsafe fn dot_i8_blocked_x2(
 ) -> (f32, f32) {
     // SAFETY: the fn's contract (avx2 present, slices hold nblocks*blk) covers this body.
     unsafe {
+        let blk = if BLK == 0 { blk } else { BLK };
         let ones = _mm256_set1_epi16(1);
         let (wpa, wpb) = (wa.as_ptr(), wb.as_ptr());
         let xp = xu.as_ptr();
@@ -546,36 +720,6 @@ unsafe fn dot_i8_blocked_x2(
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-// SAFETY: non-x86 stub. It is `unsafe fn` only to match the signature of the
-// x86 kernel it stands in for, and its body is `unreachable!` - the runtime
-// feature check that guards every call site can never pass on this target,
-// so there is no reachable code here to be unsound.
-unsafe fn dot_i8_blocked(_w: &[i8], _b: &[f32], _xu: &[u8], _n: usize, _k: usize) -> f32 {
-    unreachable!("guarded by have_avx2()")
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-// SAFETY: non-x86 stub, as above.
-unsafe fn dot_i8_blocked_legacy(_w: &[i8], _b: &[f32], _xu: &[u8], _n: usize, _k: usize) -> f32 {
-    unreachable!("guarded by have_avx2()")
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-#[allow(clippy::too_many_arguments)]
-// SAFETY: non-x86 stub, as above.
-unsafe fn dot_i8_blocked_x2(
-    _wa: &[i8],
-    _wb: &[i8],
-    _sa: &[f32],
-    _sb: &[f32],
-    _xu: &[u8],
-    _n: usize,
-    _k: usize,
-) -> (f32, f32) {
-    unreachable!("guarded by have_avx2()")
-}
-
 #[cfg(all(test, target_arch = "x86_64"))]
 mod reduction_tests {
     use super::*;
@@ -614,15 +758,24 @@ mod reduction_tests {
                 .map(|_| (next() % 1000) as f32 * 1e-3 + 1e-3)
                 .collect();
             // SAFETY: avx2 checked above; every slice is exactly nblocks*blk.
-            let (la, lb, ga, gb, (xa, xb)) = unsafe {
+            let (la, lb, ga, gb, (xa, xb), fixed) = unsafe {
                 (
                     dot_i8_blocked_legacy(&wa, &sa, &xu, nblocks, blk),
                     dot_i8_blocked_legacy(&wb, &sb, &xu, nblocks, blk),
                     dot_i8_blocked(&wa, &sa, &xu, nblocks, blk),
                     dot_i8_blocked(&wb, &sb, &xu, nblocks, blk),
-                    dot_i8_blocked_x2(&wa, &wb, &sa, &sb, &xu, nblocks, blk),
+                    dot_i8_blocked_x2::<0>(&wa, &wb, &sa, &sb, &xu, nblocks, blk),
+                    (blk == 32)
+                        .then(|| dot_i8_blocked_x2::<32>(&wa, &wb, &sa, &sb, &xu, nblocks, blk)),
                 )
             };
+            if let Some((fa, fb)) = fixed {
+                assert_eq!(
+                    (la.to_bits(), lb.to_bits()),
+                    (fa.to_bits(), fb.to_bits()),
+                    "fixed block length, nblocks {nblocks}"
+                );
+            }
             assert_eq!(
                 la.to_bits(),
                 ga.to_bits(),
@@ -644,6 +797,45 @@ mod reduction_tests {
                 "paired row b, nblocks {nblocks} blk {blk}"
             );
         }
+    }
+
+    /// The row loops against each other: rows in groups of eight and a tail of
+    /// five, against the legacy kernel over the same weights and against every
+    /// row built alone, which is stored plainly.
+    #[test]
+    fn grouped_rows_match_legacy_rows_bitwise() -> CandleResult<()> {
+        let (vocab, d) = (77usize, 384usize);
+        let w = Tensor::randn(0f32, 0.3, (vocab, d), &Device::Cpu)?;
+        let Some(q) = Int8Vocab::new(&w)? else {
+            return Ok(());
+        };
+        assert_eq!(
+            q.shared.grouped, 72,
+            "the shipping block length groups rows"
+        );
+        let xu: Vec<u8> = (0..d).map(|i| ((i * 37 + 5) % 128) as u8).collect();
+        let (mut fast, mut slow) = (vec![0f32; vocab], vec![0f32; vocab]);
+        // SAFETY: `Int8Vocab::new` returned a value, so avx2 is present; `xu`
+        // holds `d` bytes, and the block length is the default 32.
+        unsafe {
+            rows_grouped(&q.shared, &xu, 0.037, 0, &mut fast);
+            rows_legacy(&q.shared, &xu, 0.037, 0, &mut slow);
+        }
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&fast), bits(&slow));
+        for v in 0..vocab {
+            let alone = Int8Vocab::new(&w.narrow(0, v, 1)?)?.expect("same shape rules");
+            assert_eq!(alone.shared.grouped, 0);
+            let (mut fixed, mut any) = ([0f32; 1], [0f32; 1]);
+            // SAFETY: as above.
+            unsafe {
+                rows_paired::<32>(&alone.shared, &xu, 0.037, 0, &mut fixed);
+                rows_paired::<0>(&alone.shared, &xu, 0.037, 0, &mut any);
+            }
+            assert_eq!(fast[v].to_bits(), fixed[0].to_bits(), "row {v}");
+            assert_eq!(fast[v].to_bits(), any[0].to_bits(), "row {v}");
+        }
+        Ok(())
     }
 
     /// The branchless quantiser rounds exactly like `f32::round` on the

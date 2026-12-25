@@ -184,23 +184,23 @@ fn proof_task_regions_are_in_bounds() {
 // Class B, second site: `asr/flash_attn.rs`.
 //
 // This one is subtler than decoder_kernels, and the difference is worth stating
-// because it changes what a proof can claim. The slices handed to each head
-// OVERLAP by construction - head 0 receives a slice covering the whole buffer -
-// so disjointness cannot come from the slice bounds. It comes from the ADDRESSING
-// SCHEME: head `h` writes only `h*HD + row*width + c` for `c < HD`, i.e. a column
-// band of stride `width`.
+// because it changes what a proof can claim. The bands of the heads INTERLEAVE -
+// from its first row to its last, head 0 spans nearly the whole buffer - so each
+// head gets a raw pointer and disjointness cannot come from slice bounds. It
+// comes from the ADDRESSING SCHEME: head `h` writes only `h*HD + row*width + c`
+// for `c < HD`, i.e. a column band of stride `width`.
 //
 // SCOPE OF THIS PROOF, stated plainly: it proves the addressing scheme is
 // disjoint and in-bounds. It ASSUMES `flash_head_strided` writes only at those
-// offsets, which is not proved here - that assumption is what the existing
-// `flash_attn::tests::matches_three_op_path` oracle exercises, by comparing the
-// strided kernel against the three-op path element for element.
+// offsets, which is not proved here - that assumption is what
+// `flash_attn::veins_tests::a_head_writes_its_own_band_and_no_other` checks, by
+// running one head into a buffer of NaN and looking at which elements changed.
 // ---------------------------------------------------------------------------
 
 /// The absolute output index head `h` touches at (`row`, `c`).
 ///
-/// Mirrors `from_raw_parts_mut(base.add(h * HD), ...)` followed by a strided
-/// write at `row * width + c`.
+/// Mirrors the band pointer `base.add(h * HD)` followed by a strided write at
+/// `row * width + c`.
 #[cfg(any(kani, test))]
 const fn head_write_index(h: usize, row: usize, c: usize, hd: usize, width: usize) -> usize {
     h * hd + row * width + c

@@ -94,19 +94,110 @@ fn frame_energies(samples: &[f32]) -> Vec<f32> {
     if samples.len() < N_FFT {
         return Vec::new();
     }
-    let n = (samples.len() - N_FFT) / HOP_LENGTH + 1;
-    (0..n)
-        .map(|i| {
-            let frame = &samples[i * HOP_LENGTH..i * HOP_LENGTH + N_FFT];
-            let sum_sq: f32 = frame.iter().map(|s| s * s).sum();
-            let rms = (sum_sq / N_FFT as f32).sqrt();
-            if rms <= 0.0 {
-                MIN_DBFS
-            } else {
-                (20.0 * rms.log10()).max(MIN_DBFS)
+    let mut energies = vec![0f32; (samples.len() - N_FFT) / HOP_LENGTH + 1];
+    square_sums(samples, &mut energies);
+    for e in &mut energies {
+        let rms = (*e / N_FFT as f32).sqrt();
+        *e = if rms <= 0.0 {
+            MIN_DBFS
+        } else {
+            (20.0 * rms.log10()).max(MIN_DBFS)
+        };
+    }
+    energies
+}
+
+/// `sums[i]` = the sum of squares over frame `i`, added up in sample order.
+///
+/// One frame is a chain of 400 additions that each wait for the one before, and
+/// adding in another order would change the sum. Eight frames are eight such
+/// chains side by side: AVX2 keeps one per lane, with the scalar's bits. Other
+/// machines (aarch64 and wasm32 too) run the scalar chain.
+fn square_sums(samples: &[f32], sums: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    let done = if std::arch::is_x86_feature_detected!("avx2") {
+        for (b, eight) in sums.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let at = b * 8 * HOP_LENGTH;
+            // SAFETY: AVX2 was probed above.
+            #[allow(unsafe_code)]
+            unsafe {
+                square_sums_avx2(&samples[at..at + 7 * HOP_LENGTH + N_FFT], eight);
             }
-        })
-        .collect()
+        }
+        sums.len() / 8 * 8
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
+    square_sums_scalar(&samples[done * HOP_LENGTH..], &mut sums[done..]);
+}
+
+/// [`square_sums`] one frame after the other.
+fn square_sums_scalar(samples: &[f32], sums: &mut [f32]) {
+    for (i, sum) in sums.iter_mut().enumerate() {
+        let frame = &samples[i * HOP_LENGTH..i * HOP_LENGTH + N_FFT];
+        *sum = frame.iter().fold(0.0, |acc, s| acc + s * s);
+    }
+}
+
+/// Eight frames, a hop apart: lane `f` adds up frame `f`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::wildcard_imports)]
+fn square_sums_avx2(samples: &[f32], sums: &mut [f32; 8]) {
+    use std::arch::x86_64::*;
+    const { assert!(N_FFT.is_multiple_of(8)) };
+    assert_eq!(samples.len(), 7 * HOP_LENGTH + N_FFT);
+    let mut sum = _mm256_setzero_ps();
+    for t in (0..N_FFT).step_by(8) {
+        let row = |f: usize| {
+            // SAFETY: `f < 8` and `t + 8 <= N_FFT`, so the eight floats end at
+            // or before the length asserted above.
+            #[allow(unsafe_code)]
+            unsafe {
+                _mm256_loadu_ps(samples.as_ptr().add(f * HOP_LENGTH + t))
+            }
+        };
+        // An 8 x 8 transpose: each vector added is sample `t + i` of every frame.
+        let (r0, r1, r2, r3) = (row(0), row(1), row(2), row(3));
+        let (r4, r5, r6, r7) = (row(4), row(5), row(6), row(7));
+        let (t0, t1) = (_mm256_unpacklo_ps(r0, r1), _mm256_unpackhi_ps(r0, r1));
+        let (t2, t3) = (_mm256_unpacklo_ps(r2, r3), _mm256_unpackhi_ps(r2, r3));
+        let (t4, t5) = (_mm256_unpacklo_ps(r4, r5), _mm256_unpackhi_ps(r4, r5));
+        let (t6, t7) = (_mm256_unpacklo_ps(r6, r7), _mm256_unpackhi_ps(r6, r7));
+        let quads = [
+            (
+                _mm256_shuffle_ps::<0x44>(t0, t2),
+                _mm256_shuffle_ps::<0x44>(t4, t6),
+            ),
+            (
+                _mm256_shuffle_ps::<0xee>(t0, t2),
+                _mm256_shuffle_ps::<0xee>(t4, t6),
+            ),
+            (
+                _mm256_shuffle_ps::<0x44>(t1, t3),
+                _mm256_shuffle_ps::<0x44>(t5, t7),
+            ),
+            (
+                _mm256_shuffle_ps::<0xee>(t1, t3),
+                _mm256_shuffle_ps::<0xee>(t5, t7),
+            ),
+        ];
+        for (a, b) in quads {
+            let col = _mm256_permute2f128_ps::<0x20>(a, b);
+            sum = _mm256_add_ps(sum, _mm256_mul_ps(col, col));
+        }
+        for (a, b) in quads {
+            let col = _mm256_permute2f128_ps::<0x31>(a, b);
+            sum = _mm256_add_ps(sum, _mm256_mul_ps(col, col));
+        }
+    }
+    // SAFETY: the store is into an array of eight.
+    #[allow(unsafe_code)]
+    unsafe {
+        _mm256_storeu_ps(sums.as_mut_ptr(), sum);
+    }
 }
 
 /// Speech-to-floor energy contrast in dB: how far the loud frames (p90) sit
@@ -297,6 +388,26 @@ mod tests {
 
     fn silence(secs: f64) -> Vec<f32> {
         vec![0.0; (secs * SAMPLE_RATE as f64) as usize]
+    }
+
+    /// Eight frames at a time give each frame the bits of its own chain, with
+    /// levels far enough apart that any other order of adding would show.
+    #[test]
+    fn square_sums_matches_scalar() {
+        let samples: Vec<f32> = (0..N_FFT + 40 * HOP_LENGTH)
+            .zip((-5..=1).cycle())
+            .map(|(i, level)| ((i * i) as f32 * 0.013).sin() * 10f32.powi(level))
+            .collect();
+        for frames in [1usize, 2, 7, 8, 9, 16, 23, 41] {
+            let samples = &samples[..N_FFT + (frames - 1) * HOP_LENGTH];
+            let (mut got, mut want) = (vec![0f32; frames], vec![0f32; frames]);
+            square_sums(samples, &mut got);
+            square_sums_scalar(samples, &mut want);
+            assert!(want.iter().all(|&s| s > 0.0));
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(g.to_bits(), w.to_bits(), "{frames} frames, frame {i}");
+            }
+        }
     }
 
     /// Deterministic band-limited buzz — stands in for speech energy without

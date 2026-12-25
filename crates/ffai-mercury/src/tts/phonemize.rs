@@ -18,22 +18,36 @@
 //! and are approximated by position rules here; a handful of espeak lexical
 //! quirks (`faced → fˈeɪsd`) are not reproduced.
 
-use std::collections::HashMap;
 use std::path::Path;
 
 use ffai_core::error::{Error, Result};
 
-use super::lexicon::{Lexicon, Phone};
+use super::lexicon::{Lexicon, Phone, arpa};
 use super::normalize::normalize;
+use super::word_map::WordMap;
 
 pub struct Phonemizer {
     lexicon: Lexicon,
     /// Closed-class words espeak reduces or de-stresses; `[1]` is the
     /// before-vowel variant where espeak has one (`the` → ðə/ðɪʲ).
-    function_words: HashMap<&'static str, [&'static str; 2]>,
+    function_words: WordMap<&'static str, [&'static str; 2]>,
     /// Word pairs espeak fuses into one phonetic token, with their own
     /// internal reductions (`was a` → wʌzɐ); `[1]` is the before-vowel form.
-    collocations: HashMap<(&'static str, &'static str), [&'static str; 2]>,
+    collocations: WordMap<(&'static str, &'static str), [&'static str; 2]>,
+}
+
+/// What the tables hold about one word of the sentence. A word is asked about
+/// twice, as the word after another one and as the word whose turn it is, and
+/// looked up once.
+struct Known<'a> {
+    word: &'a str,
+    /// Its forms, if it is a function word.
+    forms: Option<&'a [&'static str; 2]>,
+    /// Its pronunciation. Not looked for where there are forms: they decide.
+    phones: Option<&'a [Phone]>,
+    /// The word without its `'s`, where the dictionary lists only that: `phones`
+    /// are the stem's, and the ending is still to be added.
+    stem: Option<&'a str>,
 }
 
 impl Phonemizer {
@@ -74,39 +88,50 @@ impl Phonemizer {
         }
         let mut pieces: Vec<Piece> = Vec::with_capacity(tokens.len());
 
+        enum Item<'a> {
+            Word(Known<'a>),
+            Punct(char),
+        }
+        let items: Vec<Item> = tokens
+            .iter()
+            .map(|t| match t {
+                Token::Word(w) => Item::Word(self.look_up(w)),
+                Token::Punct(c) => Item::Punct(*c),
+            })
+            .collect();
+
         let mut i = 0;
-        while i < tokens.len() {
-            match &tokens[i] {
-                Token::Punct(c) => {
+        while i < items.len() {
+            match &items[i] {
+                Item::Punct(c) => {
                     pieces.push(Piece::Punct(*c));
                     i += 1;
                 }
-                Token::Word(w) => {
+                Item::Word(known) => {
+                    let w = known.word;
                     // The word AFTER a candidate pair decides before-vowel
                     // variants for both collocations and function words.
-                    let next_word = |from: usize| -> Option<&str> {
-                        tokens[from..].iter().find_map(|t| match t {
-                            Token::Word(w) => Some(w.as_str()),
-                            Token::Punct(_) => None,
+                    let next_word = |from: usize| -> Option<&Known> {
+                        items[from..].iter().find_map(|t| match t {
+                            Item::Word(known) => Some(known),
+                            Item::Punct(_) => None,
                         })
                     };
 
                     // Collocation glue: `on the`, `was a`, ... fuse into one
                     // token with espeak's own internal sandhi.
-                    if let Some(Token::Word(w2)) = tokens.get(i + 1)
-                        && let Some(forms) = self.collocations.get(&(w.as_str(), w2.as_str()))
+                    if let Some(Item::Word(second)) = items.get(i + 1)
+                        && let Some(forms) = self.collocations.get(&(w, second.word))
                     {
-                        let vowel_next =
-                            next_word(i + 2).is_some_and(|w| self.starts_with_vowel_sound(w));
+                        let vowel_next = next_word(i + 2).is_some_and(Known::starts_with_vowel);
                         pieces.push(Piece::Word(forms[usize::from(vowel_next)].to_string()));
                         i += 2;
                         continue;
                     }
 
                     let is_last_word = next_word(i + 1).is_none();
-                    let vowel_next =
-                        next_word(i + 1).is_some_and(|w| self.starts_with_vowel_sound(w));
-                    let mut ipa = self.word_ipa(w, vowel_next)?;
+                    let vowel_next = next_word(i + 1).is_some_and(Known::starts_with_vowel);
+                    let mut ipa = self.word_ipa(known, vowel_next)?;
                     // Linking sounds before a vowel-initial word: ɚ surfaces
                     // its r (`buyer at` → bˈaɪɚɹ æ...), happY-final i grows
                     // a glide (`whiskey is` → wˈɪskiʲ ɪz).
@@ -119,7 +144,7 @@ impl Phonemizer {
                     // glide-always rule).
                     if vowel_next
                         && (ipa.ends_with('i') || ipa.ends_with("iː"))
-                        && next_word(i + 1) != Some("and")
+                        && next_word(i + 1).is_none_or(|next| next.word != "and")
                     {
                         ipa.push('ʲ');
                     }
@@ -131,7 +156,7 @@ impl Phonemizer {
                         "in", "on", "up", "out", "off", "over", "down", "through", "by", "about",
                         "around",
                     ];
-                    if is_last_word && FINAL_PROMOTED.contains(&w.as_str()) {
+                    if is_last_word && FINAL_PROMOTED.contains(&w) {
                         if let Some(stripped) = ipa.strip_prefix('ˌ') {
                             ipa = format!("ˈ{stripped}");
                         } else if !ipa.contains('ˈ')
@@ -175,38 +200,45 @@ impl Phonemizer {
         Ok(out)
     }
 
+    fn look_up<'a>(&'a self, word: &'a str) -> Known<'a> {
+        let forms = self.function_words.get(word);
+        let mut phones = match forms {
+            Some(_) => None,
+            None => self.lexicon.lookup(word),
+        };
+        // The dictionary lists the possessive of about one word in twenty.
+        let mut stem = None;
+        if forms.is_none() && phones.is_none() {
+            stem = word.strip_suffix("'s");
+            phones = stem.and_then(|s| self.lexicon.lookup(s));
+            stem = stem.filter(|_| phones.is_some());
+        }
+        Known {
+            word,
+            forms,
+            phones,
+            stem,
+        }
+    }
+
     /// One word to IPA: function table → `CMUdict` → letter-to-sound fallback.
-    fn word_ipa(&self, word: &str, vowel_next: bool) -> Result<String> {
-        if let Some(forms) = self.function_words.get(word) {
-            let form = forms[usize::from(vowel_next)];
-            if !form.is_empty() {
-                return Ok(form.to_string());
-            }
+    fn word_ipa(&self, known: &Known, vowel_next: bool) -> Result<String> {
+        let word = known.word;
+        if let Some(forms) = known.forms {
+            return Ok(forms[usize::from(vowel_next)].to_string());
         }
         if let Some(ipa) = espeak_lexical_exceptions(word) {
             return Ok(ipa.to_string());
         }
-        if let Some(phones) = self.lexicon.lookup(word) {
-            return Ok(arpa_to_espeak(word, phones));
+        if let Some(phones) = known.phones {
+            let Some(stem) = known.stem else {
+                return Ok(arpa_to_espeak(word, phones));
+            };
+            let ipa = espeak_lexical_exceptions(stem)
+                .map_or_else(|| arpa_to_espeak(stem, phones), str::to_string);
+            return Ok(possessive(ipa));
         }
         self.letter_to_sound(word)
-    }
-
-    /// Does a word BEGIN with a vowel sound (not letter)? Decides ðə/ðɪʲ,
-    /// tə/tʊ and linking ɹ. Table + lexicon, falling back to orthography.
-    fn starts_with_vowel_sound(&self, word: &str) -> bool {
-        if let Some(forms) = self.function_words.get(word)
-            && !forms[0].is_empty()
-        {
-            return starts_with_ipa_vowel(forms[0]);
-        }
-        if let Some(phones) = self.lexicon.lookup(word) {
-            return phones.first().is_some_and(|p| {
-                // Word-initial Y/W are consonant sounds (`use`, `one`).
-                p.is_vowel()
-            });
-        }
-        matches!(word.chars().next(), Some('a' | 'e' | 'i' | 'o' | 'u'))
     }
 
     /// Letter-to-sound fallback for out-of-lexicon words. Deliberately
@@ -264,6 +296,21 @@ impl Phonemizer {
             i += used;
         }
         Ok(out)
+    }
+}
+
+impl Known<'_> {
+    /// Does the word BEGIN with a vowel sound (not letter)? Decides ðə/ðɪʲ,
+    /// tə/tʊ and linking ɹ. Table + lexicon, falling back to orthography.
+    fn starts_with_vowel(&self) -> bool {
+        if let Some(forms) = self.forms {
+            return starts_with_ipa_vowel(forms[0]);
+        }
+        if let Some(phones) = self.phones {
+            // Word-initial Y/W are consonant sounds (`use`, `one`).
+            return phones.first().is_some_and(Phone::is_vowel);
+        }
+        matches!(self.word.chars().next(), Some('a' | 'e' | 'i' | 'o' | 'u'))
     }
 }
 
@@ -332,31 +379,31 @@ fn arpa_to_espeak(word: &str, phones: &[Phone]) -> String {
         }
         let prev = i.checked_sub(1).map(|j| phones[j]);
         let next = phones.get(i + 1);
-        let next_sym = next.map(super::lexicon::Phone::symbol);
+        let next_sym = next.map(|n| n.sym);
 
         if p.is_vowel() && p.stress == 1 {
             out.push('ˈ');
         }
 
-        match p.symbol() {
+        match p.sym {
             // ---- vowels ----
             // The CLOTH set: espeak en-us uses short ɔ before voiceless
             // fricatives for BOTH CMU AA and AO (`soft` sˈɔft, `costs`
             // kˈɔsts, `boss` bˈɔs) — see the AO arm below.
-            "AA" => {
+            arpa::AA => {
                 if (next.is_none() && (word.ends_with("aw") || word.ends_with("aws")))
                     || word.contains("au")
                 {
                     // Spelled -aw / -au-: espeak says ɔː (`raw`, `caught`).
                     out.push_str("ɔː");
-                } else if next_sym == Some("L") && word.contains("al") {
+                } else if next_sym == Some(arpa::L) && word.contains("al") {
                     // Spelled -al-: `fallen` → fˈɔːlən; but `polish`,
                     // `revolved` keep ɑː — the spelling decides.
                     out.push_str("ɔː");
-                } else if prev.is_some_and(|q| q.symbol() == "W") && next_sym == Some("N") {
+                } else if prev.is_some_and(|q| q.sym == arpa::W) && next_sym == Some(arpa::N) {
                     // w_n: `want` → wˈɔnt, `wander` → wˈɔndɚ.
                     out.push('ɔ');
-                } else if matches!(next_sym, Some("S" | "F" | "TH")) {
+                } else if matches!(next_sym, Some(arpa::S | arpa::F | arpa::TH)) {
                     out.push('ɔ');
                 } else {
                     out.push_str("ɑː");
@@ -364,17 +411,17 @@ fn arpa_to_espeak(word: &str, phones: &[Phone]) -> String {
             }
             // Word-initial unstressed a- reduces to ɐ whatever CMU calls it
             // (`abrupt` AH0 → ɐ, `admire` AE0 → ɐ).
-            "AE" => {
+            arpa::AE => {
                 if p.stress == 0 && i == 0 {
                     out.push('ɐ');
                 } else {
                     out.push('æ');
                 }
             }
-            "AH" => {
+            arpa::AH => {
                 if p.stress > 0 {
                     out.push('ʌ');
-                } else if i == 0 && next_sym == Some("R") {
+                } else if i == 0 && next_sym == Some(arpa::R) {
                     // `around` → ɚɹˈaʊnd: initial a- before r is ɚ, not ɐ.
                     out.push('ɚ');
                 } else if i == 0 && word.starts_with("un") {
@@ -384,12 +431,10 @@ fn arpa_to_espeak(word: &str, phones: &[Phone]) -> String {
                     out.push('ɐ');
                 } else if is_suffix_vowel(word, phones, i, "es")
                     || (is_suffix_vowel(word, phones, i, "ed")
-                        && next_sym == Some("D")
+                        && next_sym == Some(arpa::D)
                         && matches!(
-                            phones
-                                .get(i.wrapping_sub(1))
-                                .map(super::lexicon::Phone::symbol),
-                            Some("T" | "D")
+                            phones.get(i.wrapping_sub(1)).map(|q| q.sym),
+                            Some(arpa::T | arpa::D)
                         ))
                 {
                     // `-es` after sibilants and `-ed` after t/d: espeak ᵻ
@@ -401,7 +446,7 @@ fn arpa_to_espeak(word: &str, phones: &[Phone]) -> String {
                     // where espeak says kɹˈʊkɪd. Measured against the pinned
                     // espeak fixture, not reasoned.
                     out.push('ᵻ');
-                } else if is_suffix_vowel(word, phones, i, "est") && next_sym == Some("S") {
+                } else if is_suffix_vowel(word, phones, i, "est") && next_sym == Some(arpa::S) {
                     // superlative -est: espeak says ɪst (`simplest`).
                     out.push('ɪ');
                 } else if phones[i + 1..].iter().all(|q| !q.is_vowel())
@@ -431,14 +476,14 @@ fn arpa_to_espeak(word: &str, phones: &[Phone]) -> String {
                     out.push('ə');
                 }
             }
-            "AO" => match next_sym {
-                Some("S" | "F" | "TH" | "G" | "NG") => out.push('ɔ'),
+            arpa::AO => match next_sym {
+                Some(arpa::S | arpa::F | arpa::TH | arpa::G | arpa::NG) => out.push('ɔ'),
                 _ => out.push_str("ɔː"),
             },
-            "AW" => out.push_str("aʊ"),
-            "AY" => out.push_str("aɪ"),
-            "EH" => out.push('ɛ'),
-            "ER" => {
+            arpa::AW => out.push_str("aʊ"),
+            arpa::AY => out.push_str("aɪ"),
+            arpa::EH => out.push('ɛ'),
+            arpa::ER => {
                 if p.stress == 0 && next.is_some_and(super::lexicon::Phone::is_vowel) {
                     // ER0 before a vowel: word-initially it keeps its vowel
                     // (`around` ER0 AW1.. → ɚɹˈaʊnd); mid-word it elides to
@@ -461,8 +506,8 @@ fn arpa_to_espeak(word: &str, phones: &[Phone]) -> String {
                     out.push('ɚ');
                 }
             }
-            "EY" => out.push_str("eɪ"),
-            "IH" => {
+            arpa::EY => out.push_str("eɪ"),
+            arpa::IH => {
                 // Pre-stress reduction to ᵻ happens word-internally only:
                 // `cement` → sᵻmˈɛnt but `enough` → ɪnˈʌf — and not in
                 // dis-/des- prefixes (`discuss` → dɪskˈʌs, `designed` →
@@ -478,8 +523,8 @@ fn arpa_to_espeak(word: &str, phones: &[Phone]) -> String {
                     out.push('ɪ');
                 }
             }
-            "IY" => {
-                if next_sym == Some("R") {
+            arpa::IY => {
+                if next_sym == Some(arpa::R) {
                     // Before R: ɪ when the R closes the syllable (`here` →
                     // hˈɪɹ), iə when a vowel follows (`hero` → hˈiəɹoʊ).
                     if phones
@@ -504,11 +549,11 @@ fn arpa_to_espeak(word: &str, phones: &[Phone]) -> String {
                     out.push('i');
                 }
             }
-            "OW" => out.push_str("oʊ"),
-            "OY" => out.push_str("ɔɪ"),
-            "UH" => out.push('ʊ'),
-            "UW" => {
-                if next_sym == Some("R") {
+            arpa::OW => out.push_str("oʊ"),
+            arpa::OY => out.push_str("ɔɪ"),
+            arpa::UH => out.push('ʊ'),
+            arpa::UW => {
+                if next_sym == Some(arpa::R) {
                     // `poor` → pˈʊɹ: uː laxes before r.
                     out.push('ʊ');
                 } else {
@@ -516,17 +561,17 @@ fn arpa_to_espeak(word: &str, phones: &[Phone]) -> String {
                 }
             }
             // ---- consonants ----
-            "T" => {
+            arpa::T => {
                 // Glottal syllabic n: vowel + T + ə + word-final N (+s/z)
                 // → ʔn̩ (`button` → bˈʌʔn̩, `kittens` → kˈɪʔn̩z).
                 // ...but not after r-colored vowels: `curtain` → kˈɜːtən.
-                let glottal = prev.is_some_and(|q| q.is_vowel() && q.symbol() != "ER")
-                    && matches!(next_sym, Some("AH"))
+                let glottal = prev.is_some_and(|q| q.is_vowel() && q.sym != arpa::ER)
+                    && matches!(next_sym, Some(arpa::AH))
                     && next.is_some_and(|n| n.stress == 0)
-                    && phones.get(i + 2).is_some_and(|n| n.symbol() == "N")
+                    && phones.get(i + 2).is_some_and(|n| n.sym == arpa::N)
                     && phones
                         .get(i + 3)
-                        .is_none_or(|n| matches!(n.symbol(), "S" | "Z"));
+                        .is_none_or(|n| matches!(n.sym, arpa::S | arpa::Z));
                 if glottal {
                     out.push_str("ʔn̩");
                     skip = 2;
@@ -535,36 +580,55 @@ fn arpa_to_espeak(word: &str, phones: &[Phone]) -> String {
                 // In-word flap between a vowel (or r) and an unstressed
                 // vowel (`water` → wˈɔːɾɚ, `dirty` → dˈɜːɾi) — EXCEPT into
                 // the -ən syllable, which stays t (`curtain` → kˈɜːtən).
-                let into_schwa_n = matches!(next_sym, Some("AH"))
-                    && phones.get(i + 2).is_some_and(|n| n.symbol() == "N");
-                let flanked = prev.is_some_and(|q| q.is_vowel() || q.symbol() == "R")
+                let into_schwa_n = matches!(next_sym, Some(arpa::AH))
+                    && phones.get(i + 2).is_some_and(|n| n.sym == arpa::N);
+                let flanked = prev.is_some_and(|q| q.is_vowel() || q.sym == arpa::R)
                     && next.is_some_and(|n| n.is_vowel() && n.stress == 0)
                     && !into_schwa_n;
                 out.push(if flanked { 'ɾ' } else { 't' });
             }
-            "CH" => out.push_str("tʃ"),
-            "JH" => out.push_str("dʒ"),
-            "SH" => out.push('ʃ'),
-            "ZH" => out.push('ʒ'),
-            "TH" => out.push('θ'),
-            "DH" => out.push('ð'),
-            "NG" => out.push('ŋ'),
-            "HH" => out.push('h'),
-            "R" => {
+            arpa::CH => out.push_str("tʃ"),
+            arpa::JH => out.push_str("dʒ"),
+            arpa::SH => out.push('ʃ'),
+            arpa::ZH => out.push('ʒ'),
+            arpa::TH => out.push('θ'),
+            arpa::DH => out.push('ð'),
+            arpa::NG => out.push('ŋ'),
+            arpa::HH => out.push('h'),
+            arpa::R => {
                 // aɪ + ɹ collapses to aɪɚ when no vowel follows (`admire`
                 // → ɐdmˈaɪɚ) — the r-colored schwa absorbs the ɹ.
-                if prev.is_some_and(|q| q.symbol() == "AY") && next.is_none_or(|n| !n.is_vowel()) {
+                if prev.is_some_and(|q| q.sym == arpa::AY) && next.is_none_or(|n| !n.is_vowel()) {
                     out.push('ɚ');
                 } else {
                     out.push('ɹ');
                 }
             }
-            "Y" => out.push('j'),
-            "G" => out.push('ɡ'), // U+0261
-            other => out.push_str(&other.to_ascii_lowercase()),
+            arpa::Y => out.push('j'),
+            arpa::G => out.push('ɡ'), // U+0261
+            // B D F K L M N P S V W Z: espeak's letter is the symbol's own.
+            _ => out.push(char::from(p.symbol().as_bytes()[0].to_ascii_lowercase())),
         }
     }
     out
+}
+
+/// The pronunciation of a word with `'s` behind it, from that of the word: the
+/// sound of the plural, ᵻz after a sibilant (`busses` → bˈʌsᵻz), s after a
+/// voiceless consonant, z after everything else. The word keeps the vowels it
+/// has at its end (`ladies` → lˈeɪdiz).
+fn possessive(mut ipa: String) -> String {
+    // Stressed ɜː keeps its ɹ word-finally only, and is not final any more.
+    if ipa.ends_with("ɜːɹ") {
+        ipa.pop();
+    }
+    ipa.push_str(match ipa.chars().next_back() {
+        // tʃ and dʒ end in these too.
+        Some('s' | 'z' | 'ʃ' | 'ʒ') => "ᵻz",
+        Some('p' | 't' | 'k' | 'f' | 'θ') => "s",
+        _ => "z",
+    });
+    ipa
 }
 
 /// Is phone `i` the vowel of a spelled suffix (`-es`, `-ed`) in second-last
@@ -634,8 +698,8 @@ fn espeak_lexical_exceptions(word: &str) -> Option<&'static str> {
 /// Closed-class words espeak reduces, de-stresses, or secondary-stresses —
 /// exactly the words whose CMU entries (always primary-stressed) diverge
 /// from espeak. `["", ""]` never occurs; `[x, ""]` means no vowel variant.
-fn function_words() -> HashMap<&'static str, [&'static str; 2]> {
-    let mut m = HashMap::new();
+fn function_words() -> WordMap<&'static str, [&'static str; 2]> {
+    let mut m = WordMap::default();
     let mut put = |w: &'static str, a: &'static str, b: &'static str| {
         m.insert(w, [a, if b.is_empty() { a } else { b }]);
     };
@@ -754,8 +818,8 @@ fn function_words() -> HashMap<&'static str, [&'static str; 2]> {
 /// Word pairs espeak fuses into one token, with internal sandhi that plain
 /// concatenation would not produce (`of a` → əvə, `at a` → æɾə). Only pairs
 /// OBSERVED in the train fixtures — no invented generalizations.
-fn collocations() -> HashMap<(&'static str, &'static str), [&'static str; 2]> {
-    let mut m = HashMap::new();
+fn collocations() -> WordMap<(&'static str, &'static str), [&'static str; 2]> {
+    let mut m = WordMap::default();
     let mut put = |a: &'static str, b: &'static str, x: &'static str, y: &'static str| {
         m.insert((a, b), [x, if y.is_empty() { x } else { y }]);
     };
@@ -812,7 +876,11 @@ easy IY1 Z IY0\n\
 eyes AY1 Z\n\
 buyer B AY1 ER0\n\
 sand S AE1 N D\n\
-edge EH1 JH\n";
+edge EH1 JH\n\
+boss's B AO1 S IH0 Z\n\
+fur F ER1\n\
+hour AW1 ER0\n\
+wind W AY1 N D\n";
         let path = std::env::temp_dir().join(format!(
             "ffai_phonemize_test_{}_{unique}.dict",
             std::process::id()
@@ -869,10 +937,100 @@ edge EH1 JH\n";
         assert_eq!(p.phonemize("to the edge").unwrap(), "tə ðɪʲ ˈɛdʒ");
     }
 
+    /// The word tables hold no empty form, so a function word never falls
+    /// through to the dictionary, where it is not looked for.
+    #[test]
+    fn a_function_word_always_has_a_form() {
+        let p = phonemizer();
+        assert!(p.function_words.values().flatten().all(|f| !f.is_empty()));
+        let known = p.look_up("here");
+        assert!(known.forms.is_some() && known.phones.is_none());
+        let known = p.look_up("girl");
+        assert!(known.forms.is_none() && known.phones.is_some());
+    }
+
+    /// `it’s` as word processors write it: one word, not `it` and the letter s.
+    #[test]
+    fn a_typographic_apostrophe_does_not_split_the_word() {
+        let p = phonemizer();
+        let plain = p.phonemize("it's a small 'canoe'").unwrap();
+        assert!(plain.starts_with("ɪts "), "{plain}");
+        assert_eq!(
+            p.phonemize("it\u{2019}s a small \u{2018}canoe\u{2019}")
+                .unwrap(),
+            plain
+        );
+    }
+
+    /// A possessive the dictionary does not list is the word it does list and the
+    /// sound of the ending, in either spelling of the apostrophe.
+    #[test]
+    fn an_unlisted_possessive_keeps_the_word() {
+        let p = phonemizer();
+        for (text, want) in [
+            ("canoe's", "kənˈuːz"),
+            ("abrupt's", "ɐbɹˈʌpts"),
+            ("smooth's", "smˈuːðz"),
+            ("birch's", "bˈɜːtʃᵻz"),
+            ("edge's", "ˈɛdʒᵻz"),
+            ("easy's", "ˈiːziz"),
+            ("water's", "wˈɔːɾɚz"),
+            ("fur's", "fˈɜːz"),
+            // The word's own exception holds for its possessive.
+            ("wind's", "wˈɪndz"),
+            // Listed as it stands: the dictionary's word for it.
+            ("boss's", "bˈɔsɪz"),
+            // The first sound is the word's, not its first letter's.
+            ("the hour's", "ðɪʲ ˈaʊɚz"),
+        ] {
+            assert_eq!(p.phonemize(text).unwrap(), want, "{text}");
+            let typographic = text.replace('\'', "\u{2019}");
+            assert_eq!(p.phonemize(&typographic).unwrap(), want, "{typographic}");
+        }
+        // In no table with or without the ending: the letter rules, as before.
+        let known = p.look_up("zorblat's");
+        assert!(known.phones.is_none() && known.stem.is_none());
+    }
+
+    /// Two numbers with a foot or minute mark between them are two words.
+    #[test]
+    fn a_mark_between_numbers_separates_them() {
+        for (text, want) in [
+            ("5\u{2019}10\u{201d} tall.", "five ten tall ."),
+            ("5'10\" tall.", "five ten tall ."),
+            ("40\u{b0}26\u{2019}46\u{201d}", "forty twenty six forty six"),
+        ] {
+            let words: Vec<String> = tokenize(&normalize(text))
+                .into_iter()
+                .map(|t| match t {
+                    Token::Word(w) => w,
+                    Token::Punct(c) => c.to_string(),
+                })
+                .collect();
+            assert_eq!(words.join(" "), want, "{text}");
+        }
+    }
+
     #[test]
     fn oov_words_produce_something_speakable_not_an_error() {
         let p = phonemizer();
         let out = p.phonemize("zorblat").unwrap();
         assert!(out.starts_with('ˈ') && out.len() > 3, "{out}");
+    }
+
+    #[test]
+    fn a_consonant_without_a_rule_is_its_own_letter() {
+        // The arm without a name in `arpa_to_espeak` writes one byte. Every
+        // symbol it takes has to be one letter, or the rest would be lost.
+        const RULED: [&str; 12] = [
+            "T", "CH", "JH", "SH", "ZH", "TH", "DH", "NG", "HH", "R", "Y", "G",
+        ];
+        for (sym, name) in (0u8..).zip(crate::tts::lexicon::SYMBOLS) {
+            let phone = Phone { sym, stress: 0 };
+            if phone.is_vowel() || RULED.contains(name) {
+                continue;
+            }
+            assert_eq!(arpa_to_espeak("x", &[phone]), name.to_ascii_lowercase());
+        }
     }
 }

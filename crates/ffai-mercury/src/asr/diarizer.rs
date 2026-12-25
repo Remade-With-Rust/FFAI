@@ -382,8 +382,6 @@ impl Diarizer {
         }
     }
 
-    /// Shared front half: window -> features -> embedding, dropping whatever
-    /// fails rather than substituting a zero vector.
     /// The sample rate the speaker front end expects.
     pub const fn sample_rate(&self) -> usize {
         self.sample_rate
@@ -401,6 +399,8 @@ impl Diarizer {
         self.model.embed(feats, frames)
     }
 
+    /// Shared front half: window -> features -> embedding, dropping whatever
+    /// fails rather than substituting a zero vector.
     fn embed_windows(
         &self,
         samples: &[f32],
