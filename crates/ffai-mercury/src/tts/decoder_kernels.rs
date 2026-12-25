@@ -1283,13 +1283,15 @@ impl FlatFlow {
                         let src = &h[ci * len..(ci + 1) * len];
                         for j in 0..k {
                             let row = &mut cols[(ci * k + j) * len..(ci * k + j + 1) * len];
+                            // A very short input has fewer frames than the
+                            // padding: the row is then all edge.
                             let off = j as isize - pad as isize;
                             if off >= 0 {
-                                let o = off as usize;
+                                let o = (off as usize).min(len);
                                 row[..len - o].copy_from_slice(&src[o..]);
                                 row[len - o..].iter_mut().for_each(|v| *v = 0.0);
                             } else {
-                                let o = (-off) as usize;
+                                let o = ((-off) as usize).min(len);
                                 row[..o].iter_mut().for_each(|v| *v = 0.0);
                                 row[o..].copy_from_slice(&src[..len - o]);
                             }
@@ -1583,6 +1585,18 @@ mod tests {
         assert!(tiny_flow(8).is_ok());
         for rows in [4usize, 5, 7, 9] {
             assert!(tiny_flow(rows).is_err(), "{rows} rows were accepted");
+        }
+    }
+
+    #[test]
+    fn flow_runs_on_fewer_frames_than_the_padding() {
+        let flow = tiny_flow(8).unwrap();
+        for len in [1usize, 2, 3] {
+            let start: Vec<f32> = (0..4 * len).map(|i| i as f32 + 1.0).collect();
+            let mut z = start.clone();
+            flow.run(&mut z, len).unwrap();
+            // Zero weights leave only the four channel flips, which cancel.
+            assert_eq!(z, start, "{len} frames");
         }
     }
 
