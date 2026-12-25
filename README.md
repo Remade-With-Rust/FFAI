@@ -59,11 +59,25 @@ the same weights, the same inputs and the same decoding settings, on CPU.
 | **Diana** | Tracking | Ultralytics ByteTrack | — | no ReID model | **218 ID switches vs 800** |
 | **Argus** | Captioning | `transformers` | preprocessing **2.6× faster**; whole caption 1.20× slower | — | caption **byte-identical** |
 
-**The latest releases do the same work with less of it.** These are
-deterministic counts (callgrind instructions on one core, or bytes written),
-not timings, and the output stays byte-identical. Wall time on the new
-releases has not been re-measured, so the speed column above comes from the
-previous release of each engine.
+**The newest releases take less time than the ones before.** Each line is the
+code before the changes against the code after them, 100 pairs of runs taken in
+turn on the same GitHub runner. The ranges cover the AMD and Intel processors
+measured. The comparisons in the table above were made before these changes and
+have not been repeated.
+
+| Release | Operation | One core | Several cores |
+|---|---|---:|---:|
+| `ffai-mercury` 1.2.3 | transcribing speech | **−8 to −12 %** | −5 to −11 % |
+| `ffai-mercury` 1.2.3 | who speaks when | **−21 to −75 %** | −26 to −67 % |
+| `ffai-mercury` 1.2.3 | speech synthesis, last of three steps | **−13 to −27 %** | −3 to −4 % |
+| `ffai-carmenta` 0.14.2 | reading a page | **−20 to −23 %** | −17 to −20 % |
+| `ffai-carmenta` 0.14.2 | live video | **−10 to −24 %** | −5 to −17 % |
+| `ffai-diana` 0.11.3 | depth map | **−38 %** | −41 % |
+| `ffai-diana` 0.11.3 | detection | **−4 to −7 %** | −7 to −14 % |
+| `ffai-argus` 0.11.0 | short caption, picture to text | **−15 to −22 %** | −44 to −46 % |
+
+Earlier releases were counted rather than timed (callgrind instructions on one
+core, or bytes written):
 
 | Release | Workload | Work counted |
 |---|---|---:|
@@ -217,9 +231,9 @@ resampler exactly.
 
 - **0.10.1** executes **24.2 % fewer instructions per prefill, 15.3 % fewer per
   decoded token, 8.7 % fewer per caption**, 85.1 % fewer in preprocessing and
-  58.7 % fewer in prompt assembly. The caption, the decode tokens and the
-  preprocessed bytes are unchanged. Wall time has not been re-measured since
-  0.10.0.
+  58.7 % fewer in prompt assembly.
+- **0.11.0** writes a short caption in **15 to 22 % less time** on one core and 44
+  to 46 % less on several. The reference caption is unchanged.
 - On 0.10.0, preprocessing is **2.6× faster** than `transformers`, and a whole
   caption is 1.20× slower, with the gap in the vision tower.
 - Video captions stream to `.srt`, `.vtt` or `.json` one window at a time, so

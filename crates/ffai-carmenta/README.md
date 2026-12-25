@@ -267,6 +267,26 @@ tilt-sensitive line grouping, with deskew as the named fix. `auto_orient`
 handles quarter turns and `deskew` small tilt (measured on rendered and
 synthetic-photo pages; not yet re-run on the receipt corpus).
 
+## What 0.14.2 made faster
+
+| operation | one core, AMD EPYC 9V45 | one core, Intel Xeon 6975P-C | several cores, AMD / Intel |
+|---|---:|---:|---:|
+| reading a page | **−23 %** | **−20 %** | −20 / −17 % |
+| finding the lines | −31 % | −19 % | −20 / −12 % |
+| reading a line | **−32 %** | **−36 %** | −20 / −25 % |
+| finding text with CRAFT | **−58 %** | **−48 %** | −23 / −31 % |
+| preparing a picture | −58 % | −69 % | not measured |
+| live video | −10 % | −24 % | −5 / −17 % |
+
+Measured on GitHub's runners in December 2026: the code just before these
+changes against the code after them, 100 pairs of runs each, taken in turn on the
+same machine. A second copy of the old code differed from the first by at most
+1 %. ARM was not timed. The recognised
+text on the test pictures is the same; the scores behind it differ in their last
+digits.
+**The comparisons with other engines on this page were made before these changes
+and have not been repeated.**
+
 ## Status: `experimental`, honestly
 
 Documents are the strongest surface: 1651/1651 pages processed with zero
