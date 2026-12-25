@@ -1557,6 +1557,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn the_avx2_planes_row_matches_scalar() {
         if !have_avx2() {
