@@ -30,9 +30,10 @@
 //!
 //! The transforms cost ~10 instructions per input element per channel and
 //! ~8 per output element per channel, independent of the other channel count,
-//! while the GEMM saving scales with `Ci * Co`. Below `MIN_CHANNELS` the
-//! transforms cost more than the GEMM saves (measured on the n tier's
-//! 64-channel 80x112 convs: break-even), so those stay on the GEMM path.
+//! while the GEMM saving scales with `Ci * Co`. So there is a width below
+//! which the transforms cost more than the GEMM saves, and convolutions
+//! narrower than [`MIN_CHANNELS`] stay on the GEMM path. (An early
+//! measurement had the n tier's 64-channel 80x112 convolutions at break-even.)
 
 use candle_core::{Result, Tensor};
 
@@ -56,26 +57,17 @@ pub fn applies(c_in: usize, c_out: usize, stride: usize) -> bool {
 /// (Co, Ci, 3, 3)`. Returns `(1, Co, H, W)` with bias and `SiLU` applied by
 /// the shared in-place epilogue.
 pub fn conv3x3_winograd(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>, act: bool, res: Option<&Tensor>) -> Result<Tensor> {
-    let (n, c_in, h, w) = x.dims4()?;
-    debug_assert_eq!(n, 1, "batch 1 is the only shape this engine runs");
+    let (n, _, h, w) = x.dims4()?;
     let c_out = weight.dim(0)?;
-    let (th, tw) = (h.div_ceil(2), w.div_ceil(2));
-    let t = th * tw;
-
-    // V: (16, Ci, T)
-    let v = crate::profile::timed(|p| &p.im2col, || {
-        crate::cpuop::SliceOp::new("ffai-winograd-in", move |xs, _| {
-            Ok((input_transform(xs, c_in, h, w, th, tw), (16, c_in, t).into()))
-        })
-        .run(x)
-    })?;
-    // U: (16, Co, Ci), once per weight.
-    let u = filter_cached(weight, c_out, c_in)?;
-    // M: (16, Co, T) — sixteen GEMMs in one batched call.
-    let m = crate::profile::timed(|p| &p.gemm, || crate::cpuop::matmul2_batched(&u, &v))?;
+    let avx2 = crate::silu::avx2_enabled();
+    let m = products(x, weight, avx2)?;
     // Y: (Co, H*W)
     let y = crate::cpuop::SliceOp::new("ffai-winograd-out", move |ms, _| {
-        Ok((output_transform(ms, c_out, h, w, th, tw), (c_out, h * w).into()))
+        // SAFETY: `output_transform` writes every (co, oy, ox).
+        #[allow(unsafe_code)]
+        let mut out = unsafe { crate::cpuop::uninit_f32(c_out * h * w) };
+        output_transform(ms, c_out, h, w, &mut out, avx2);
+        Ok((out, (c_out, h * w).into()))
     })
     .run(&m)?;
     let bias_v = match bias {
@@ -89,8 +81,208 @@ pub fn conv3x3_winograd(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>, act:
     y.reshape((n, c_out, h, w))
 }
 
+/// The raw convolution (no bias, no activation) written into channels
+/// `c0 .. c0 + Co` of `dst`, a contiguous `(C, H*W)` buffer that `x` may be
+/// another part of.
+pub(crate) fn conv3x3_winograd_into(x: &Tensor, weight: &Tensor, dst: &Tensor, c0: usize) -> Result<()> {
+    let (_, _, h, w) = x.dims4()?;
+    let c_out = weight.dim(0)?;
+    let avx2 = crate::silu::avx2_enabled();
+    let m = products(x, weight, avx2)?;
+    dst.inplace_op2(&m, &OutputInto { c0, c_out, h, w, avx2 })
+}
+
+struct OutputInto {
+    c0: usize,
+    c_out: usize,
+    h: usize,
+    w: usize,
+    avx2: bool,
+}
+
+impl candle_core::InplaceOp2 for OutputInto {
+    fn name(&self) -> &'static str {
+        "ffai-winograd-out-into"
+    }
+
+    fn cpu_fwd(
+        &self,
+        s1: &mut candle_core::CpuStorage,
+        l1: &candle_core::Layout,
+        s2: &candle_core::CpuStorage,
+        l2: &candle_core::Layout,
+    ) -> Result<()> {
+        let ms = crate::cpuop::contiguous_f32(s2, l2)?;
+        let candle_core::CpuStorage::F32(buf) = s1 else {
+            candle_core::bail!("winograd output: expected f32 storage");
+        };
+        let Some((lo, hi)) = l1.contiguous_offsets() else {
+            candle_core::bail!("winograd output: non-contiguous destination");
+        };
+        let Self { c0, c_out, h, w, avx2 } = *self;
+        let hw = h * w;
+        let Some(slot) = buf[lo..hi].get_mut(c0 * hw..(c0 + c_out) * hw) else {
+            candle_core::bail!("winograd output: channels {c0}+{c_out} of {hw} outside {} elements", hi - lo);
+        };
+        output_transform(ms, c_out, h, w, slot, avx2);
+        Ok(())
+    }
+}
+
+/// `M (16, Co, T)`: transform the input, multiply by the cached filter.
+fn products(x: &Tensor, weight: &Tensor, avx2: bool) -> Result<Tensor> {
+    let (n, c_in, h, w) = x.dims4()?;
+    debug_assert_eq!(n, 1, "batch 1 is the only shape this engine runs");
+    let c_out = weight.dim(0)?;
+    let t = h.div_ceil(2) * w.div_ceil(2);
+
+    // V: (16, Ci, T)
+    let v = crate::profile::timed(|p| &p.im2col, || {
+        crate::cpuop::SliceOp::new("ffai-winograd-in", move |xs, _| {
+            Ok((input_transform(xs, c_in, h, w, avx2), (16, c_in, t).into()))
+        })
+        .run(x)
+    })?;
+    // U: (16, Co, Ci), once per weight.
+    let u = filter_cached(weight, c_out, c_in)?;
+    // M: (16, Co, T) — sixteen GEMMs in one batched call.
+    crate::profile::timed(|p| &p.gemm, || crate::cpuop::matmul2_batched(&u, &v))
+}
+
+/// Split one source row into padded halves of `w.div_ceil(2) + 1` floats:
+/// `o = [0, row[1], row[3], ..]` and `e = [row[0], row[2], ..]`, zero from the
+/// end of the data on.
+fn split_row(row: &[f32], e: &mut [f32], o: &mut [f32]) {
+    let w = row.len();
+    // Only the PAD cells are zeroed; the data cells are written by the
+    // split. Both rows were zero-filled in full and then overwritten
+    // — two constant fills of the input per convolution.
+    let half = w / 2;
+    for ((ed, od), pair) in e[..half].iter_mut().zip(&mut o[1..=half]).zip(row.chunks_exact(2)) {
+        *ed = pair[0];
+        *od = pair[1];
+    }
+    // The cells that hold no pair: the pads, and the last sample of an odd
+    // width.
+    o[0] = 0.0;
+    o[half + 1..].fill(0.0);
+    if w % 2 == 1 {
+        e[half] = row[w - 1];
+        e[half + 1..].fill(0.0);
+    } else {
+        e[half..].fill(0.0);
+    }
+}
+
 /// `V[ξ][ci][tile] = (Bᵀ d B)[ξ]` for every channel and 4x4 input tile (zero
-/// padded by one on every side).
+/// padded by one on every side), laid out `(16, Ci, T)`. `avx2` says the CPU
+/// has it.
+#[cfg(target_arch = "x86_64")]
+fn input_transform(xs: &[f32], c_in: usize, h: usize, w: usize, avx2: bool) -> Vec<f32> {
+    use crate::winograd_x86::{self, sse2, Forward};
+    let avx2 = avx2 && w >= winograd_x86::AVX2_MIN_WIDTH;
+    let (th, tw) = (h.div_ceil(2), w.div_ceil(2));
+    let t = th * tw;
+    let n = 16 * c_in * t;
+    // SAFETY: `forward` writes all sixteen planes of every channel.
+    #[allow(unsafe_code)]
+    let mut v = unsafe { crate::cpuop::uninit_f32(n) };
+    if n == 0 {
+        return v;
+    }
+    let pw = tw + 1;
+    // The last row stays zero: it stands for the rows above and below.
+    let mut odd = vec![0f32; (h + 1) * pw];
+    let mut even = vec![0f32; (h + 1) * pw];
+    let out = v.as_mut_ptr();
+    for (ci, plane) in xs[..c_in * h * w].chunks_exact(h * w).enumerate() {
+        if avx2 {
+            // SAFETY: `plane` is `h * w` floats, `even` and `odd` are `h + 1`
+            // rows of `pw`; `avx2` implies `w >= 16` above and was checked by
+            // the caller.
+            #[allow(unsafe_code)]
+            unsafe {
+                winograd_x86::split_plane_avx2(h, w, plane.as_ptr(), even.as_mut_ptr(), odd.as_mut_ptr());
+            }
+        } else {
+            for ((row, e), o) in plane.chunks_exact(w).zip(even.chunks_exact_mut(pw)).zip(odd.chunks_exact_mut(pw)) {
+                split_row(row, e, o);
+            }
+        }
+        // SAFETY: `odd` and `even` are sized just above as `Forward` asks;
+        // output plane `k` of channel `ci` is `k * c_in * t + ci * t ..`
+        // `+ t`, inside `v` for `k < 16`; SSE2 is part of `x86_64`
+        // and `avx2` was checked by the caller.
+        #[allow(unsafe_code)]
+        unsafe {
+            let p = Forward {
+                odd: odd.as_ptr(),
+                even: even.as_ptr(),
+                out: out.add(ci * t),
+                stride: c_in * t,
+                h,
+                th,
+                tw,
+            };
+            if avx2 {
+                winograd_x86::avx2::forward(&p);
+            } else {
+                sse2::forward(&p);
+            }
+        }
+    }
+    v
+}
+
+/// `Y = Aᵀ M A` per (co, tile), written over the whole of `out: (Co, H, W)`.
+/// `avx2` says the CPU has it.
+#[cfg(target_arch = "x86_64")]
+fn output_transform(ms: &[f32], c_out: usize, h: usize, w: usize, out: &mut [f32], avx2: bool) {
+    use crate::winograd_x86::{self, sse2, Inverse};
+    let avx2 = avx2 && w >= winograd_x86::AVX2_MIN_WIDTH;
+    let (th, tw) = (h.div_ceil(2), w.div_ceil(2));
+    let t = th * tw;
+    let ms = &ms[..16 * c_out * t];
+    let out = &mut out[..c_out * h * w];
+    if out.is_empty() {
+        return;
+    }
+    for (co, plane) in out.chunks_exact_mut(h * w).enumerate() {
+        // SAFETY: input plane `k` of channel `co` is `k * c_out * t + co * t ..`
+        // `+ t`, inside `ms` for `k < 16`; `plane` is exactly `h * w`; SSE2 is
+        // part of `x86_64` and `avx2` was checked by the caller.
+        #[allow(unsafe_code)]
+        unsafe {
+            let p = Inverse {
+                m: ms.as_ptr().add(co * t),
+                stride: c_out * t,
+                out: plane.as_mut_ptr(),
+                h,
+                w,
+                th,
+                tw,
+            };
+            if avx2 {
+                winograd_x86::avx2::inverse(&p);
+            } else {
+                sse2::inverse(&p);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn input_transform(xs: &[f32], c_in: usize, h: usize, w: usize, _avx2: bool) -> Vec<f32> {
+    input_transform_portable(xs, c_in, h, w)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn output_transform(ms: &[f32], c_out: usize, h: usize, w: usize, out: &mut [f32], _avx2: bool) {
+    output_transform_portable(ms, c_out, h, w, out);
+}
+
+/// The forward transform in safe Rust: the only form off `x86_64`, and the
+/// oracle of the vector form there.
 ///
 /// Structure-of-arrays over the tiles of one tile row: with each source row
 /// split into its even and odd samples, the four columns of every tile are
@@ -99,7 +291,9 @@ pub fn conv3x3_winograd(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>, act:
 /// transform is 32 slice-wide adds per tile row and vectorizes. The first
 /// version gathered 4x4 scalars per tile through `Option` rows and measured
 /// slower than the GEMM it displaced.
-fn input_transform(xs: &[f32], c_in: usize, h: usize, w: usize, th: usize, tw: usize) -> Vec<f32> {
+#[cfg(any(test, not(target_arch = "x86_64")))]
+fn input_transform_portable(xs: &[f32], c_in: usize, h: usize, w: usize) -> Vec<f32> {
+    let (th, tw) = (h.div_ceil(2), w.div_ceil(2));
     let t = th * tw;
     let hw = h * w;
     // SAFETY: every (k, l, ci, ty, tx) entry is written by the loops below.
@@ -117,25 +311,7 @@ fn input_transform(xs: &[f32], c_in: usize, h: usize, w: usize, th: usize, tw: u
         let plane = &xs[ci * hw..(ci + 1) * hw];
         for (y, row) in plane.chunks_exact(w).enumerate() {
             let (o, e) = (&mut odd_p[y * pw..(y + 1) * pw], &mut even_p[y * pw..(y + 1) * pw]);
-            // Only the PAD cells are zeroed; the data cells are written by the
-            // split. Both rows were zero-filled in full and then overwritten
-            // — two constant fills of the input per convolution.
-            let half = w / 2;
-            {
-                let (ed, od) = (&mut e[..half], &mut o[1..=half]);
-                for ((ed, od), pair) in ed.iter_mut().zip(od.iter_mut()).zip(row.chunks_exact(2)) {
-                    *ed = pair[0];
-                    *od = pair[1];
-                }
-            }
-            o[0] = 0.0;
-            o[half + 1..].fill(0.0);
-            if w % 2 == 1 {
-                e[half] = row[w - 1];
-                e[half + 1..].fill(0.0);
-            } else {
-                e[half..].fill(0.0);
-            }
+            split_row(row, e, o);
         }
         for ty in 0..th {
             // The four source rows of this tile row, resolved ONCE: the odd
@@ -216,18 +392,17 @@ fn input_transform(xs: &[f32], c_in: usize, h: usize, w: usize, th: usize, tw: u
     v
 }
 
-/// `Y = Aᵀ M A` per (co, tile), written into `(Co, H, W)`.
+/// The inverse transform in safe Rust; same role as
+/// [`input_transform_portable`].
 ///
 /// Same structure-of-arrays: for one (co, ty) the sixteen `M[ξ]` are
 /// contiguous slices over `tx`, the 2x2 results are four slices, and each
 /// output row is the interleave of two of them.
-fn output_transform(ms: &[f32], c_out: usize, h: usize, w: usize, th: usize, tw: usize) -> Vec<f32> {
+#[cfg(any(test, not(target_arch = "x86_64")))]
+fn output_transform_portable(ms: &[f32], c_out: usize, h: usize, w: usize, out: &mut [f32]) {
+    let (th, tw) = (h.div_ceil(2), w.div_ceil(2));
     let t = th * tw;
     let hw = h * w;
-    // SAFETY: every (co, oy, ox) is written by the interleave below (rows
-    // `oy < h`, the paired columns and the odd tail).
-    #[allow(unsafe_code)]
-    let mut out = unsafe { crate::cpuop::uninit_f32(c_out * hw) };
     let s = c_out * t;
     let mut tmp = vec![0f32; 8 * tw];
     let mut y = vec![0f32; 4 * tw];
@@ -276,18 +451,17 @@ fn output_transform(ms: &[f32], c_out: usize, h: usize, w: usize, th: usize, tw:
             }
         }
     }
-    out
 }
+
+/// The filters of [`filter_cached`]; a layer's own go with it, see
+/// [`crate::conv3x3::CachedWeight`].
+pub(crate) static FILTERS: crate::conv3x3::WeightCache = std::sync::Mutex::new(None);
 
 /// `U = G g Gᵀ` for every (co, ci), laid out `(16, Co, Ci)`, cached per weight.
 fn filter_cached(weight: &Tensor, c_out: usize, c_in: usize) -> Result<Tensor> {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-    static CACHE: Mutex<Option<HashMap<candle_core::TensorId, Tensor>>> = Mutex::new(None);
-
     let key = weight.id();
-    let mut g = CACHE.lock().unwrap();
-    let map = g.get_or_insert_with(HashMap::new);
+    let mut g = FILTERS.lock().unwrap();
+    let map = g.get_or_insert_with(std::collections::HashMap::new);
     if let Some(t) = map.get(&key) {
         return Ok(t.clone());
     }
@@ -326,12 +500,66 @@ mod tests {
     use super::*;
     use candle_core::Device;
 
+    /// Uniform noise in `-2..2` with some signed zeros, from a fixed seed.
+    fn noise(n: usize, seed: u32) -> Vec<f32> {
+        let mut s = seed | 1;
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                match s % 11 {
+                    0 => 0.0,
+                    1 => -0.0,
+                    _ => (s >> 8) as f32 / (1u32 << 22) as f32 - 2.0,
+                }
+            })
+            .collect()
+    }
+
+    /// The planes every transform must agree on: each remainder of a vector
+    /// in both directions, widths below one vector, odd and even sizes, and
+    /// the shapes the models use.
+    fn plane_sizes() -> Vec<(usize, usize)> {
+        let mut v: Vec<(usize, usize)> = (1..=40).map(|w| (1 + w % 5, w)).collect();
+        v.extend((1..=9).map(|h| (h, 10)));
+        v.extend([(15, 20), (30, 40), (15, 27), (20, 80)]);
+        v
+    }
+
+    #[test]
+    fn transforms_match_scalar() {
+        for (i, (h, w)) in plane_sizes().into_iter().enumerate() {
+            let c = 1 + i % 3;
+            let xs = noise(c * h * w, 1 + i as u32);
+            let ms = noise(16 * c * h.div_ceil(2) * w.div_ceil(2), 1000 + i as u32);
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            let forward = bits(&input_transform_portable(&xs, c, h, w));
+            let mut want = vec![f32::NAN; c * h * w];
+            output_transform_portable(&ms, c, h, w, &mut want);
+            // Without AVX2 the second round repeats the first.
+            for avx2 in [false, crate::silu_avx2::available()] {
+                assert_eq!(bits(&input_transform(&xs, c, h, w, avx2)), forward, "forward {c}x{h}x{w} avx2={avx2}");
+                let mut got = vec![f32::NAN; c * h * w];
+                output_transform(&ms, c, h, w, &mut got, avx2);
+                assert_eq!(bits(&got), bits(&want), "inverse {c}x{h}x{w} avx2={avx2}");
+            }
+        }
+    }
+
     /// The GEMM path is the oracle: Winograd must agree to a tolerance that
     /// is tight for f32 reassociation and loose for nothing else.
     #[test]
     fn matches_the_gemm_path_within_tolerance() {
         let dev = Device::Cpu;
-        for &(c_in, c_out, h, w) in &[(96, 128, 9, 11), (128, 96, 8, 8), (100, 100, 1, 1), (96, 96, 3, 2)] {
+        for &(c_in, c_out, h, w) in &[
+            (16, 16, 12, 17),
+            (16, 32, 20, 33),
+            (96, 128, 9, 11),
+            (128, 96, 8, 8),
+            (100, 100, 1, 1),
+            (96, 96, 3, 2),
+        ] {
             let x = Tensor::randn(0f32, 1.0, (1, c_in, h, w), &dev).unwrap();
             let wt = (Tensor::randn(0f32, 1.0, (c_out, c_in, 3, 3), &dev).unwrap() * 0.1).unwrap();
             let b = Tensor::randn(0f32, 1.0, c_out, &dev).unwrap();

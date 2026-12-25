@@ -35,16 +35,33 @@ pub fn bilinear2x_align_corners(x: &Tensor) -> Result<Tensor> {
     let (n, c, h, w) = x.dims4()?;
     let (oh, ow) = (h * 2, w * 2);
     let xs = x.flatten_all()?.to_vec1::<f32>()?;
-    let mut out = vec![0f32; n * c * oh * ow];
+    // SAFETY: the loops below write every row of every plane.
+    #[allow(unsafe_code)]
+    let mut out = unsafe { crate::cpuop::uninit_f32(n * c * oh * ow) };
 
     // Corner-pinned scale. Guard the degenerate 1-pixel axis, where the
     // formula divides by zero and every output must simply repeat the input.
     let sy = if oh > 1 { (h as f32 - 1.0) / (oh as f32 - 1.0) } else { 0.0 };
     let sx = if ow > 1 { (w as f32 - 1.0) / (ow as f32 - 1.0) } else { 0.0 };
 
+    // The two source columns and their weights depend on `ox` alone, so they
+    // are worked out once and not for every row of every channel.
+    let columns: Vec<Column> = (0..ow)
+        .map(|ox| {
+            let (x0u, tx) = ffai_core::fastmath::floor_frac_nonneg(ox as f32 * sx);
+            let x0 = (x0u as usize).min(w - 1);
+            Column { x0, x1: (x0 + 1).min(w - 1), near: 1.0 - tx, far: tx }
+        })
+        .collect();
+
+    // The two source rows an output row mixes, already interpolated along x.
+    // They are neighbours, so their parity tells which slot holds which, and a
+    // row stays there for every output row that reads it.
+    let mut lerped = [vec![0f32; ow], vec![0f32; ow]];
     for plane in 0..n * c {
         let src = &xs[plane * h * w..(plane + 1) * h * w];
         let dst = &mut out[plane * oh * ow..(plane + 1) * oh * ow];
+        let mut held = [usize::MAX; 2];
         for oy in 0..oh {
             let fy = oy as f32 * sy;
             let (y0u, ty) = ffai_core::fastmath::floor_frac_nonneg(fy);
@@ -55,21 +72,35 @@ pub fn bilinear2x_align_corners(x: &Tensor) -> Result<Tensor> {
             // `h - 1` in f32, the old code indexed out of bounds and panicked.
             let y0 = (y0u as usize).min(h - 1);
             let y1 = (y0 + 1).min(h - 1);
-            let row0 = &src[y0 * w..][..w];
-            let row1 = &src[y1 * w..][..w];
+            for y in [y0, y1] {
+                if held[y % 2] != y {
+                    held[y % 2] = y;
+                    let row = &src[y * w..][..w];
+                    for (d, k) in lerped[y % 2].iter_mut().zip(&columns) {
+                        // SAFETY: `x0` and `x1` were limited to `w - 1` when
+                        // the table was built, and the row is `w` long.
+                        #[allow(unsafe_code)]
+                        let (a, b) = unsafe { (*row.get_unchecked(k.x0), *row.get_unchecked(k.x1)) };
+                        *d = a * k.near + b * k.far;
+                    }
+                }
+            }
+            let (top, bot) = (&lerped[y0 % 2], &lerped[y1 % 2]);
             let drow = &mut dst[oy * ow..][..ow];
-            for ox in 0..ow {
-                let fx = ox as f32 * sx;
-                let (x0u, tx) = ffai_core::fastmath::floor_frac_nonneg(fx);
-                let x0 = (x0u as usize).min(w - 1);
-                let x1 = (x0 + 1).min(w - 1);
-                let top = row0[x0] * (1.0 - tx) + row0[x1] * tx;
-                let bot = row1[x0] * (1.0 - tx) + row1[x1] * tx;
-                drow[ox] = top * (1.0 - ty) + bot * ty;
+            for ((d, &top), &bot) in drow.iter_mut().zip(top).zip(bot) {
+                *d = top * (1.0 - ty) + bot * ty;
             }
         }
     }
     Tensor::from_vec(out, (n, c, oh, ow), x.device())
+}
+
+/// Where one output column of the upsample reads, and with what weights.
+struct Column {
+    x0: usize,
+    x1: usize,
+    near: f32,
+    far: f32,
 }
 
 /// `ConvTranspose2d` with `kernel = stride = 2`, `padding = 0`.
@@ -103,32 +134,201 @@ pub fn convtranspose2x(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Re
         None => vec![0f32; c_out],
     };
     let (oh, ow) = (h * 2, w * 2);
-    let mut out = vec![0f32; n * c_out * oh * ow];
+    let dims = (n, c_in, c_out, h, w);
+    #[cfg(target_arch = "x86_64")]
+    if crate::silu::avx2_enabled() {
+        // SAFETY: `avx2_enabled()` verified AVX2 at runtime.
+        #[allow(unsafe_code)]
+        let out = unsafe { convtranspose2x_tiles(&xs, &ws, &bs, dims) };
+        return Tensor::from_vec(out, (n, c_out, oh, ow), x.device());
+    }
+    Tensor::from_vec(convtranspose2x_rows(&xs, &ws, &bs, dims), (n, c_out, oh, ow), x.device())
+}
 
-    for b in 0..n {
-        for oc in 0..c_out {
-            let dst = &mut out[((b * c_out) + oc) * oh * ow..((b * c_out) + oc + 1) * oh * ow];
-            for y in 0..h {
-                for x_ in 0..w {
-                    // One 2x2 tile, four independent sums over c_in.
-                    let mut acc = [bs[oc]; 4];
-                    for ic in 0..c_in {
-                        let v = xs[((b * c_in) + ic) * h * w + y * w + x_];
-                        let wbase = (ic * c_out + oc) * 4;
-                        for (t, a) in acc.iter_mut().enumerate() {
-                            *a += v * ws[wbase + t];
-                        }
+/// Input columns in one tile of [`convtranspose2x_tiles`].
+#[cfg(target_arch = "x86_64")]
+const TILE: usize = 16;
+
+/// [`convtranspose2x_rows`] in tiles of [`TILE`] input columns, whose four
+/// times two accumulator registers never leave the CPU while the input
+/// channels pass.
+///
+/// The input rows of a tile are packed side by side first: every output
+/// channel reads them, and in the tensor they lie one whole plane apart. A
+/// last tile that would run over the row starts early instead; the columns it
+/// repeats get the same values again. Each element is `bias + sum_ic in[ic] *
+/// w[ic]`, `ic` ascending, a multiply and an add that each round, as in the
+/// row form.
+///
+/// aarch64 and wasm32 keep the row form, which vectorizes from source.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+fn convtranspose2x_tiles(
+    xs: &[f32],
+    ws: &[f32],
+    bs: &[f32],
+    (n, c_in, c_out, h, w): (usize, usize, usize, usize, usize),
+) -> Vec<f32> {
+    let (hw, ow) = (h * w, w * 2);
+    // SAFETY: the tiles cover every column of every row of every output
+    // channel, and each writes all of its elements.
+    let mut out = unsafe { crate::cpuop::uninit_f32(n * c_out * hw * 4) };
+    if out.is_empty() {
+        return out;
+    }
+    // The kernels of one output channel next to each other, in the order the
+    // tile reads them.
+    let ws = &ws[..c_in * c_out * 4];
+    let mut taps = Vec::with_capacity(c_in * c_out);
+    for oc in 0..c_out {
+        taps.extend((0..c_in).map(|ic| {
+            let k = &ws[(ic * c_out + oc) * 4..][..4];
+            [k[0], k[1], k[2], k[3]]
+        }));
+    }
+    let mut panel = vec![[0f32; TILE]; c_in];
+    for (b, dst) in out.chunks_exact_mut(c_out * hw * 4).enumerate() {
+        let planes = &xs[b * c_in * hw..][..c_in * hw];
+        for y in 0..h {
+            for x in (0..w).step_by(TILE) {
+                let x = x.min(w.saturating_sub(TILE));
+                for (ic, p) in panel.iter_mut().enumerate() {
+                    let row = &planes[ic * hw + y * w..][..w];
+                    match row[x..].first_chunk() {
+                        Some(whole) => *p = *whole,
+                        // Narrower than a tile: the zeros behind it are not read back.
+                        None => p[..w].copy_from_slice(row),
                     }
-                    for ky in 0..2 {
-                        for kx in 0..2 {
-                            dst[(2 * y + ky) * ow + 2 * x_ + kx] = acc[ky * 2 + kx];
-                        }
+                }
+                for oc in 0..c_out {
+                    let (top, bottom) = dst[oc * hw * 4 + 2 * y * ow..][..2 * ow].split_at_mut(ow);
+                    let (top, bottom) = (&mut top[2 * x..], &mut bottom[2 * x..]);
+                    let k = &taps[oc * c_in..][..c_in];
+                    if let (Some(top), Some(bottom)) = (top.first_chunk_mut(), bottom.first_chunk_mut()) {
+                        tile_avx2(&panel, k, bs[oc], top, bottom);
+                    } else {
+                        let (mut t, mut u) = ([0f32; 2 * TILE], [0f32; 2 * TILE]);
+                        tile_avx2(&panel, k, bs[oc], &mut t, &mut u);
+                        top.copy_from_slice(&t[..ow]);
+                        bottom.copy_from_slice(&u[..ow]);
                     }
                 }
             }
         }
     }
-    Tensor::from_vec(out, (n, c_out, oh, ow), x.device())
+    out
+}
+
+/// One tile of one output channel: `TILE` columns of all the input channels
+/// in `panel`, their kernels in `taps`, and the two output rows.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+fn tile_avx2(panel: &[[f32; TILE]], taps: &[[f32; 4]], bias: f32, top: &mut [f32; 2 * TILE], bottom: &mut [f32; 2 * TILE]) {
+    #[allow(clippy::wildcard_imports)]
+    use std::arch::x86_64::*;
+
+    let start = _mm256_set1_ps(bias);
+    let (mut a0, mut a1, mut a2, mut a3) = ([start; 2], [start; 2], [start; 2], [start; 2]);
+    for (p, k) in panel.iter().zip(taps) {
+        // SAFETY: the two loads cover the 16 floats of `p`.
+        let v = unsafe { [_mm256_loadu_ps(p.as_ptr()), _mm256_loadu_ps(p.as_ptr().add(8))] };
+        let add = |a: &mut [__m256; 2], k: f32| {
+            let k = _mm256_set1_ps(k);
+            a[0] = _mm256_add_ps(a[0], _mm256_mul_ps(v[0], k));
+            a[1] = _mm256_add_ps(a[1], _mm256_mul_ps(v[1], k));
+        };
+        add(&mut a0, k[0]);
+        add(&mut a1, k[1]);
+        add(&mut a2, k[2]);
+        add(&mut a3, k[3]);
+    }
+    // `dst = [a[0], b[0], a[1], b[1], ..]`: the unpacks pair within each half
+    // of a register, the permutes put the halves in order.
+    let interleave = |dst: &mut [f32; 2 * TILE], a: [__m256; 2], b: [__m256; 2]| {
+        for i in 0..2 {
+            let (lo, hi) = (_mm256_unpacklo_ps(a[i], b[i]), _mm256_unpackhi_ps(a[i], b[i]));
+            // SAFETY: `i < 2`, so the two stores end at `16 * i + 16 <= 32`,
+            // the length of `dst`.
+            unsafe {
+                _mm256_storeu_ps(dst.as_mut_ptr().add(16 * i), _mm256_permute2f128_ps::<0x20>(lo, hi));
+                _mm256_storeu_ps(dst.as_mut_ptr().add(16 * i + 8), _mm256_permute2f128_ps::<0x31>(lo, hi));
+            }
+        }
+    };
+    interleave(top, a0, a1);
+    interleave(bottom, a2, a3);
+}
+
+/// [`convtranspose2x`] over plain slices, whole rows at a time.
+///
+/// The four sums of a 2x2 tile are independent, and each is `bias + sum_ic
+/// in[ic] * w[ic]` with `ic` ascending. Written per pixel, the channel loop is
+/// innermost: every step strides one whole plane, checks its bounds, and adds
+/// to four scalars the compiler cannot lane. Here one input ROW is added to
+/// four accumulator rows per channel, so every step is contiguous and
+/// elementwise. Each output element still starts at the bias and takes the
+/// same products in the same channel order, so the bits do not move
+/// (`rows_match_the_per_pixel_form`).
+///
+/// The accumulators are one row long, not one plane: they stay in L1 while
+/// `c_in` rows stream past them.
+fn convtranspose2x_rows(
+    xs: &[f32],
+    ws: &[f32],
+    bs: &[f32],
+    (n, c_in, c_out, h, w): (usize, usize, usize, usize, usize),
+) -> Vec<f32> {
+    let (hw, ow) = (h * w, w * 2);
+    let mut out = vec![0f32; n * c_out * hw * 4];
+    let mut acc = vec![0f32; 4 * w];
+    for b in 0..n {
+        let planes = &xs[b * c_in * hw..(b + 1) * c_in * hw];
+        for oc in 0..c_out {
+            let at = (b * c_out + oc) * hw * 4;
+            let dst = &mut out[at..at + hw * 4];
+            for y in 0..h {
+                acc.fill(bs[oc]);
+                let (a01, a23) = acc.split_at_mut(2 * w);
+                let (a0, a1) = a01.split_at_mut(w);
+                let (a2, a3) = a23.split_at_mut(w);
+                for ic in 0..c_in {
+                    let row = &planes[ic * hw + y * w..][..w];
+                    let k = &ws[(ic * c_out + oc) * 4..][..4];
+                    add_scaled4(row, [k[0], k[1], k[2], k[3]], a0, a1, a2, a3);
+                }
+                let (top, bottom) = dst[2 * y * ow..][..2 * ow].split_at_mut(ow);
+                interleave_pairs(top, a0, a1);
+                interleave_pairs(bottom, a2, a3);
+            }
+        }
+    }
+    out
+}
+
+/// `a_t[i] += row[i] * k[t]` for the four taps `t` of one 2x2 kernel.
+///
+/// The accumulators arrive as separate `&mut` parameters because that is what
+/// tells the compiler they cannot overlap each other or the row.
+fn add_scaled4(row: &[f32], k: [f32; 4], a0: &mut [f32], a1: &mut [f32], a2: &mut [f32], a3: &mut [f32]) {
+    let n = row.len();
+    let (a0, a1, a2, a3) = (&mut a0[..n], &mut a1[..n], &mut a2[..n], &mut a3[..n]);
+    for i in 0..n {
+        let v = row[i];
+        a0[i] += v * k[0];
+        a1[i] += v * k[1];
+        a2[i] += v * k[2];
+        a3[i] += v * k[3];
+    }
+}
+
+/// `dst = [a[0], b[0], a[1], b[1], ..]`.
+fn interleave_pairs(dst: &mut [f32], a: &[f32], b: &[f32]) {
+    for (d, (&p, &q)) in dst.chunks_exact_mut(2).zip(a.iter().zip(b)) {
+        d[0] = p;
+        d[1] = q;
+    }
 }
 
 #[cfg(test)]
@@ -203,5 +403,120 @@ mod tests {
         let g = got.flatten_all().unwrap().to_vec1::<f32>().unwrap();
         assert_eq!(&g[..4], &[3.5, 3.5, 3.5, 3.5]);
         assert_eq!(&g[4..], &[-1.25, -1.25, -1.25, -1.25]);
+    }
+
+    /// The upsample with every column worked out in place: the oracle of the
+    /// column table.
+    fn bilinear2x_scalar(xs: &[f32], (n, c, h, w): (usize, usize, usize, usize)) -> Vec<f32> {
+        let (oh, ow) = (h * 2, w * 2);
+        let sy = (h as f32 - 1.0) / (oh as f32 - 1.0);
+        let sx = (w as f32 - 1.0) / (ow as f32 - 1.0);
+        let mut out = Vec::with_capacity(n * c * oh * ow);
+        for plane in 0..n * c {
+            let at = |y: usize, x: usize| xs[(plane * h + y) * w + x];
+            for oy in 0..oh {
+                let (y0, ty) = ffai_core::fastmath::floor_frac_nonneg(oy as f32 * sy);
+                let y0 = (y0 as usize).min(h - 1);
+                let y1 = (y0 + 1).min(h - 1);
+                for ox in 0..ow {
+                    let (x0, tx) = ffai_core::fastmath::floor_frac_nonneg(ox as f32 * sx);
+                    let x0 = (x0 as usize).min(w - 1);
+                    let x1 = (x0 + 1).min(w - 1);
+                    let top = at(y0, x0) * (1.0 - tx) + at(y0, x1) * tx;
+                    let bot = at(y1, x0) * (1.0 - tx) + at(y1, x1) * tx;
+                    out.push(top * (1.0 - ty) + bot * ty);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn bilinear_matches_the_per_pixel_form() {
+        for dims in [(1usize, 3usize, 15usize, 20usize), (1, 2, 30, 40), (2, 2, 7, 5), (1, 1, 1, 9), (1, 1, 9, 1), (1, 1, 1, 1)] {
+            let (n, c, h, w) = dims;
+            let xs = noise(n * c * h * w, 3);
+            let x = Tensor::from_vec(xs.clone(), dims, &Device::Cpu).unwrap();
+            let got = bilinear2x_align_corners(&x).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            assert_same_bits(&got, &bilinear2x_scalar(&xs, dims), &format!("{dims:?}"));
+        }
+    }
+
+    /// The per-pixel form the row form replaced, kept as its oracle.
+    fn convtranspose2x_scalar(
+        xs: &[f32],
+        ws: &[f32],
+        bs: &[f32],
+        (n, c_in, c_out, h, w): (usize, usize, usize, usize, usize),
+    ) -> Vec<f32> {
+        let (oh, ow) = (h * 2, w * 2);
+        let mut out = vec![0f32; n * c_out * oh * ow];
+        for b in 0..n {
+            for oc in 0..c_out {
+                let dst = &mut out[((b * c_out) + oc) * oh * ow..((b * c_out) + oc + 1) * oh * ow];
+                for y in 0..h {
+                    for x in 0..w {
+                        let mut acc = [bs[oc]; 4];
+                        for ic in 0..c_in {
+                            let v = xs[((b * c_in) + ic) * h * w + y * w + x];
+                            for (t, a) in acc.iter_mut().enumerate() {
+                                *a += v * ws[(ic * c_out + oc) * 4 + t];
+                            }
+                        }
+                        for (t, a) in acc.iter().enumerate() {
+                            dst[(2 * y + t / 2) * ow + 2 * x + t % 2] = *a;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Values with no structure a wrong index could hide behind.
+    fn noise(n: usize, mut seed: u32) -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as f32 / 8_388_608.0 - 1.0
+            })
+            .collect()
+    }
+
+    fn assert_same_bits(got: &[f32], want: &[f32], what: &str) {
+        assert_eq!(got.len(), want.len(), "{what}: length");
+        for (i, (a, b)) in got.iter().zip(want).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "{what} element {i}: {a} vs {b}");
+        }
+    }
+
+    /// Same products, same order: equal to the bit, at widths with and without
+    /// a vector remainder.
+    #[test]
+    fn rows_match_the_per_pixel_form() {
+        for &(n, c_in, c_out, h, w) in &[
+            (1, 16, 16, 7, 10),
+            (1, 5, 3, 3, 1),
+            (2, 3, 4, 2, 13),
+            (1, 1, 1, 1, 1),
+            (1, 32, 8, 4, 40),
+            (1, 7, 2, 5, 19),
+            (2, 4, 3, 2, 16),
+            (1, 3, 5, 3, 17),
+        ] {
+            let xs = noise(n * c_in * h * w, 7);
+            let ws = noise(c_in * c_out * 4, 11);
+            let bs = noise(c_out, 13);
+            let dims = (n, c_in, c_out, h, w);
+            let want = convtranspose2x_scalar(&xs, &ws, &bs, dims);
+            assert_same_bits(&convtranspose2x_rows(&xs, &ws, &bs, dims), &want, &format!("rows {dims:?}"));
+            #[cfg(target_arch = "x86_64")]
+            if crate::silu_avx2::available() {
+                // SAFETY: AVX2 checked above.
+                #[allow(unsafe_code)]
+                let got = unsafe { convtranspose2x_tiles(&xs, &ws, &bs, dims) };
+                assert_same_bits(&got, &want, &format!("tiles {dims:?}"));
+            }
+        }
     }
 }

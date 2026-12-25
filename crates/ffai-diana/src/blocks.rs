@@ -15,6 +15,9 @@
 // Feature-dependent: empty under some `par` configurations, hence the allow.
 #[allow(unused_imports)]
 use crate::par::prelude::*;
+use crate::conv3x3::CachedWeight;
+use crate::cpuop::{matmul_heads, Operand};
+use crate::epilogue::Residual;
 use candle_core::{Result, Tensor, D};
 use candle_nn::{conv2d, Conv2d, Conv2dConfig, Module, VarBuilder};
 
@@ -193,6 +196,8 @@ pub struct ConvAct {
     kind: ConvKind,
     /// The bias as plain floats, extracted ONCE here rather than per call.
     bias_v: Option<Vec<f32>>,
+    /// The forms of the weight the kernels keep, dropped with this layer.
+    _cached: CachedWeight,
 }
 
 /// Which convolution family this is — for the profiler's info tier, and for
@@ -234,7 +239,8 @@ impl ConvAct {
             Some(b) => Some(crate::cpuop::bias_vec(b)?),
             None => None,
         };
-        Ok(Self { conv, act, depthwise, kind, bias_v })
+        let cached = CachedWeight::of(conv.weight());
+        Ok(Self { conv, act, depthwise, kind, bias_v, _cached: cached })
     }
 
     /// The common case: 1-stride, undivided groups, `SiLU`.
@@ -245,6 +251,12 @@ impl ConvAct {
 
 
 impl ConvAct {
+    /// Whether the activation is candle's own, which `forward` applies after
+    /// the kernel. A path that ends with the epilogue would leave it out.
+    fn activates_apart(&self) -> bool {
+        self.act && silu_disabled()
+    }
+
     /// A 1x1 conv written straight into channels `[c0, c0 + c_out)` of `dst`
     /// (a `(1, C, h, w)` concatenation buffer): the GEMM lands in its slot and
     /// the epilogue runs on that slot, so the concatenation copies nothing
@@ -253,7 +265,12 @@ impl ConvAct {
     /// `Some` only when this conv takes the fused pointwise path; the caller
     /// falls back to `forward` + a copy otherwise.
     pub(crate) fn forward_into(&self, x: &Tensor, dst: &Tensor, c0: usize) -> Result<Option<Tensor>> {
-        let pw = self.kind == ConvKind::Pointwise && !self.depthwise && !pointwise_disabled() && !fuse_disabled();
+        let pw = self.kind == ConvKind::Pointwise
+            && !self.depthwise
+            && !pointwise_disabled()
+            && !fuse_disabled()
+            && !self.activates_apart()
+            && !crate::cpuop::candle_products();
         if !pw {
             return Ok(None);
         }
@@ -268,9 +285,9 @@ impl ConvAct {
         let dst_mat = dst.reshape((c_dst, h * wd))?;
         crate::cpuop::matmul2_into(&dst_mat, c0, &w_mat, &x_mat)?;
         let slot = dst_mat.narrow(0, c0, c_out)?;
-        let act = self.act && !silu_disabled();
-        if self.bias_v.is_some() || act {
-            slot.inplace_op1(&crate::epilogue::Epilogue { bias: self.bias_v.clone(), per_channel: h * wd, act })?;
+        if self.bias_v.is_some() || self.act {
+            let epilogue = crate::epilogue::Epilogue { bias: self.bias_v.clone(), per_channel: h * wd, act: self.act };
+            slot.inplace_op1(&epilogue)?;
         }
         Ok(Some(dst.narrow(1, c0, c_out)?))
     }
@@ -291,14 +308,69 @@ impl ConvAct {
                 crate::conv3x3::conv3x3_residual(x, self.conv.weight(), self.conv.bias(), true, res)
             });
         }
-        let pw = self.kind == ConvKind::Pointwise && !self.depthwise && !pointwise_disabled() && !fuse_disabled();
+        let pw = self.kind == ConvKind::Pointwise
+            && !self.depthwise
+            && !pointwise_disabled()
+            && !fuse_disabled()
+            && !self.activates_apart();
         if pw {
-            let act = self.act && !silu_disabled();
             return crate::profile::timed(|p| &p.conv1x1, || {
-                pointwise_matmul_res(x, self.conv.weight(), self.conv.bias(), self.bias_v.as_deref(), act, Some(res))
+                pointwise_matmul_res(x, self.conv.weight(), self.conv.bias(), self.bias_v.as_deref(), self.act, Some(res))
             });
         }
         crate::cpuop::add_assign(self.forward(x)?, res)
+    }
+
+    /// Whether [`forward_residual_into`](Self::forward_residual_into) serves
+    /// this conv: the two kinds whose epilogue takes a residual, on the
+    /// default path of every A/B knob.
+    pub(crate) fn residual_goes_into(&self) -> bool {
+        let act = self.act && !silu_disabled();
+        let kernel = match self.kind {
+            // The 3x3 fuses only with its activation; see `forward_residual`.
+            ConvKind::Dense3x3 => act && !conv3x3_disabled() && crate::conv3x3::writes_into(),
+            ConvKind::Pointwise => !pointwise_disabled() && !self.activates_apart(),
+            _ => false,
+        };
+        kernel
+            && !self.depthwise
+            && !fuse_disabled()
+            && !crate::cpuop::candle_products()
+            && self.bias_v.is_some()
+            && crate::epilogue::fuses_residual(act)
+    }
+
+    /// [`forward_residual`](Self::forward_residual) with the result written
+    /// into channels `[c0, c0 + c_out)` of `dst`, a `(1, C, h, w)`
+    /// concatenation buffer. For a 3x3, `x` may be another part of `dst`: it is
+    /// read before `dst` is written. A 1x1 needs `x` in storage of its own: the
+    /// product takes the write lock of `dst` and then the read lock of `x`, and
+    /// with one storage behind both it waits for itself. The caller has checked
+    /// [`residual_goes_into`](Self::residual_goes_into).
+    pub(crate) fn forward_residual_into(&self, x: &Tensor, res: Residual, dst: &Tensor, c0: usize) -> Result<()> {
+        let Some(bias) = &self.bias_v else {
+            candle_core::bail!("forward_residual_into: a convolution without bias");
+        };
+        let (_, c_in, h, w) = x.dims4()?;
+        let (_, c_dst, _, _) = dst.dims4()?;
+        let hw = h * w;
+        let dst = dst.reshape((c_dst, hw))?;
+        let weight = self.conv.weight();
+        let run = || {
+            if self.kind == ConvKind::Pointwise {
+                let w_mat = crate::conv3x3::weight_mat_cached(weight, weight.dim(0)?, c_in)?;
+                crate::cpuop::matmul2_into(&dst, c0, &w_mat, &x.reshape((c_in, hw))?)?;
+            } else {
+                crate::conv3x3::conv3x3_into(x, weight, &dst, c0)?;
+            }
+            let act = self.act && !silu_disabled();
+            crate::epilogue::apply_residual_into(&dst, c0, bias.clone(), act, res)
+        };
+        if self.kind == ConvKind::Pointwise {
+            crate::profile::timed(|p| &p.conv1x1, run)
+        } else {
+            crate::profile::timed(|p| &p.conv, run)
+        }
     }
 
     /// Eligible for the paired NHWC run: a dense 3x3, not depthwise, with the
@@ -508,6 +580,20 @@ impl Bottleneck {
     }
 }
 
+impl Bottleneck {
+    /// `forward` with the output written into channels `[c0, c0 + c_out)` of
+    /// the concatenation buffer `dst`; `x_at` says where `x`, which is also
+    /// the residual, lives. `false`, with nothing done, when a knob or a shape
+    /// takes `forward` another way: the caller then copies.
+    fn forward_into(&self, x: &Tensor, x_at: Residual, dst: &Tensor, c0: usize) -> Result<bool> {
+        if !self.add || !self.cv2.residual_goes_into() {
+            return Ok(false);
+        }
+        self.cv2.forward_residual_into(&self.cv1.forward(x)?, x_at, dst, c0)?;
+        Ok(true)
+    }
+}
+
 impl Module for Bottleneck {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         // THE NHWC RUN. cv1 and cv2 are consecutive 3x3 convolutions with
@@ -575,28 +661,51 @@ impl C3k {
     }
 }
 
-impl Module for C3k {
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+impl C3k {
+    /// `cat(m(cv1(x)), cv2(x))`, both halves written in place where the
+    /// convolutions allow it: cv2's product and the last bottleneck's output
+    /// land directly in the concatenation buffer.
+    fn gathered(&self, x: &Tensor) -> Result<Tensor> {
+        let (last, first) = match self.m.split_last() {
+            Some((last, first)) => (Some(last), first),
+            None => (None, &self.m[..]),
+        };
         let mut y = self.cv1.forward(x)?;
-        for b in &self.m {
+        for b in first {
             y = b.forward(&y)?;
         }
-        // cv2's output GEMM lands directly in the second half of the
-        // concatenation buffer (`forward_into`); only `y` is copied in.
+        // The bottlenecks keep the channel count (`Bottleneck::full`).
         let (_, cy, h, w) = y.dims4()?;
         let c_skip = self.cv2.conv.weight().dim(0)?;
-        // SAFETY: [0, cy) written by `write_block`, [cy, cy + c_skip) by
-        // `forward_into`, before cv3 reads the buffer.
+        // SAFETY: [0, cy) is written by the last bottleneck or by
+        // `write_block`, [cy, cy + c_skip) by `forward_into`, before anything
+        // reads the buffer.
         #[allow(unsafe_code)]
         let big = unsafe { crate::cpuop::uninit_chw(cy + c_skip, h, w, x.device())? };
         if self.cv2.forward_into(x, &big, cy)?.is_none() {
-            let skip = self.cv2.forward(x)?;
-            let t = crate::cpuop::cat_channels(&[&y, &skip])?;
-            return self.cv3.forward(&t);
+            if let Some(b) = last {
+                y = b.forward(&y)?;
+            }
+            return crate::cpuop::cat_channels(&[&y, &self.cv2.forward(x)?]);
         }
-        crate::cpuop::write_block(&big, 0, &y)?;
+        let placed = match last {
+            Some(b) => b.forward_into(&y, Residual::Of(&y), &big, 0)?,
+            None => false,
+        };
+        if !placed {
+            if let Some(b) = last {
+                y = b.forward(&y)?;
+            }
+            crate::cpuop::write_block(&big, 0, &y)?;
+        }
         crate::profile::record_plumb("cat(channel)", big.elem_count() as u64);
-        self.cv3.forward(&big)
+        Ok(big)
+    }
+}
+
+impl Module for C3k {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        self.cv3.forward(&self.gathered(x)?)
     }
 }
 
@@ -658,8 +767,7 @@ impl Attention {
         // `affine` and two strided `contiguous()` copies, three ops.
         let (qs, k, vc) = crate::cpuop::split_qkv(&qkv, self.key_dim, self.head_dim, scale as f32)?;
         // `(q * scale)ᵀ @ k  ->  (b, heads, n, n)`, the transpose as a view.
-        let qt = qs.t()?;
-        let attn = qt.matmul(&k)?;
+        let attn = matmul_heads(Operand::Transposed(&qs), Operand::Plain(&k))?;
         let attn = crate::softmax::softmax_last(&attn)?;
 
         // v @ attnᵀ  ->  (b, heads, head_dim, n)  ->  (b, c, h, w)
@@ -672,12 +780,12 @@ impl Attention {
         //
         // Made once, used twice. Same arithmetic, one fewer traversal of a
         // buffer that is already hot.
-        // `v @ attnᵀ` with the transpose as a VIEW: candle's matmul hands the
-        // operand strides to `gemm`, which packs the panel either way, so the
+        // `v @ attnᵀ` with the transpose as a VIEW: the operand strides go to
+        // `gemm`, which packs the panel either way, so the
         // products and their order are unchanged — and the 2 x n x n copy the
         // transpose kernel made (3.4 M Ir per image) is not made. "Issue
         // fewer ops": the op was a copy.
-        let out = vc.matmul(&attn.t()?)?.reshape((b, c, h, w))?;
+        let out = matmul_heads(Operand::Plain(&vc), Operand::Transposed(&attn))?.reshape((b, c, h, w))?;
         let pe = self.pe.forward(&vc.reshape((b, c, h, w))?)?;
         match res {
             Some(r) => self.proj.forward_residual(&(out + pe)?, r),
@@ -702,6 +810,20 @@ impl PsaBlock {
             ffn1: ConvAct::new(vb.pp("ffn").pp(1), c * 2, c, 1, 1, 1, false)?,
             add,
         })
+    }
+}
+
+impl PsaBlock {
+    /// `forward` into channels `[c0, c0 + c)` of `dst`; `false` as in
+    /// [`Bottleneck::forward_into`]. `x` must not be a part of `dst`.
+    fn forward_into(&self, x: &Tensor, dst: &Tensor, c0: usize) -> Result<bool> {
+        if !self.add || !self.ffn1.residual_goes_into() {
+            return Ok(false);
+        }
+        let x = self.attn.forward_residual(x, x)?;
+        let h = self.ffn0.forward(&x)?;
+        self.ffn1.forward_residual_into(&h, Residual::Of(&x), dst, c0)?;
+        Ok(true)
     }
 }
 
@@ -730,6 +852,33 @@ pub enum Inner {
     C3k(Box<C3k>),
     /// The 4-arg `attn` form: a Bottleneck followed by a `PSABlock`.
     Attn(Box<(Bottleneck, PsaBlock)>),
+}
+
+impl Inner {
+    /// `forward(x)` written into channels `[c0, ..)` of `dst`, where `x` is the
+    /// block of channels of `dst` from `x0` on. `false` when nothing was
+    /// written and the caller has to copy.
+    fn forward_into(&self, x: &Tensor, x0: usize, dst: &Tensor, c0: usize) -> Result<bool> {
+        match self {
+            Self::Bottleneck(b) => b.forward_into(x, Residual::Channels(x0), dst, c0),
+            Self::C3k(c) => {
+                let t = c.gathered(x)?;
+                if c.cv3.forward_into(&t, dst, c0)?.is_none() {
+                    // The product is made either way; only the copy differs.
+                    let y = c.cv3.forward(&t)?;
+                    let (_, _, h, w) = y.dims4()?;
+                    crate::cpuop::write_block(dst, c0 * h * w, &y)?;
+                }
+                Ok(true)
+            }
+            Self::Attn(bp) => {
+                if !bp.1.add || !bp.1.ffn1.residual_goes_into() {
+                    return Ok(false);
+                }
+                bp.1.forward_into(&bp.0.forward(x)?, dst, c0)
+            }
+        }
+    }
 }
 
 impl Module for Inner {
@@ -801,13 +950,15 @@ impl Module for C3k2 {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         // The concatenation buffer FIRST: cv1's two halves are written into
         // its head by the GEMM itself (`forward_into`), and each inner
-        // block's output is copied once into its slot. The old form built
+        // block's last convolution writes its slot as well (copied only when
+        // an A/B knob takes that convolution elsewhere). The old form built
         // cv1's output, split it into views, and then `cat` copied the two
         // halves AND the inner outputs into a fresh buffer.
         let (_, _, h, w) = x.dims4()?;
         let c_all = (2 + self.m.len()) * self.c;
         // SAFETY: channels [0, 2c) are written by `forward_into`, every later
-        // block of `c` channels by `write_block`, before cv2 reads the buffer.
+        // block of `c` channels by its inner module or `write_block`, before
+        // anything reads it.
         #[allow(unsafe_code)]
         let big = unsafe { crate::cpuop::uninit_chw(c_all, h, w, x.device())? };
         let Some(y0) = self.cv1.forward_into(x, &big, 0)? else {
@@ -822,12 +973,12 @@ impl Module for C3k2 {
             return self.cv2.forward(&t);
         };
         crate::profile::record_plumb("narrow(channel)", y0.elem_count() as u64);
-        let mut last = y0.narrow(1, self.c, self.c)?;
         for (i, inner) in self.m.iter().enumerate() {
-            let next = inner.forward(&last)?;
             let c0 = (2 + i) * self.c;
-            crate::cpuop::write_block(&big, c0 * h * w, &next)?;
-            last = big.narrow(1, c0, self.c)?;
+            let last = big.narrow(1, c0 - self.c, self.c)?;
+            if !inner.forward_into(&last, c0 - self.c, &big, c0)? {
+                crate::cpuop::write_block(&big, c0 * h * w, &inner.forward(&last)?)?;
+            }
         }
         crate::profile::record_plumb("cat(channel)", big.elem_count() as u64);
         self.cv2.forward(&big)
@@ -969,5 +1120,113 @@ mod pw_fusion_tests {
         for (i, (a, e)) in f.iter().zip(&u).enumerate() {
             assert_eq!(a.to_bits(), e.to_bits(), "element {i}: fused {a} vs unfused {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod cached_weight_tests {
+    use super::*;
+    use crate::conv3x3::is_cached;
+    use candle_core::{DType, Device};
+
+    /// What the kernels keep of a weight goes with the layer it belongs to.
+    #[test]
+    fn a_dropped_convolution_leaves_no_cached_weight() {
+        let dev = Device::Cpu;
+        // The matrix of a 1x1, the matrix of a narrow 3x3, a Winograd filter.
+        for (c, k) in [(16usize, 1usize), (8, 3), (16, 3)] {
+            let vars = candle_nn::VarMap::new();
+            let conv = ConvAct::plain(VarBuilder::from_varmap(&vars, DType::F32, &dev), c, c, k).unwrap();
+            let weight = conv.w().id();
+            conv.forward(&Tensor::zeros((1, c, 6, 6), DType::F32, &dev).unwrap()).unwrap();
+            assert!(is_cached(weight), "c={c} k={k}: no cache was used");
+            drop(conv);
+            assert!(!is_cached(weight), "c={c} k={k}: the weight outlives its layer");
+        }
+    }
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::*;
+    use candle_core::{DType, Device};
+
+    fn bits(t: &Tensor) -> Vec<u32> {
+        t.flatten_all().unwrap().to_vec1::<f32>().unwrap().iter().map(|v| v.to_bits()).collect()
+    }
+
+    /// One inner module with every result in a tensor of its own.
+    fn inner_copying(m: &Inner, x: &Tensor) -> Tensor {
+        match m {
+            Inner::C3k(c) => {
+                let mut y = c.cv1.forward(x).unwrap();
+                for b in &c.m {
+                    y = b.forward(&y).unwrap();
+                }
+                let t = Tensor::cat(&[&y, &c.cv2.forward(x).unwrap()], 1).unwrap();
+                c.cv3.forward(&t).unwrap()
+            }
+            other => other.forward(x).unwrap(),
+        }
+    }
+
+    /// Writing each convolution into its slot of the concatenation gives what
+    /// computing the parts apart and concatenating them gives, to the bit, for
+    /// every inner module, through both 3x3 kernels, odd sizes included.
+    #[test]
+    fn slots_match_the_copying_form() {
+        let dev = Device::Cpu;
+        for kind in [InnerKind::Bottleneck, InnerKind::C3k, InnerKind::Attn] {
+            // Hidden width 8 keeps the 3x3 convolutions on the GEMM kernel,
+            // 64 sends them through Winograd.
+            for (c, h, w) in [(8usize, 9usize, 11usize), (64, 10, 13), (64, 6, 20)] {
+                let vars = candle_nn::VarMap::new();
+                let vb = VarBuilder::from_varmap(&vars, DType::F32, &dev);
+                let m = C3k2::new(vb, 12, 24, c, 2, kind).unwrap();
+                let x = Tensor::randn(0f32, 1.0, (1, 12, h, w), &dev).unwrap();
+
+                let y0 = m.cv1.forward(&x).unwrap();
+                let mut parts = vec![y0.narrow(1, 0, c).unwrap(), y0.narrow(1, c, c).unwrap()];
+                for inner in &m.m {
+                    let next = inner_copying(inner, &parts.last().unwrap().contiguous().unwrap());
+                    parts.push(next);
+                }
+                let want = m.cv2.forward(&Tensor::cat(&parts, 1).unwrap()).unwrap();
+                let got = m.forward(&x).unwrap();
+                assert_eq!(got.dims(), want.dims());
+                assert!(bits(&got) == bits(&want), "{kind:?} c={c} {h}x{w}");
+            }
+        }
+    }
+
+    /// The convolutions that write into a slot call `gemm` themselves, so they
+    /// are taken exactly when the products are not left to candle. This is what
+    /// makes the `mkl` build measure MKL.
+    #[test]
+    fn slots_are_filled_only_with_our_own_products() {
+        let dev = Device::Cpu;
+        let vars = candle_nn::VarMap::new();
+        // Without an activation: with one, the residual form needs AVX2 too.
+        let conv = ConvAct::new(VarBuilder::from_varmap(&vars, DType::F32, &dev), 8, 8, 1, 1, 1, false).unwrap();
+        let x = Tensor::zeros((1, 8, 5, 6), DType::F32, &dev).unwrap();
+        let dst = Tensor::zeros((1, 16, 5, 6), DType::F32, &dev).unwrap();
+        let ours = !crate::cpuop::candle_products();
+        assert_eq!(conv.forward_into(&x, &dst, 8).unwrap().is_some(), ours);
+        assert_eq!(conv.residual_goes_into(), ours);
+    }
+
+    /// `FFAI_DIANA_NO_SILU` picks candle's activation, it does not drop one:
+    /// the blocks still match the copying form. The knob is read once per
+    /// process, so the test above runs again in a process of its own.
+    #[test]
+    fn slots_match_the_copying_form_with_candles_silu() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["blocks::slot_tests::slots_match_the_copying_form", "--exact"])
+            .env("FFAI_DIANA_NO_SILU", "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        // Not the exit code alone: a name that matches no test passes too.
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
     }
 }

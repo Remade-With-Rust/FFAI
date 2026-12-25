@@ -1,11 +1,10 @@
 //! Letterbox preprocessing: `ImageBuffer` → the network's input tensor.
 //!
-//! Reproduces Ultralytics' `LetterBox` in the **square** geometry M-D0
-//! pinned (`--rect off`): scale to fit, centre-pad with 114, `/255`, CHW,
-//! RGB. The rectangular default is deliberately not implemented — M-D0
-//! measured the two geometries disagreeing by 1.5–1.8 pp mAP in opposite
-//! directions by tier (mission plan §8.1), so which one this engine
-//! implements is a recorded decision, not an accident.
+//! Reproduces Ultralytics' `LetterBox`: scale to fit, centre-pad with 114,
+//! `/255`, CHW, RGB. Both of its geometries are here, as [`Geometry`]. M-D0
+//! measured them disagreeing by 1.5–1.8 pp mAP in opposite directions by tier
+//! (mission plan §8.1), so a caller that compares numbers has to say which one
+//! it ran.
 //!
 //! The inverse transform is returned with the tensor rather than
 //! recomputed by the caller, and travels onward in
@@ -75,6 +74,11 @@ pub fn letterbox_with(
     device: &Device,
 ) -> CandleResult<(Tensor, Letterbox)> {
     let (w0, h0) = (image.width as usize, image.height as usize);
+    // Every sample position below is clamped to `w0 - 1` and `h0 - 1`, and the
+    // unchecked reads of a source row rest on that clamp.
+    if w0 == 0 || h0 == 0 {
+        candle_core::bail!("letterbox: a {w0}x{h0} image has no pixels");
+    }
     let scale = (size as f32 / w0 as f32).min(size as f32 / h0 as f32);
     let nw = ((w0 as f32 * scale).round() as usize).max(1).min(size);
     let nh = ((h0 as f32 * scale).round() as usize).max(1).min(size);
@@ -135,6 +139,19 @@ pub fn letterbox_with(
         })
         .collect();
 
+    // `Some((first, step))` when no column needs interpolating: every weight
+    // is zero and the columns are evenly spaced. That is the common case, not
+    // a lucky one: any image already `size` wide (scale 1), and any exact odd
+    // reduction, such as 1920 to 640. `a * 1 + b * 0` is `a` to the bit for
+    // samples that are finite and never negative, so such a row is READ, and
+    // where the row weight is zero too it is read straight into the canvas.
+    let even_columns: Option<(usize, usize)> = {
+        let first = xs[0].0;
+        let step = xs.get(1).map_or(1, |s| s.0 - first);
+        let even = xs.iter().enumerate().all(|(x, &(x0, _, fx))| fx == 0.0 && x0 == first + x * step);
+        even.then_some((first, step))
+    };
+
     // Nearest-neighbour would be cheaper and visibly worse; bilinear is
     // what the reference resize does.
     //
@@ -164,8 +181,11 @@ pub fn letterbox_with(
     // order, so the bytes are identical; each horizontal result is simply
     // computed once and read twice.
     //
-    // Which source rows: `y0` and `y1` of every content row, de-duplicated.
-    // For a downscale that is a fraction of the source; never more than `h0`.
+    // Which source rows: `y0` of every content row, and `y1` where it carries
+    // any weight, de-duplicated. For a downscale that is a fraction of the
+    // source; never more than `h0`. A sample centre that lands exactly on a
+    // source row has `fy == 0`, and its second row would be interpolated only
+    // to be multiplied by zero: every row of a 1920x1080 frame at 640.
     let vert: Vec<(usize, usize, f32)> = (0..nh)
         .map(|y| {
             let sy = ((y as f32 + 0.5) / scale - 0.5).clamp(0.0, (h0 - 1) as f32);
@@ -175,8 +195,14 @@ pub fn letterbox_with(
         .collect();
     let mut pos = vec![usize::MAX; h0];
     let mut rows_needed: Vec<usize> = Vec::with_capacity(nh + 1);
-    for &(y0, y1, _) in &vert {
-        for yy in [y0, y1] {
+    for &(y0, y1, fy) in &vert {
+        let used = match (fy == 0.0, even_columns) {
+            // Read straight from the source by the vertical pass.
+            (true, Some(_)) => 0,
+            (true, None) => 1,
+            (false, _) => 2,
+        };
+        for &yy in &[y0, y1][..used] {
             if pos[yy] == usize::MAX {
                 pos[yy] = rows_needed.len();
                 rows_needed.push(yy);
@@ -192,7 +218,36 @@ pub fn letterbox_with(
     let xoff: Vec<(u32, u32, f32)> =
         xs.iter().map(|&(x0, x1, fx)| ((x0 * channels) as u32, (x1 * channels) as u32, fx)).collect();
     let row_bytes = w0 * channels;
+    // Channel `c` of source row `yy` at evenly spaced columns.
+    let read_row = |c: usize, yy: usize, (first, step): (usize, usize), dst: &mut [f32]| {
+        let src_c = if channels == 1 { 0 } else { c };
+        let line = &image.data[yy * row_bytes..(yy + 1) * row_bytes];
+        let (mut at, stride) = (first * channels + src_c, step * channels);
+        assert!(at + dst.len().saturating_sub(1) * stride < line.len(), "letterbox: columns outside the row");
+        #[cfg(target_arch = "x86_64")]
+        let dst = if stride < 16 && crate::silu::avx2_enabled() {
+            // SAFETY: `avx2_enabled()` verified AVX2 at runtime.
+            #[allow(unsafe_code)]
+            let done = unsafe { read_bytes_avx2(line, at, stride, dst) };
+            at += done * stride;
+            &mut dst[done..]
+        } else {
+            dst
+        };
+        for d in dst.iter_mut() {
+            // SAFETY: `at` runs from its first value in steps of `stride`, one
+            // per element of `dst`; the last one was checked just above.
+            #[allow(unsafe_code)]
+            let v = unsafe { *line.get_unchecked(at) };
+            *d = lut[v as usize];
+            at += stride;
+        }
+    };
     let hfill = |c: usize, yy: usize, dst: &mut [f32]| {
+        if let Some(columns) = even_columns {
+            read_row(c, yy, columns, dst);
+            return;
+        }
         // Gray8 broadcasts its single channel; Rgba8 drops alpha.
         let src_c = if channels == 1 { 0 } else { c };
         let line = &image.data[yy * row_bytes..(yy + 1) * row_bytes];
@@ -216,17 +271,28 @@ pub fn letterbox_with(
     };
     // Pass 2: one output row from two horizontal rows.
     let plane = size_h * size_w;
-    let vfill = |y: usize, hb: &[f32], row: &mut [f32]| {
+    let vfill = |c: usize, y: usize, hb: &[f32], row: &mut [f32]| {
         let (y0, y1, fy) = vert[y];
-        let top = &hb[pos[y0] * nw..(pos[y0] + 1) * nw];
-        let bot = &hb[pos[y1] * nw..(pos[y1] + 1) * nw];
         let dst = &mut row[pad_x..pad_x + nw];
+        if let (true, Some(columns)) = (fy == 0.0, even_columns) {
+            read_row(c, y0, columns, dst);
+            return;
+        }
+        let top = &hb[pos[y0] * nw..(pos[y0] + 1) * nw];
+        if fy == 0.0 {
+            // `t * 1.0 + b * 0.0` is `t` to the bit: both samples are finite
+            // and neither is negative. `y1` was not interpolated at all.
+            dst.copy_from_slice(top);
+            return;
+        }
+        let bot = &hb[pos[y1] * nw..(pos[y1] + 1) * nw];
         for ((d, &t), &b) in dst.iter_mut().zip(top).zip(bot) {
             *d = t * (1.0 - fy) + b * fy;
         }
     };
     if crate::parallel::serial_kernels() {
-        for (c, hb) in hbuf.chunks_mut(nrows * nw).enumerate() {
+        // No rows at all when every output row is read from the source.
+        for (c, hb) in hbuf.chunks_mut((nrows * nw).max(1)).enumerate() {
             for (k, dst) in hb.chunks_mut(nw).enumerate() {
                 hfill(c, rows_needed[k], dst);
             }
@@ -234,7 +300,7 @@ pub fn letterbox_with(
         for (c, chan) in out.chunks_mut(plane).enumerate() {
             let hb = &hbuf[c * nrows * nw..(c + 1) * nrows * nw];
             for (y, row) in chan[pad_y * size_w..(pad_y + nh) * size_w].chunks_mut(size_w).enumerate() {
-                vfill(y, hb, row);
+                vfill(c, y, hb, row);
             }
         }
     } else {
@@ -251,7 +317,7 @@ pub fn letterbox_with(
             chan[pad_y * size_w..(pad_y + nh) * size_w]
                 .par_chunks_mut(size_w)
                 .enumerate()
-                .for_each(|(y, row)| vfill(y, hb, row));
+                .for_each(|(y, row)| vfill(c, y, hb, row));
         });
     }
 
@@ -266,6 +332,68 @@ pub fn letterbox_with(
     Ok((tensor, lb))
 }
 
+/// `dst[i] = line[at + i * stride] / 255`, eight samples at a time, for as
+/// many as whole vectors read inside `line`; returns how many that was.
+///
+/// Sixteen bytes hold four samples up to a stride of 5 and two samples up to
+/// 15, so a vector takes one shuffle of two such loads, or two of four. The
+/// shuffle leaves each byte alone in a 32-bit lane; the conversion is exact
+/// and the packed division rounds as `f32::from(v) / 255.0` does.
+///
+/// aarch64 and wasm32 read through the table.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+fn read_bytes_avx2(line: &[u8], at: usize, stride: usize, dst: &mut [f32]) -> usize {
+    #[allow(clippy::wildcard_imports)]
+    use std::arch::x86_64::*;
+
+    /// A shuffle that puts byte `from[j]` of each half into its lane `j`.
+    #[target_feature(enable = "avx2")]
+    fn lanes(from: [usize; 4]) -> __m256i {
+        let mut m = [0x80u8; 16];
+        for (j, &b) in from.iter().enumerate() {
+            m[4 * j] = b as u8;
+        }
+        // SAFETY: `m` is 16 bytes.
+        _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(m.as_ptr().cast()) })
+    }
+
+    assert!(stride < 16, "letterbox: stride {stride}");
+    let near = 3 * stride < 16;
+    // 0x80 clears a lane, which the other shuffle then fills.
+    let (low, high) = if near {
+        (lanes([0, stride, 2 * stride, 3 * stride]), _mm256_setzero_si256())
+    } else {
+        (lanes([0, stride, 0x80, 0x80]), lanes([0x80, 0x80, 0, stride]))
+    };
+    // Where the last load of a vector ends, from its first sample.
+    let reach = if near { 4 * stride + 16 } else { 6 * stride + 16 };
+    let full = _mm256_set1_ps(255.0);
+    let mut i = 0;
+    while i + 8 <= dst.len() && at + i * stride + reach <= line.len() {
+        // SAFETY: the highest offset passed is `reach - 16`, so every load
+        // ends inside `line`; the store ends at `i + 8 <= dst.len()`.
+        unsafe {
+            let first = line.as_ptr().add(at + i * stride);
+            let pair = |a: usize, b: usize| {
+                _mm256_set_m128i(_mm_loadu_si128(first.add(b).cast()), _mm_loadu_si128(first.add(a).cast()))
+            };
+            let v = if near {
+                _mm256_shuffle_epi8(pair(0, 4 * stride), low)
+            } else {
+                _mm256_or_si256(
+                    _mm256_shuffle_epi8(pair(0, 4 * stride), low),
+                    _mm256_shuffle_epi8(pair(2 * stride, 6 * stride), high),
+                )
+            };
+            _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_div_ps(_mm256_cvtepi32_ps(v), full));
+        }
+        i += 8;
+    }
+    i
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,6 +404,21 @@ mod tests {
             height: h,
             format: PixelFormat::Rgb8,
             data: vec![v; (w * h * 3) as usize],
+        }
+    }
+
+    /// An image without pixels is an error, whichever side is empty: not a read
+    /// past the end of an empty row, and not a panic.
+    #[test]
+    fn an_image_without_pixels_is_an_error() {
+        for (width, height) in [(0u32, 1000u32), (0, 100), (1000, 0), (100, 0), (0, 0)] {
+            for format in [PixelFormat::Gray8, PixelFormat::Rgb8, PixelFormat::Rgba8] {
+                let image = ImageBuffer { width, height, format, data: Vec::new() };
+                for geometry in [Geometry::Square, Geometry::Rect] {
+                    let got = letterbox_with(&image, 640, geometry, &Device::Cpu);
+                    assert!(got.is_err(), "{width}x{height} {format:?} {geometry:?}");
+                }
+            }
         }
     }
 
@@ -333,6 +476,117 @@ mod tests {
         for c in 0..3 {
             let s = v[c * 64 + 4 * 8 + 4];
             assert!((s - want).abs() < 1e-3, "channel {c} = {s}");
+        }
+    }
+
+    /// Bilinear resize written out per pixel, in the order the first version of
+    /// `letterbox_with` evaluated it: no tables, no passes, no shortcuts.
+    fn letterbox_per_pixel(image: &ImageBuffer, lb: &Letterbox, (size_w, size_h): (usize, usize)) -> Vec<f32> {
+        let (w0, h0) = (image.width as usize, image.height as usize);
+        let channels = image.data.len() / (w0 * h0);
+        let nw = ((w0 as f32 * lb.scale).round() as usize).max(1);
+        let nh = ((h0 as f32 * lb.scale).round() as usize).max(1);
+        let (px, py) = (lb.pad_x as usize, lb.pad_y as usize);
+        let mut out = vec![PAD_VALUE; 3 * size_w * size_h];
+        for c in 0..3 {
+            for y in 0..nh {
+                let sy = ((y as f32 + 0.5) / lb.scale - 0.5).clamp(0.0, (h0 - 1) as f32);
+                let y0 = sy.floor() as usize;
+                let (y1, fy) = ((y0 + 1).min(h0 - 1), sy - y0 as f32);
+                for x in 0..nw {
+                    let sx = ((x as f32 + 0.5) / lb.scale - 0.5).clamp(0.0, (w0 - 1) as f32);
+                    let x0 = sx.floor() as usize;
+                    let (x1, fx) = ((x0 + 1).min(w0 - 1), sx - x0 as f32);
+                    let at = |xx: usize, yy: usize| {
+                        let src_c = if channels == 1 { 0 } else { c };
+                        f32::from(image.data[(yy * w0 + xx) * channels + src_c]) / 255.0
+                    };
+                    let top = at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx;
+                    let bot = at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx;
+                    out[(c * size_h + py + y) * size_w + px + x] = top * (1.0 - fy) + bot * fy;
+                }
+            }
+        }
+        out
+    }
+
+    /// All 256 bytes at every stride a pixel format and an exact reduction
+    /// give, rows of every length modulo a vector, rows that end at the last
+    /// sample: the quotient of the plain expression, and only whole vectors.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn read_bytes_avx2_matches_scalar() {
+        if !crate::silu_avx2::available() {
+            return;
+        }
+        for stride in 0..16usize {
+            for at in [0usize, 1, 2] {
+                for n in [0usize, 7, 8, 9, 31, 256, 300] {
+                    let line: Vec<u8> = (0..=at + n.max(1) * stride).map(|i| (i * 167 + i / 256) as u8).collect();
+                    let mut got = vec![f32::NAN; n];
+                    // SAFETY: AVX2 checked above.
+                    #[allow(unsafe_code)]
+                    let done = unsafe { read_bytes_avx2(&line, at, stride, &mut got) };
+                    assert!(done % 8 == 0 && done <= n, "stride {stride} n {n}: {done}");
+                    assert!(n < 256 || stride == 0 || done >= n - 24, "stride {stride} n {n}: only {done}");
+                    for (i, v) in got.iter().enumerate() {
+                        if i < done {
+                            let want = f32::from(line[at + i * stride]) / 255.0;
+                            assert_eq!(v.to_bits(), want.to_bits(), "stride {stride} at {at} n {n} element {i}");
+                        } else {
+                            assert!(v.is_nan(), "stride {stride} n {n}: element {i} written, {done} reported");
+                        }
+                    }
+                }
+            }
+        }
+        let all: Vec<u8> = (0..=255u8).chain([0; 32]).collect();
+        let mut got = vec![0f32; 256];
+        // SAFETY: AVX2 checked above.
+        #[allow(unsafe_code)]
+        let done = unsafe { read_bytes_avx2(&all, 0, 1, &mut got) };
+        assert_eq!(done, 256);
+        for (v, g) in (0..=255u8).zip(&got) {
+            assert_eq!(g.to_bits(), (f32::from(v) / 255.0).to_bits(), "byte {v}");
+        }
+    }
+
+    /// Every shortcut against the plain formula, to the bit: scale 1 and exact
+    /// 3:1 and 5:1 reductions (every weight zero), a reduction and an
+    /// enlargement with real weights, 2:1 (every weight one half), in both
+    /// geometries and all three pixel formats.
+    #[test]
+    fn letterbox_matches_the_per_pixel_formula() {
+        let mut seed = 9u32;
+        let sizes = [(64, 40, 64), (192, 108, 64), (160, 96, 32), (100, 60, 64), (50, 30, 64), (128, 72, 64), (33, 64, 64), (1, 1, 32), (7, 50, 32)];
+        for (w, h, size) in sizes {
+            for format in [PixelFormat::Gray8, PixelFormat::Rgb8, PixelFormat::Rgba8] {
+                let channels = match format {
+                    PixelFormat::Gray8 => 1,
+                    PixelFormat::Rgb8 => 3,
+                    PixelFormat::Rgba8 => 4,
+                };
+                let data = (0..w * h * channels)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        (seed >> 24) as u8
+                    })
+                    .collect();
+                let img = ImageBuffer { width: w as u32, height: h as u32, format, data };
+                for geometry in [Geometry::Square, Geometry::Rect] {
+                    // Rows shared out over the pool, and in order on this
+                    // thread: the second is what a batch and wasm32 run.
+                    let run = || letterbox_with(&img, size, geometry, &Device::Cpu).unwrap();
+                    for (arm, (t, lb)) in [("shared", run()), ("serial", crate::parallel::serial_scope(run))] {
+                        let (_, _, sh, sw) = t.dims4().unwrap();
+                        let got = t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                        let want = letterbox_per_pixel(&img, &lb, (sw, sh));
+                        for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                            assert_eq!(a.to_bits(), b.to_bits(), "{arm} {w}x{h}x{channels} at {size} {geometry:?}, element {i}: {a} vs {b}");
+                        }
+                    }
+                }
+            }
         }
     }
 }
