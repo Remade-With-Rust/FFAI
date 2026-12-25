@@ -40,7 +40,7 @@ gemm-common = "0.19"
 # getrandom 0.3 needs its `wasm_js` FEATURE in addition to the
 # `--cfg getrandom_backend` that .cargo/config.toml supplies; it errors if
 # either half is missing. Arrives here through tokenizers -> ahash.
-getrandom = { version = "0.3", features = ["wasm_js"] }
+getrandom = { version = "0.4", features = ["wasm_js"] }
 
 [dev-dependencies]
 # Gate H-28: property tests for the advertised invariants (tests/properties.rs).
