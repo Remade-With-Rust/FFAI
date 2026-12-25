@@ -1030,7 +1030,14 @@ impl Vits {
     /// `FFAI_CANDLE_DEC=1` switches to the candle-op reference path for A/B.
     pub fn decode(&self, z: &Tensor) -> Result<Vec<f32>> {
         if !crate::asr::knobs::TTS_CANDLE_DEC.get() {
-            let len = z.dim(2).e()?;
+            let (batch, channels, len) = z.dims3().e()?;
+            if (batch, channels) != (1, self.flat_dec.channels()) {
+                return Err(Error::Model(format!(
+                    "decoder input of shape {:?}, expected (1, {}, frames)",
+                    z.dims(),
+                    self.flat_dec.channels()
+                )));
+            }
             let zv: Vec<f32> = z.flatten_all().e()?.to_vec1().e()?;
             return Ok(self.flat_dec.run(&zv, len));
         }

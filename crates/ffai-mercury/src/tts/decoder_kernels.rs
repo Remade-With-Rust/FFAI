@@ -40,6 +40,13 @@ fn e<T>(r: ffai_core::candle::Result<T>) -> Result<T> {
     r.map_err(|err| Error::Model(format!("decoder kernel: {err}")))
 }
 
+/// The length a conv gives for an input of `len`, or `None` where the kernel
+/// does not fit the padded input or the sizes are beyond counting.
+fn conv1d_len(len: usize, k: usize, pad: usize, dilation: usize) -> Option<usize> {
+    let span = k.checked_sub(1)?.checked_mul(dilation)?;
+    len.checked_add(pad.checked_mul(2)?)?.checked_sub(span)
+}
+
 /// Direct conv1d, `[1, C_in, L] -> [1, C_out, L_out]`, groups = 1.
 /// Same-geometry replacement for `Tensor::conv1d` on the decoder's shapes.
 pub fn conv1d_direct(
@@ -50,7 +57,17 @@ pub fn conv1d_direct(
     dilation: usize,
 ) -> Result<Tensor> {
     let (_, c_in, len) = e(x.dims3())?;
-    let (c_out, _, k) = e(w.dims3())?;
+    let (c_out, w_in, k) = e(w.dims3())?;
+    if w_in != c_in
+        || bias.is_some_and(|b| b.elem_count() != c_out)
+        || conv1d_len(len, k, pad, dilation).is_none()
+    {
+        return Err(Error::Model(format!(
+            "conv1d: weight {:?}, padding {pad} and dilation {dilation} do not fit input {:?}",
+            w.dims(),
+            x.dims()
+        )));
+    }
     let xv: Vec<f32> = e(e(x.flatten_all())?.to_vec1())?;
     let wv: Vec<f32> = e(e(w.flatten_all())?.to_vec1())?;
     let bv: Option<Vec<f32>> = match bias {
@@ -62,6 +79,11 @@ pub fn conv1d_direct(
 }
 
 /// The flat core: channel-major `&[f32]` in, channel-major `Vec<f32>` out.
+///
+/// # Panics
+///
+/// If a slice is shorter than its shape or the kernel does not fit the padded
+/// input.
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn conv1d_flat(
@@ -75,7 +97,7 @@ pub fn conv1d_flat(
     pad: usize,
     dilation: usize,
 ) -> (Vec<f32>, usize) {
-    let l_out = len + 2 * pad - dilation * (k - 1);
+    let l_out = conv1d_len(len, k, pad, dilation).expect("conv1d: the kernel does not fit");
     let mut out = vec![0f32; c_out * l_out];
     conv1d_flat_into(xv, c_in, len, wv, bv, c_out, k, pad, dilation, &mut out);
     (out, l_out)
@@ -113,6 +135,10 @@ pub(crate) fn task_region(
 /// residual): fuses the resblock's `y += conv(...)` add into the conv's
 /// write pass — one less allocation and one less full-buffer read/write per
 /// conv, six per upsample stage.
+///
+/// # Panics
+///
+/// As [`conv1d_flat`], and if `out` does not have the length of the result.
 #[allow(clippy::too_many_arguments)]
 pub fn conv1d_flat_into(
     xv: &[f32],
@@ -160,8 +186,26 @@ fn conv1d_flat_prepacked_into(
     dilation: usize,
     out: &mut [f32],
 ) {
-    let l_out = len + 2 * pad - dilation * (k - 1);
-    debug_assert_eq!(out.len(), c_out * l_out);
+    // The parallel path below reads `xv` and writes `out` through raw pointers
+    // on the strength of these sizes, and they come from the voice file or from
+    // a safe caller: checked in every build, once per call, without wrapping.
+    let l_out = conv1d_len(len, k, pad, dilation).expect("conv1d: the kernel does not fit");
+    assert!(
+        c_in.checked_mul(len).is_some_and(|n| n <= xv.len()),
+        "conv1d: input shorter than its shape"
+    );
+    assert!(
+        c_out
+            .checked_mul(c_in)
+            .and_then(|n| n.checked_mul(k))
+            .is_some_and(|n| n <= wv.len()),
+        "conv1d: weights shorter than their shape"
+    );
+    assert_eq!(
+        c_out.checked_mul(l_out),
+        Some(out.len()),
+        "conv1d: output does not fit its shape"
+    );
 
     // Size-adaptive: below this work threshold the rayon grid costs more
     // than it buys (routing the flow's L≈190 convs through the parallel
@@ -247,7 +291,8 @@ fn conv1d_flat_prepacked_into(
         // This task's disjoint view: rows co0..co1, columns t0..t1.
         // Reconstructed as raw slices per row.
         let row = |co: usize| -> &mut [f32] {
-            // SAFETY: disjoint (co, t) regions per task, see above.
+            // SAFETY: disjoint (co, t) regions per task, see above, and inside
+            // `out`, whose length was checked at the entry.
             unsafe { std::slice::from_raw_parts_mut(out_ptr.0.add(co * l_out + t0), bt) }
         };
         // Interior region where every tap's input index is in-range —
@@ -302,9 +347,10 @@ fn conv1d_flat_prepacked_into(
                 let quad = (co1 - co0 - co_i).min(4);
                 #[cfg(target_arch = "x86_64")]
                 if use_avx && quad == 4 {
-                    // SAFETY: dispatched on runtime avx2+fma detection; all
-                    // slice geometry is checked by the kernel's caller
-                    // contract (interior region only).
+                    // SAFETY: dispatched on runtime avx2+fma detection. Only
+                    // the interior region is passed, where every tap reads
+                    // inside its row, and `xv` holds `c_in` rows of `len`
+                    // (checked at the entry).
                     unsafe {
                         let quad_base = ((co0 + co_i) / 4) * c_in * k * 4;
                         conv_quad_avx2(
@@ -615,7 +661,9 @@ impl FlatConv {
     }
 
     fn conv(&self, x: &[f32], len: usize) -> (Vec<f32>, usize) {
-        let l_out = len + 2 * self.pad - self.dilation * (self.k - 1);
+        let (k, pad) = (self.k, self.pad);
+        let l_out =
+            conv1d_len(len, k, pad, self.dilation).expect("conv1d: the kernel does not fit");
         let mut out = vec![0f32; self.c_out * l_out];
         self.conv_into(x, len, &mut out);
         (out, l_out)
@@ -679,11 +727,17 @@ impl FlatDecoder {
                 None
             };
             let (pad, stride, dilation) = geom(name);
-            let (c_in, c_out, k) = if transpose {
-                (dims[0], dims[1], dims[2])
-            } else {
-                (dims[1], dims[0], dims[2])
+            let [d0, d1, k] = dims[..] else {
+                return Err(Error::Model(format!(
+                    "{name}: weight of shape {dims:?}, expected three dimensions"
+                )));
             };
+            let (c_in, c_out) = if transpose { (d0, d1) } else { (d1, d0) };
+            if b.as_ref().is_some_and(|b| b.len() != c_out) {
+                return Err(Error::Model(format!(
+                    "{name}: the bias does not have {c_out} channels"
+                )));
+            }
             Ok(FlatConv::new(
                 w, b, c_in, c_out, k, pad, stride, dilation, transpose,
             ))
@@ -699,7 +753,37 @@ impl FlatDecoder {
                 load(&format!("dec.resblocks.{i}.convs.1"), false)?,
             ]);
         }
+        let conv_pre = load("dec.conv_pre", false)?;
         let mut conv_post = load("dec.conv_post", false)?;
+        // `run` hands every conv the buffer of the one before it, and a resblock
+        // adds its convs onto their own input. Say so here when the file's
+        // shapes do not chain; the kernel would only stop in mid-sentence.
+        let mut c = conv_pre.c_out;
+        for (i, (up, blocks)) in ups.iter().zip(resblocks.chunks(3)).enumerate() {
+            if up.c_in != c {
+                return Err(Error::Model(format!(
+                    "dec.ups.{i}: {} input channels, expected {c}",
+                    up.c_in
+                )));
+            }
+            c = up.c_out;
+            for conv in blocks.iter().flatten() {
+                let same_length = conv1d_len(1, conv.k, conv.pad, conv.dilation) == Some(1);
+                if (conv.c_in, conv.c_out) != (c, c) || !same_length {
+                    return Err(Error::Model(format!(
+                        "dec.ups.{i}: a resblock conv after it ({} -> {}, kernel {}, padding {}, \
+                         dilation {}) does not keep the shape of its {c} channels",
+                        conv.c_in, conv.c_out, conv.k, conv.pad, conv.dilation
+                    )));
+                }
+            }
+        }
+        if conv_post.c_in != c {
+            return Err(Error::Model(format!(
+                "dec.conv_post: {} input channels, expected {c}",
+                conv_post.c_in
+            )));
+        }
         // The resblock average (xs/3 per stage) is FOLDED into the next
         // linear op's weights: leaky is positively homogeneous, so
         // next(leaky(x/3)) == next_scaled(leaky(x)) exactly, and three full
@@ -716,11 +800,16 @@ impl FlatDecoder {
             conv.wp.iter_mut().flatten().for_each(|w| *w /= 3.0);
         }
         Ok(Self {
-            conv_pre: load("dec.conv_pre", false)?,
+            conv_pre,
             ups,
             resblocks,
             conv_post,
         })
+    }
+
+    /// The channels [`Self::run`] expects of its input.
+    pub(crate) const fn channels(&self) -> usize {
+        self.conv_pre.c_in
     }
 
     /// z (channel-major, 192×len) → waveform. `FFAI_PROFILE=1` prints a
@@ -1634,6 +1723,96 @@ mod tests {
                     inplace[i]
                 );
             }
+        }
+    }
+
+    // 64 x 64 channels, one tap, 1024 samples: 4.19 M products, so both go down
+    // the parallel path with the raw pointers.
+    #[test]
+    #[should_panic(expected = "conv1d: input shorter than its shape")]
+    fn conv1d_refuses_an_input_one_sample_short() {
+        let (c, len) = (64usize, 1024usize);
+        let (x, w) = (vec![0f32; c * len - 1], vec![0f32; c * c]);
+        let _ = conv1d_flat(&x, c, len, &w, None, c, 1, 0, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "conv1d: output does not fit its shape")]
+    fn conv1d_refuses_an_output_of_another_length() {
+        let (c, len) = (64usize, 1024usize);
+        let (x, w) = (vec![0f32; c * len], vec![0f32; c * c * 3]);
+        // Padding 10 with 3 taps gives rows of `len + 18`, not `len`.
+        let mut out = vec![0f32; c * len];
+        conv1d_flat_into(&x, c, len, &w, None, c, 3, 10, 1, &mut out);
+    }
+
+    #[test]
+    fn conv1d_sizes_do_not_wrap() {
+        assert_eq!(conv1d_len(10, 5, 4, 2), Some(10));
+        assert_eq!(conv1d_len(10, 1, 0, 1), Some(10));
+        assert_eq!(conv1d_len(2, 5, 0, 1), None);
+        assert_eq!(conv1d_len(10, 0, 0, 1), None);
+        assert_eq!(conv1d_len(10, 3, usize::MAX / 2 + 1, 1), None);
+        assert_eq!(conv1d_len(10, 3, 0, usize::MAX / 2 + 1), None);
+    }
+
+    #[test]
+    fn conv1d_direct_refuses_a_weight_that_does_not_fit() {
+        let zeros = |shape: (usize, usize, usize)| {
+            Tensor::zeros(shape, ffai_core::candle::DType::F32, &Device::Cpu).unwrap()
+        };
+        let x = zeros((1, 2, 8));
+        assert!(conv1d_direct(&x, &zeros((4, 2, 3)), None, 1, 1).is_ok());
+        // One input channel too many or too few, and a kernel wider than the input.
+        assert!(conv1d_direct(&x, &zeros((4, 3, 3)), None, 1, 1).is_err());
+        assert!(conv1d_direct(&x, &zeros((4, 1, 3)), None, 1, 1).is_err());
+        assert!(conv1d_direct(&x, &zeros((4, 2, 12)), None, 1, 1).is_err());
+    }
+
+    /// A decoder of 4 channels with every weight zero, where the conv `odd` has
+    /// the given weight shape and padding instead of its own.
+    fn tiny_decoder(odd: &str, dims: [usize; 3], pad: usize) -> Result<FlatDecoder> {
+        let conv = |name: &str| -> ([usize; 3], usize) {
+            if name == odd {
+                (dims, pad)
+            } else if name.starts_with("dec.ups") {
+                ([4, 4, 4], 1)
+            } else if name == "dec.conv_pre" {
+                ([4, 2, 3], 1)
+            } else if name == "dec.conv_post" {
+                ([1, 4, 3], 1)
+            } else {
+                ([4, 4, 3], 1)
+            }
+        };
+        let get = |name: &str| -> Result<(Vec<f32>, Vec<usize>)> {
+            let (dims, _) = conv(name.trim_end_matches(".weight"));
+            Ok((vec![0f32; dims.iter().product()], dims.to_vec()))
+        };
+        let geom = |name: &str| -> (usize, usize, usize) {
+            let stride = if name.starts_with("dec.ups") { 2 } else { 1 };
+            (conv(name).1, stride, 1)
+        };
+        FlatDecoder::from_weights(&get, &|_| false, &geom)
+    }
+
+    #[test]
+    fn a_decoder_whose_convs_do_not_chain_is_refused() {
+        let sound = tiny_decoder("", [0; 3], 0).unwrap();
+        assert_eq!(sound.channels(), 2);
+        // Three upsamplers of stride 2.
+        assert_eq!(sound.run(&[1.0; 2 * 5], 5), vec![0f32; 40]);
+        for (name, dims, pad) in [
+            ("dec.resblocks.0.convs.0", [4usize, 4, 3], 10usize),
+            ("dec.resblocks.4.convs.1", [4, 5, 3], 1),
+            ("dec.resblocks.8.convs.0", [5, 4, 3], 1),
+            ("dec.ups.1", [5, 4, 4], 1),
+            ("dec.conv_post", [1, 5, 3], 1),
+        ] {
+            assert!(
+                tiny_decoder(name, dims, pad).is_err(),
+                "{name} with {dims:?} and padding {pad} was accepted"
+            );
         }
     }
 

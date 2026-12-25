@@ -86,7 +86,7 @@ aarch64 and wasm32 compile none of these kernels and run the portable loop or ca
 | Site | What it does | Argument | Status |
 |---|---|---|---|
 | [`tts/decoder_kernels.rs:194-195`](src/tts/decoder_kernels.rs#L194) | `unsafe impl Send`/`Sync` for `SendPtr(*mut f32)` | Chunk co-ranges partition `[0, c_out)` and block t-ranges partition `[0, l_out)`, so no two tasks address the same element | Documented at the site, **still unproven by tooling** — no TSan |
-| `tts/decoder_kernels.rs:212, 241` | `from_raw_parts_mut` into the output buffer per task | Disjointness as above | SAFETY comment present |
+| `tts/decoder_kernels.rs:212, 241` | `from_raw_parts_mut` into the output buffer per task, and the kernel's reads of the input through a raw pointer | Disjointness as above. Inside the buffers because `conv1d_flat_prepacked_into` asserts the three lengths against the shape at its entry, in every build and without wrapping; `FlatDecoder::from_weights` already refuses a voice whose convs do not chain | SAFETY comment present; `conv1d_refuses_an_input_one_sample_short`, `conv1d_refuses_an_output_of_another_length` |
 | `asr/flash_attn.rs:186` | `from_raw_parts_mut` per attention head band | Disjoint column bands | SAFETY comment present |
 
 **Invariant**: the index arithmetic that computes each task's region must be *provably*
