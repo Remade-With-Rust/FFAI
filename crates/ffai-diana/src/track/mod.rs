@@ -554,15 +554,6 @@ impl ByteTrack {
         live
     }
 
-    /// The re-activation in [`Self::apply`]. The default `reinit_after` never
-    /// gets here, and this arm would cost every match its registers.
-    #[cold]
-    #[inline(never)]
-    fn reinitialise(t: &mut Track, b: [f32; 4]) {
-        (t.s, t.p) = kalman::initiate(Xyah::from_xyxy(b));
-    }
-
-    #[inline(always)]
     fn apply(&mut self, idx: usize, b: [f32; 4], score: f32, class_id: u32) {
         let reinit_after = self.cfg.reinit_after;
         let t = &mut self.tracks[idx];
@@ -579,7 +570,9 @@ impl ByteTrack {
         // the track was actually gone — a one-frame miss has a perfectly good
         // prediction and re-seeding it would throw away real velocity.
         if t.time_since_update > reinit_after {
-            Self::reinitialise(t, b);
+            let (ns, np) = kalman::initiate(Xyah::from_xyxy(b));
+            t.s = ns;
+            t.p = np;
         } else {
             kalman::update(&mut t.s, &mut t.p, Xyah::from_xyxy(b));
         }
