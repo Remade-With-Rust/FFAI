@@ -674,6 +674,8 @@ impl Layer {
     fn own_attention(&self) -> bool {
         self.qkv.dense().is_none()
             && crate::attn::takes(self.head_dim)
+            // Heads that do not fill the width are an error of the path on tensors.
+            && self.qkv.outs() == 3 * self.heads * self.head_dim
             && fuse_bias()
             && late_normalize()
             && !head_attn()
@@ -2759,6 +2761,27 @@ mod tests {
     }
 
     use super::*;
+
+    /// 65 is not two heads of 32: an error, as it is on the path on tensors, and
+    /// not a panic in the middle of a caption.
+    #[test]
+    fn heads_that_do_not_fill_the_width_are_an_error() {
+        let cfg = VisionConfig {
+            hidden_size: 65,
+            intermediate_size: 8,
+            num_hidden_layers: 1,
+            num_attention_heads: 2,
+            num_channels: 3,
+            image_size: 32,
+            patch_size: 16,
+            hidden_act: candle_nn::Activation::GeluPytorchTanh,
+            layer_norm_eps: 1e-6,
+        };
+        let vb = VarBuilder::zeros(DType::F32, &Device::Cpu);
+        let tower = VisionTower::new(&cfg, vb).expect("tower");
+        let px = Tensor::zeros((1, 3, 32, 32), DType::F32, &Device::Cpu).expect("px");
+        assert!(tower.forward(&px).is_err(), "two heads of 32 in a width of 65");
+    }
 
     /// The four fused-bias kernels against the two-op form they replace.
     ///
