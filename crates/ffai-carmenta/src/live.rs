@@ -131,9 +131,10 @@ pub struct LiveSession {
     /// result replaces the band set when it lands; it is NEVER on the
     /// serving path — that is what moves full-frame cost out of steady p95.
     pending_sweep: Option<std::thread::JoinHandle<Result<OcrOutput>>>,
-    /// The sweep in flight reads a frame of another size than the current one:
-    /// its result is dropped when it lands. (It keeps its place until then, so
-    /// that there is never more than one.)
+    /// The sweep in flight reads a frame of another size than the current one,
+    /// or one from before the last full read: its result is dropped when it
+    /// lands. (It keeps its place until then, so that there is never more than
+    /// one.)
     sweep_outdated: bool,
     /// Wall time of the last dispatched sweep (or session start).
     last_sweep: std::time::Instant,
@@ -526,6 +527,9 @@ impl LiveSession {
         } else {
             let full = self.engine.recognize(img, &self.opts)?;
             self.bands = calibrate_bands(&full, img.height as usize);
+            // These bands are newer than what a sweep in flight will find, which
+            // would take away the band of the element that asked for this read.
+            self.sweep_outdated = true;
             full
         };
         if use_bands {
@@ -804,6 +808,35 @@ mod tests {
         assert_eq!(s.push_frame(&striped((64, 64), 0..16, 100), 1.0).unwrap().text(), "100");
         wait_for_sweep(&s);
         assert_eq!(s.push_frame(&striped((32, 32), 0..16, 100), 2.0).unwrap().text(), "new");
+        assert_eq!(s.stats.sweeps_landed, 0);
+    }
+
+    /// A sweep that began before a new element forced a full read does not know
+    /// the element, and must not take its band away when it lands afterwards.
+    #[test]
+    fn a_sweep_older_than_a_full_read_is_dropped() {
+        const SIZE: (u32, u32) = (64, 64);
+        let mut s = scripted(
+            &[
+                (SIZE, &[(0.0, 16.0, "a")]),
+                (SIZE, &[(0.0, 16.0, "a")]),
+                (SIZE, &[(0.0, 16.0, "a"), (40.0, 16.0, "b")]),
+            ],
+            2,
+        );
+        s.push_frame(&striped(SIZE, 0..16, 0), 0.0).unwrap();
+        s.push_frame(&striped(SIZE, 0..16, 100), 1.0).unwrap();
+        wait_for_sweep(&s);
+        // Out of sight for one frame: a sweep that is not finished yet.
+        let sweep = s.pending_sweep.take();
+        let with_b = |v| {
+            let mut frame = striped(SIZE, 0..16, v);
+            frame.data[40 * 64..56 * 64].fill(100);
+            frame
+        };
+        assert_eq!(s.push_frame(&with_b(100), 2.0).unwrap().text(), "a\nb");
+        s.pending_sweep = sweep;
+        assert_eq!(s.push_frame(&with_b(200), 3.0).unwrap().text(), "200\n\nb");
         assert_eq!(s.stats.sweeps_landed, 0);
     }
 
