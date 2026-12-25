@@ -164,7 +164,23 @@ fn line_span(line: &[DetBox]) -> (usize, usize) {
 }
 
 /// Union bbox of a line's boxes.
+///
+/// The `DBNet` path never puts more than one box in a line, and the ordering
+/// asks for this several times a line at every node and twice for each
+/// comparison of its sorts. So the one-box answer, the box itself, is given in
+/// line, where a caller that wants one edge reads one field; the general fold
+/// stays a call.
+#[inline]
 pub fn line_bbox(line: &[DetBox]) -> DetBox {
+    match line {
+        [b] => DetBox { score: 0.0f32.max(b.score), ..*b },
+        _ => union_bbox(line),
+    }
+}
+
+/// [`line_bbox`] of any number of boxes.
+#[inline(never)]
+fn union_bbox(line: &[DetBox]) -> DetBox {
     DetBox {
         x0: line.iter().map(|b| b.x0).min().unwrap_or(0),
         y0: line.iter().map(|b| b.y0).min().unwrap_or(0),
@@ -180,6 +196,39 @@ mod tests {
 
     fn db(x0: usize, y0: usize, x1: usize, y1: usize) -> Vec<DetBox> {
         vec![DetBox { x0, y0, x1, y1, score: 1.0 }]
+    }
+
+    /// The one-box shortcut against the fold, scores and all.
+    #[test]
+    fn line_bbox_of_one_box_is_the_folds() {
+        for score in [0.93f32, 0.0, -0.5, f32::NAN, 1.0] {
+            let line = [DetBox { x0: 7, y0: 11, x1: 190, y1: 42, score }];
+            let (got, want) = (line_bbox(&line), union_bbox(&line));
+            assert_eq!((got.x0, got.y0, got.x1, got.y1), (want.x0, want.y0, want.x1, want.y1));
+            assert_eq!(got.score.to_bits(), want.score.to_bits(), "score {score}");
+        }
+        assert_eq!(line_bbox(&[]).x1, 0);
+        let two = [
+            DetBox { x0: 7, y0: 11, x1: 19, y1: 42, score: 0.5 },
+            DetBox { x0: 3, y0: 12, x1: 30, y1: 40, score: 0.75 },
+        ];
+        let b = line_bbox(&two);
+        assert_eq!((b.x0, b.y0, b.x1, b.y1, b.score), (3, 11, 30, 42, 0.75));
+    }
+
+    /// Row-order minima against the column-by-column fold they replaced.
+    #[test]
+    fn column_minima_match_a_fold_down_each_column() {
+        let (w, h) = (61usize, 23usize);
+        let plane: Vec<f32> = (0..w * h).map(|i| ((i * 7919 + i / 13) % 311) as f32).collect();
+        let mut got = vec![1.0; 3];
+        for (xs, ys) in [((0, w), (0, h)), ((5, 40), (3, 4)), ((17, 18), (2, 23)), ((9, 9), (0, 5))] {
+            column_minima(&plane, w, xs, ys, &mut got);
+            let want: Vec<f32> = (xs.0..xs.1)
+                .map(|x| (ys.0..ys.1).map(|y| plane[y * w + x]).fold(255.0, f32::min))
+                .collect();
+            assert_eq!(got, want, "{xs:?} {ys:?}");
+        }
     }
 
     /// A 3-column, 4-row table emitted column by column comes back row by
@@ -313,11 +362,12 @@ const GUTTER_MIN_FRAC: f32 = 0.025;
 /// Gutters touching either margin are margins, not gutters.
 const MARGIN_FRAC: f32 = 0.08;
 
-/// Interior vertical gaps that NO column-content box crosses.
+/// A float from the environment, or `default` when unset or unparseable.
 fn env_f32(key: &str, default: f32) -> f32 {
     std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
+/// Interior vertical gaps that NO column-content box crosses.
 pub(crate) fn find_gutters(lines: &[Vec<DetBox>], page_w: usize) -> Vec<(usize, usize)> {
     if page_w == 0 {
         return Vec::new();
@@ -666,19 +716,6 @@ fn sparse_scatter(ord: &[Vec<DetBox>]) -> f32 {
 /// (+0.304), so it is not one lucky rule/strategy pairing.
 const ORDER_GATE_T: f32 = 0.0525;
 
-/// Cut only pages that HAVE column structure; read the rest top-to-bottom.
-///
-/// §8.37 measured a sign flip, on annotated regions so detection is not in the
-/// question: recursive cutting halves raster's inversions on newspapers
-/// (29.65 % -> 13.42 %) and LOSES to it on slides (0.14 % -> 2.50 %) and exam
-/// papers (0.00 % -> 0.35 %). A page with no columns has no structure for the
-/// recursion to find, so every cut it makes is invented, and a slide read
-/// top-to-bottom is simply correct.
-///
-/// The separator costs nothing extra because it is the projection the cut
-/// already computes: no vertical valley at the top level means no columns.
-/// Note this tests the WHOLE page once — it does not disable the recursion's
-/// own per-node choices, which are what handle a headline above two columns.
 /// Emit one row of cut telemetry per recursion node, for Prometheus to distill.
 ///
 /// The thresholds this recursion turns on — `H_GAP_MIN`, `V_GAP_MIN`,
@@ -996,8 +1033,8 @@ fn order_objective(ord: &[Vec<DetBox>], page_w: usize) -> f32 {
 /// is beyond reach and the challenger fires only when explicitly asked —
 /// salvage, if any, is a sparse-page-only condition, not a lower bar.
 ///
-/// Reached only via `FFAI_ORDER_SELECT=2`; the §8.156 sparse gate still runs
-/// on whatever this returns.
+/// The default since 0.9.0; `FFAI_ORDER_SELECT=1` takes `order_by_selection`
+/// instead. The §8.156 sparse gate still runs on whatever this returns.
 fn order_by_selection_v2(lines: Vec<Vec<DetBox>>, page_w: usize) -> Vec<Vec<DetBox>> {
     if lines.len() < 6 || page_w == 0 {
         return xy_cut_pernode(lines, page_w, 0);
@@ -1247,6 +1284,19 @@ fn xy_cut_vfirst(lines: Vec<Vec<DetBox>>, page_w: usize, depth: usize) -> Vec<Ve
     out
 }
 
+/// Cut only pages that HAVE column structure; read the rest top-to-bottom.
+///
+/// §8.37 measured a sign flip, on annotated regions so detection is not in the
+/// question: recursive cutting halves raster's inversions on newspapers
+/// (29.65 % -> 13.42 %) and LOSES to it on slides (0.14 % -> 2.50 %) and exam
+/// papers (0.00 % -> 0.35 %). A page with no columns has no structure for the
+/// recursion to find, so every cut it makes is invented, and a slide read
+/// top-to-bottom is simply correct.
+///
+/// The separator costs nothing extra because it is the projection the cut
+/// already computes: no vertical valley at the top level means no columns.
+/// Note this tests the WHOLE page once — it does not disable the recursion's
+/// own per-node choices, which are what handle a headline above two columns.
 fn adaptive_cut(lines: Vec<Vec<DetBox>>, page_w: usize) -> Vec<Vec<DetBox>> {
     if lines.len() < 2 {
         return sorted_by_y(lines);
@@ -1433,11 +1483,10 @@ fn best_gap(lines: &[Vec<DetBox>], line_h: f32, page_w: usize, axis: Axis) -> Op
     // Extent of the whole set on this axis, so margins are never "gaps".
     let (mut lo, mut hi) = (usize::MAX, 0usize);
     let mut spans: Vec<(usize, usize)> = Vec::with_capacity(lines.len());
-    // Spanning is judged against the MEDIAN width of this set, not the widest
-    // member: with `widest` every box in a uniform two-column block counts as
-    // spanning, every box is skipped, and the gutter disappears. A unit test
-    // caught exactly that.
-    let _ = median_width(lines);
+    // Spanning is judged against the PAGE (see `is_spanning`), not against
+    // anything measured on this set: with its widest member as the yardstick
+    // every box in a uniform two-column block counts as spanning, every box is
+    // skipped, and the gutter disappears. A unit test caught exactly that.
     for l in lines {
         let b = line_bbox(l);
         if axis == Axis::Vertical {
@@ -1481,16 +1530,6 @@ fn best_gap(lines: &[Vec<DetBox>], line_h: f32, page_w: usize, axis: Axis) -> Op
         env_f32("FFAI_V_GAP_MIN", V_GAP_MIN)
     };
     best.filter(|&(_, w)| w >= floor)
-}
-
-fn median_width(lines: &[Vec<DetBox>]) -> usize {
-    let mut w: Vec<usize> =
-        lines.iter().map(|l| { let b = line_bbox(l); b.x1.saturating_sub(b.x0) }).collect();
-    if w.is_empty() {
-        return 0;
-    }
-    w.sort_unstable();
-    w[w.len() / 2]
 }
 
 /// Spanning is judged against the PAGE, not against the set.
@@ -1540,72 +1579,6 @@ fn element_tops(lines: &[Vec<DetBox>], page_w: usize, lh: f32) -> Vec<usize> {
     tops
 }
 
-/// Split a detected box at a white corridor visible in the SOURCE PIXELS.
-///
-/// §8.85-§8.87: `DBNet` occasionally emits one component spanning two columns, so
-/// its text comes out interleaved — `"...Knowledge   except that the range..."`
-/// — which no reordering can repair, and the wide box then suppresses the column
-/// grid for the whole page. `omni-0069` loses 68 pp to three such lines.
-///
-/// Five triggers were refused (§8.86, §8.87) and every one of them asked the
-/// wrong source. In particular the probability map was tried and rejected
-/// because it reads **1.000 at the true gutter** — but that hallucination IS the
-/// bug, so the map is the last thing that can arbitrate it. The paper cannot
-/// lie: a merge has real whitespace between the columns, a masthead has glyphs.
-///
-/// Measured on holdout, widest internal white corridor in line-heights:
-///
-/// | | n | median |
-/// |---|---:|---:|
-/// | gutter merges | 20 | **1.14** |
-/// | legitimate spans | 22 588 | **0.33** |
-///
-/// A 3.5x separation, against the 1.05-vs-1.03 that box HEIGHT gave. At 0.8x it
-/// catches 17 of 20 merges and touches 1.9 % of everything else; at 1.0x, 15 of
-/// 20 and 0.7 %.
-/// Split a TALL-NARROW box into upright glyph cells — vertical CJK typesetting.
-///
-/// §43. Detection is not the defect on these pages: on `page-942ac90d` DBNet's
-/// probability map reads 0.242 inside the GT text against 0.002 outside, and
-/// `boxes_from_probability` passes 16 of 19 components with a median shape of
-/// **19 x 1115**. Those boxes are the text columns, found correctly. The loss is
-/// in recognition: `svtr_input` scales every crop to height 48 and derives the
-/// width from the aspect, so a 1115-pixel column collapses to the 8-px floor and
-/// the page emits ONE character.
-///
-/// **Rotation was tried first and REFUTED.** PaddleOCR turns a crop 90° when
-/// height/width exceeds ~1.5, and that rule is for genuinely ROTATED lines. In
-/// classical CJK vertical typesetting the glyphs stay UPRIGHT and stack
-/// downward, so rotating the column lays every glyph on its side. Measured: 1
-/// character became 43, of which nearly all were rotation-symmetric forms
-/// (`一`, `。`, `十`, `日`, `）`) against 719 GT characters. The output was the
-/// hypothesis refuting itself.
-///
-/// The transform that matches the typesetting is to CUT the column into cells
-/// about as tall as it is wide. Each cell is one upright glyph, which the
-/// recognizer already handles — it is just a very short line.
-///
-/// ## The threshold is 4.0, and it was chosen by blast radius, not by recovery
-///
-/// A vertical column and a tall glyph are not close: the columns measure
-/// **aspect ~59** (19x1115), while the tallest single glyphs in the corpus —
-/// digits like `27x69 '4'` and `72x171 '2'` in books — sit at **2.4-2.6**.
-/// Counting every box the engine currently emits, by threshold:
-///
-/// | thr | boxes split OUTSIDE vertical pages | pages hit |
-/// |---|---:|---:|
-/// | 2.0 | **199** | 92 |
-/// | 3.0 | 1 | 1 |
-/// | **4.0** | **0** | **0** |
-///
-/// At 2.0 the split would slice 199 tall digits into meaningless strips. At 4.0
-/// nothing the engine currently emits is touched anywhere in the corpus, and
-/// recovery is unchanged — 270 / 72 / 446 characters on the three vertical pages
-/// against 270 / 72 / 464 at 2.0. So the safe threshold costs 18 characters on
-/// one page and removes every measured regression.
-///
-/// DEFAULT ON at 4.0. `FFAI_VSPLIT_ASPECT=0` disables it, and the disabled path
-/// is byte-identical to the pre-§43 engine, so it stays the oracle.
 /// §53 — merge WORD FRAGMENTS back into lines on the DBNet path.
 ///
 /// Large-font slide and exam text defeats DBNet's line forming: detection
@@ -1629,8 +1602,8 @@ fn element_tops(lines: &[Vec<DetBox>], page_w: usize, lh: f32) -> Vec<usize> {
 /// crop as one line with full context — strictly better than concatenating
 /// separately-recognized words, which is what the +0.0079 floor measured.
 ///
-/// `FFAI_WORD_MERGE` is the gap multiplier; unset/0 = off (byte-identical),
-/// `1` = the swept default.
+/// `FFAI_WORD_MERGE` is the gap multiplier: unset is `1`, the swept default,
+/// and `0` turns the merge off.
 pub fn merge_word_fragments(boxes: Vec<DetBox>) -> Vec<DetBox> {
     // DEFAULT ON since 0.9.0 (§55): +0.0097 text AND +0.0044 order on the full
     // benchmark, both CIs excluding zero, no losing content class. The page
@@ -1735,6 +1708,49 @@ pub fn merge_word_fragments(boxes: Vec<DetBox>) -> Vec<DetBox> {
     out
 }
 
+/// Split a TALL-NARROW box into upright glyph cells — vertical CJK typesetting.
+///
+/// §43. Detection is not the defect on these pages: on `page-942ac90d` DBNet's
+/// probability map reads 0.242 inside the GT text against 0.002 outside, and
+/// `boxes_from_probability` passes 16 of 19 components with a median shape of
+/// **19 x 1115**. Those boxes are the text columns, found correctly. The loss is
+/// in recognition: `svtr_input` scales every crop to height 48 and derives the
+/// width from the aspect, so a 1115-pixel column collapses to the 8-px floor and
+/// the page emits ONE character.
+///
+/// **Rotation was tried first and REFUTED.** PaddleOCR turns a crop 90° when
+/// height/width exceeds ~1.5, and that rule is for genuinely ROTATED lines. In
+/// classical CJK vertical typesetting the glyphs stay UPRIGHT and stack
+/// downward, so rotating the column lays every glyph on its side. Measured: 1
+/// character became 43, of which nearly all were rotation-symmetric forms
+/// (`一`, `。`, `十`, `日`, `）`) against 719 GT characters. The output was the
+/// hypothesis refuting itself.
+///
+/// The transform that matches the typesetting is to CUT the column into cells
+/// about as tall as it is wide. Each cell is one upright glyph, which the
+/// recognizer already handles — it is just a very short line.
+///
+/// ## The threshold is 4.0, and it was chosen by blast radius, not by recovery
+///
+/// A vertical column and a tall glyph are not close: the columns measure
+/// **aspect ~59** (19x1115), while the tallest single glyphs in the corpus —
+/// digits like `27x69 '4'` and `72x171 '2'` in books — sit at **2.4-2.6**.
+/// Counting every box the engine currently emits, by threshold:
+///
+/// | thr | boxes split OUTSIDE vertical pages | pages hit |
+/// |---|---:|---:|
+/// | 2.0 | **199** | 92 |
+/// | 3.0 | 1 | 1 |
+/// | **4.0** | **0** | **0** |
+///
+/// At 2.0 the split would slice 199 tall digits into meaningless strips. At 4.0
+/// nothing the engine currently emits is touched anywhere in the corpus, and
+/// recovery is unchanged — 270 / 72 / 446 characters on the three vertical pages
+/// against 270 / 72 / 464 at 2.0. So the safe threshold costs 18 characters on
+/// one page and removes every measured regression.
+///
+/// DEFAULT ON at 4.0. `FFAI_VSPLIT_ASPECT=0` disables it, and the disabled path
+/// is byte-identical to the pre-§43 engine, so it stays the oracle.
 pub fn split_vertical_columns(boxes: Vec<DetBox>) -> Vec<DetBox> {
     let thr = env_f32("FFAI_VSPLIT_ASPECT", 4.0);
     if thr <= 0.0 {
@@ -1760,6 +1776,50 @@ pub fn split_vertical_columns(boxes: Vec<DetBox>) -> Vec<DetBox> {
     out
 }
 
+/// The smallest value of each column `x0..x1` over the rows `y0..y1` of a
+/// `w`-wide plane, at most 255, into `out`.
+///
+/// Walked by row: a minimum does not care about the order, and a row is
+/// contiguous where a column is one cache line per pixel.
+fn column_minima(
+    plane: &[f32],
+    w: usize,
+    (x0, x1): (usize, usize),
+    (y0, y1): (usize, usize),
+    out: &mut Vec<f32>,
+) {
+    out.clear();
+    out.resize(x1 - x0, 255.0);
+    for row in plane.chunks_exact(w).take(y1).skip(y0) {
+        for (m, &v) in out.iter_mut().zip(&row[x0..x1]) {
+            *m = if v < *m { v } else { *m };
+        }
+    }
+}
+
+/// Split a detected box at a white corridor visible in the SOURCE PIXELS.
+///
+/// §8.85-§8.87: `DBNet` occasionally emits one component spanning two columns, so
+/// its text comes out interleaved — `"...Knowledge   except that the range..."`
+/// — which no reordering can repair, and the wide box then suppresses the column
+/// grid for the whole page. `omni-0069` loses 68 pp to three such lines.
+///
+/// Five triggers were refused (§8.86, §8.87) and every one of them asked the
+/// wrong source. In particular the probability map was tried and rejected
+/// because it reads **1.000 at the true gutter** — but that hallucination IS the
+/// bug, so the map is the last thing that can arbitrate it. The paper cannot
+/// lie: a merge has real whitespace between the columns, a masthead has glyphs.
+///
+/// Measured on holdout, widest internal white corridor in line-heights:
+///
+/// | | n | median |
+/// |---|---:|---:|
+/// | gutter merges | 20 | **1.14** |
+/// | legitimate spans | 22 588 | **0.33** |
+///
+/// A 3.5x separation, against the 1.05-vs-1.03 that box HEIGHT gave. At 0.8x it
+/// catches 17 of 20 merges and touches 1.9 % of everything else; at 1.0x, 15 of
+/// 20 and 0.7 %.
 pub fn split_at_white_corridor(
     boxes: Vec<DetBox>,
     gray: &[f32],
@@ -1791,6 +1851,7 @@ pub fn split_at_white_corridor(
     // variable is a statistic OVER the proposed cuts, so all must exist before
     // any is acted on.
     let mut proposed: Vec<(usize, usize)> = Vec::new(); // (box index, cut x)
+    let mut darkest: Vec<f32> = Vec::new();
     for (bi, b) in boxes.iter().enumerate() {
         let (x0, x1) = (b.x0.min(w), b.x1.min(w));
         let (y0, y1) = (b.y0.min(h), b.y1.min(h));
@@ -1800,16 +1861,15 @@ pub fn split_at_white_corridor(
         if x1.saturating_sub(x0) < min_run * 3 || y1 <= y0 {
             continue;
         }
+        // Interior only — the margins either side are white by construction.
+        let width = x1 - x0;
+        let (lo, hi) = (width / 10, width * 9 / 10);
         // A column is white when its DARKEST pixel is still light: one glyph
         // stroke anywhere down the box disqualifies it.
-        let white: Vec<bool> = (x0..x1)
-            .map(|x| (y0..y1).map(|y| gray[y * w + x]).fold(255.0, f32::min) > ink)
-            .collect();
-        // Interior only — the margins either side are white by construction.
-        let (lo, hi) = (white.len() / 10, white.len() * 9 / 10);
+        column_minima(gray, w, (x0 + lo, x0 + hi), (y0, y1), &mut darkest);
         let (mut run, mut i) = (0usize, 0usize);
-        while i <= white.len() {
-            if i < white.len() && white[i] && i >= lo && i < hi {
+        while i <= width {
+            if i >= lo && i < hi && darkest[i - lo] > ink {
                 run += 1;
             } else {
                 if run >= min_run {

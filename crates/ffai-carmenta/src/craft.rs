@@ -15,7 +15,7 @@
 //!   also pre-activation.
 //!
 //! Oracle: region/affinity maps match the `PyTorch` reference on the pinned
-//! fixture crop — see `tests/craft_oracle.rs`.
+//! fixture crop — see `tests/oracles.rs::craft_maps_match_pytorch_reference`.
 
 use candle_core::{Result, Tensor};
 use candle_nn::{batch_norm, conv2d, BatchNorm, Conv2d, Conv2dConfig, Module, ModuleT, VarBuilder};
@@ -47,10 +47,11 @@ fn relu(x: &Tensor) -> Result<Tensor> {
     x.relu()
 }
 
-/// Route a detector convolution through our kernel or candle's.
+/// Route a detector convolution through candle's matmul (with [`crate::columns`]
+/// doing the copies around it) or our direct 3x3 kernel.
 ///
-/// **Off by default, and the default is the measured answer.** CRAFT is
-/// VGG16-BN, so every 3x3 here matches `crate::conv3x3`'s preconditions
+/// **The direct kernel is off by default, and the default is the measured
+/// answer.** CRAFT is VGG16-BN, so every 3x3 here matches `crate::conv3x3`'s preconditions
 /// exactly, and that kernel measured 1.65x candle on the CRNN (§8.101) — which
 /// makes wiring it into the detector look free, and is why it is worth writing
 /// down that it is not. Measured here, interleaved, min-of-rounds: the kernel
@@ -70,12 +71,12 @@ fn det_conv(x: &Tensor, conv: &Conv2d) -> Result<Tensor> {
     if std::env::var("FFAI_CONV3X3_DET").as_deref() == Ok("1") {
         crate::conv3x3::apply(x, conv)
     } else {
-        conv.forward(x)
+        crate::columns::apply(x, conv)
     }
 }
 
 fn max_pool2(x: &Tensor) -> Result<Tensor> {
-    x.max_pool2d_with_stride(2, 2)
+    crate::pool::max_pool(x, (2, 2), (2, 2))
 }
 
 /// `double_conv`: 1x1 (in+mid)->mid + BN + `ReLU`, 3x3 mid->out + BN + `ReLU`.
@@ -186,8 +187,8 @@ impl Craft {
         // slice5: maxpool 3x3 s1 p1 (zero-pad legal: input is a BN output fed
         // straight to pooling in the original too — values may be negative,
         // so pad with the tensor's own replicated edge instead of zeros).
-        let x = pad_same_2d(&relu5_3)?.max_pool2d_with_stride(3, 1)?;
-        let x = self.conv6.forward(&x)?;
+        let x = crate::pool::max_pool(&pad_same_2d(&relu5_3)?, (3, 3), (1, 1))?;
+        let x = crate::columns::apply(&x, &self.conv6)?;
         let fc7 = self.conv7.forward(&x)?;
 
         // ---- decoder ----

@@ -119,6 +119,9 @@ pub struct LiveSession {
     opts: OcrOptions,
     cfg: LiveConfig,
     prev_gray: Option<Vec<f32>>,
+    /// Width and height of the frame before: `prev_gray` and `bands` are only
+    /// about frames of this size.
+    prev_size: (u32, u32),
     prev_out: OcrOutput,
     prev_text: String,
     /// Open span: (start time, text).
@@ -128,6 +131,11 @@ pub struct LiveSession {
     /// result replaces the band set when it lands; it is NEVER on the
     /// serving path — that is what moves full-frame cost out of steady p95.
     pending_sweep: Option<std::thread::JoinHandle<Result<OcrOutput>>>,
+    /// The sweep in flight reads a frame of another size than the current one,
+    /// or one from before the last full read: its result is dropped when it
+    /// lands. (It keeps its place until then, so that there is never more than
+    /// one.)
+    sweep_outdated: bool,
     /// Wall time of the last dispatched sweep (or session start).
     last_sweep: std::time::Instant,
     /// Session start, for time-to-first-text.
@@ -186,20 +194,27 @@ fn calibrate_bands(full: &OcrOutput, frame_h: usize) -> Vec<Band> {
     // neighbours into multi-line bands, which locked them out of the
     // single-line fast path. Pads are clamped to the gap midpoint after, so
     // bands stay disjoint (the diff pass attributes each row to one band).
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    for l in full.lines() {
-        if let Some(b) = &l.bbox {
-            let (y0, y1) = (b.y.max(0.0) as usize, ((b.y + b.height) as usize).min(frame_h));
-            if let Some(x) = spans.iter_mut().find(|x| y0 < x.1 && y1 > x.0) {
-                x.0 = x.0.min(y0);
-                x.1 = x.1.max(y1);
-            } else {
-                spans.push((y0, y1));
-            }
+    let mut lines: Vec<(usize, usize)> = full
+        .lines()
+        .filter_map(|l| l.bbox.as_ref())
+        .map(|b| {
+            // A box can reach past the frame: its rows end where the frame does.
+            let y0 = (b.y.max(0.0) as usize).min(frame_h);
+            (y0, ((b.y + b.height) as usize).clamp(y0, frame_h))
+        })
+        .collect();
+    // Taken by first row, a line can only overlap the span before it, so the
+    // spans end up disjoint: a tall line beside several short ones takes them
+    // all in, wherever it stood in the reading order.
+    lines.sort_unstable();
+    let mut raw: Vec<(usize, usize)> = Vec::with_capacity(lines.len());
+    for (y0, y1) in lines {
+        match raw.last_mut() {
+            Some(last) if y0 < last.1 => last.1 = last.1.max(y1),
+            _ => raw.push((y0, y1)),
         }
     }
-    spans.sort_unstable();
-    let raw = spans.clone();
+    let mut spans = raw.clone();
     for i in 0..spans.len() {
         let lo = if i == 0 { 0 } else { raw[i - 1].1.midpoint(raw[i].0) };
         let hi = if i + 1 == spans.len() { frame_h } else { raw[i].1.midpoint(raw[i + 1].0) };
@@ -216,39 +231,100 @@ fn calibrate_bands(full: &OcrOutput, frame_h: usize) -> Vec<Band> {
     spans
         .into_iter()
         .map(|(y0, y1)| {
-            let lines: Vec<_> = full
-                .lines()
-                .filter(|l| {
-                    l.bbox.as_ref().is_some_and(|b| {
-                        let c = b.y + b.height / 2.0;
-                        c >= y0 as f32 && c < y1 as f32
-                    })
-                })
-                .cloned()
-                .collect();
+            let lines: Vec<_> = full.lines().filter(|l| middle_in(l, y0, y1)).cloned().collect();
             Band { y0, y1, cached: vec![ffai_core::types::OcrBlock { lines, bbox: None }] }
         })
         .collect()
 }
 
-/// 2x2-decimated grayscale plane for the change gate (see `push_frame`).
+/// Whether the middle of `line` is in rows `y0..y1`, which is what makes it a
+/// line of the band there.
+fn middle_in(line: &ffai_core::types::OcrLine, y0: usize, y1: usize) -> bool {
+    line.bbox.as_ref().is_some_and(|b| {
+        let c = b.y + b.height / 2.0;
+        c >= y0 as f32 && c < y1 as f32
+    })
+}
+
+/// The `known` bands brought up to date with the geometry of a sweep, whose
+/// bands are disjoint as theirs are. Every known band is in the result once at
+/// most, and so is its text:
+///
+/// - a swept band over no known one is new;
+/// - a swept band over one known band widens it, and a second one over the same
+///   band does too, so a band seen as two lines stays one;
+/// - a swept band that only reaches into the padding of one known band, and is
+///   a line of its own, also brings that line: the band then has two, and is
+///   not read as a single one;
+/// - a swept band over several leaves them as they are, each with its own text;
+/// - a known band the sweep saw nothing of is gone.
+///
+/// The result is disjoint again: a band is only widened by rows that no other
+/// one has.
+fn merge_sweep(known: Vec<Band>, swept: Vec<Band>) -> Vec<Band> {
+    let mut known: Vec<(Band, bool)> = known.into_iter().map(|band| (band, false)).collect();
+    let mut bands = Vec::with_capacity(swept.len());
+    for mut s in swept {
+        let (y0, y1) = (s.y0, s.y1);
+        let mut over = known.iter_mut().filter(|(k, _)| y0 < k.y1 && y1 > k.y0);
+        match (over.next(), over.next()) {
+            (None, _) => bands.push(s),
+            (Some((k, seen)), None) => {
+                // A swept band around all of the known one is the same place
+                // seen larger, and its text is older than the band's.
+                if y0 > k.y0 || y1 < k.y1 {
+                    for block in &mut s.cached {
+                        block.lines.retain(|l| !middle_in(l, k.y0, k.y1));
+                    }
+                    s.cached.retain(|block| !block.lines.is_empty());
+                    let at = if y0 < k.y0 { 0 } else { k.cached.len() };
+                    k.cached.splice(at..at, s.cached);
+                }
+                k.y0 = k.y0.min(y0);
+                k.y1 = k.y1.max(y1);
+                *seen = true;
+            }
+            (Some((_, first)), Some((_, second))) => {
+                *first = true;
+                *second = true;
+                over.for_each(|(_, seen)| *seen = true);
+            }
+        }
+    }
+    bands.extend(known.into_iter().filter_map(|(band, seen)| seen.then_some(band)));
+    bands.sort_by_key(|band| band.y0);
+    bands
+}
+
+/// 2x2-decimated grayscale plane for the change gate (see `push_frame`). The
+/// first thing done with a frame, so it is what refuses one without pixels or
+/// whose buffer is shorter than its size claims.
 fn decimated_gray(img: &ImageBuffer) -> Result<Vec<f32>> {
+    crate::image::checked_pixels(img)?;
     let (w, h) = (img.width as usize, img.height as usize);
     let bpp = img.format.bytes_per_pixel();
     let (ws, hs) = (w.div_ceil(2), h.div_ceil(2));
+    // Every second row, and in it the first pixel of every pair (an odd width
+    // ends on a pair of one). The format is asked once per frame and a pair's
+    // length once per pair, not both of them for every sample. A row is appended
+    // whole: a buffer cleared first would cost more than the loop saves.
     let mut out = Vec::with_capacity(ws * hs);
-    for y in (0..h).step_by(2) {
-        for x in (0..w).step_by(2) {
-            let i = (y * w + x) * bpp;
-            let v = match img.format {
-                ffai_core::types::PixelFormat::Gray8 => f32::from(img.data[i]),
-                _ => {
-                    0.299 * f32::from(img.data[i])
-                        + 0.587 * f32::from(img.data[i + 1])
-                        + 0.114 * f32::from(img.data[i + 2])
+    let rows = img.data[..w * h * bpp].chunks(2 * w * bpp);
+    match img.format {
+        ffai_core::types::PixelFormat::Gray8 => {
+            for row in rows {
+                out.extend(row[..w].chunks(2).map(|pair| f32::from(pair[0])));
+            }
+        }
+        ffai_core::types::PixelFormat::Rgb8 | ffai_core::types::PixelFormat::Rgba8 => {
+            for row in rows {
+                let whole = row[..w * bpp].chunks_exact(2 * bpp);
+                let rest = whole.remainder();
+                out.extend(whole.map(|p| crate::image::luma(p[0], p[1], p[2])));
+                if let [r, g, b, ..] = rest {
+                    out.push(crate::image::luma(*r, *g, *b));
                 }
-            };
-            out.push(v);
+            }
         }
     }
     Ok(out)
@@ -279,11 +355,13 @@ impl LiveSession {
             opts,
             cfg,
             prev_gray: None,
+            prev_size: (0, 0),
             prev_out: OcrOutput::default(),
             prev_text: String::new(),
             open: None,
             segments: Vec::new(),
             pending_sweep: None,
+            sweep_outdated: false,
             last_sweep: std::time::Instant::now(),
             started: std::time::Instant::now(),
             bands: Vec::new(),
@@ -309,10 +387,39 @@ impl LiveSession {
         // none past pixel_delta).
         let w = img.width as usize;
         let gray = decimated_gray(img)?;
+        // Another size is another picture: neither the pixels to compare with
+        // nor the bands carry over, and the frame is read in full. The length
+        // of the plane does not tell: 1280x720 and 720x1280 have the same.
+        if self.prev_size != (img.width, img.height) {
+            self.prev_size = (img.width, img.height);
+            self.prev_gray = None;
+            self.bands.clear();
+            self.sweep_outdated = true;
+        }
+
+        // Harvest a finished background sweep: refresh band geometry.
+        // Before the diff, which counts the changed pixels per band: the counts
+        // must be about the bands that are read below.
+        if self.pending_sweep.as_ref().is_some_and(std::thread::JoinHandle::is_finished)
+            && let Some(handle) = self.pending_sweep.take()
+                && let Ok(Ok(full)) = handle.join()
+                && !self.sweep_outdated {
+                    // GEOMETRY ONLY. The sweep ran on an older frame, so its
+                    // TEXT is stale by construction — caching it clobbered
+                    // fresh dirty-band re-reads and resurrected old text
+                    // (measured: CER 8.74% vs 1.85%, a swallowed segment).
+                    // Overlapping bands keep their current (fresher)
+                    // caches; only genuinely new bands take the sweep's
+                    // lines, and they'll re-read on their first dirty frame.
+                    let swept = calibrate_bands(&full, img.height as usize);
+                    self.bands = merge_sweep(std::mem::take(&mut self.bands), swept);
+                    self.stats.sweeps_landed += 1;
+                }
+
         let ws = w.div_ceil(2);
         let (mut global_changed, mut outside_changed) = (0usize, 0usize);
         let mut band_changed = vec![0usize; self.bands.len()];
-        if let Some(prev) = self.prev_gray.as_ref().filter(|p| p.len() == gray.len()) {
+        if let Some(prev) = &self.prev_gray {
             let delta = self.cfg.pixel_delta;
             for (i, (a, b)) in prev.iter().zip(&gray).enumerate() {
                 if (a - b).abs() > delta {
@@ -325,40 +432,13 @@ impl LiveSession {
                 }
             }
         } else {
-            global_changed = usize::MAX; // first frame: always process
+            global_changed = usize::MAX; // first frame of its size: always process
         }
         let frac = f64::from(self.cfg.change_fraction);
         if (global_changed as f64) < gray.len() as f64 * frac {
             self.stats.gated += 1;
             return Ok(&self.prev_out);
         }
-
-        // Harvest a finished background sweep: refresh band geometry.
-        if self.pending_sweep.as_ref().is_some_and(std::thread::JoinHandle::is_finished)
-            && let Some(handle) = self.pending_sweep.take()
-                && let Ok(Ok(full)) = handle.join() {
-                    // GEOMETRY ONLY. The sweep ran on an older frame, so its
-                    // TEXT is stale by construction — caching it clobbered
-                    // fresh dirty-band re-reads and resurrected old text
-                    // (measured: CER 8.74% vs 1.85%, a swallowed segment).
-                    // Overlapping bands inherit their current (fresher)
-                    // caches; only genuinely new bands take the sweep's
-                    // lines, and they'll re-read on their first dirty frame.
-                    let mut new_bands = calibrate_bands(&full, img.height as usize);
-                    for nb in &mut new_bands {
-                        if let Some(ob) = self
-                            .bands
-                            .iter()
-                            .find(|ob| nb.y0 < ob.y1 && nb.y1 > ob.y0)
-                        {
-                            nb.cached = ob.cached.clone();
-                            nb.y0 = nb.y0.min(ob.y0);
-                            nb.y1 = nb.y1.max(ob.y1);
-                        }
-                    }
-                    self.bands = new_bands;
-                    self.stats.sweeps_landed += 1;
-                }
 
         let bands_ready = self.cfg.auto_roi
             && !self.bands.is_empty()
@@ -379,6 +459,7 @@ impl LiveSession {
             && ((self.stats.ocr_calls + 1) % self.cfg.full_sweep_every.max(1) == 0 || sweep_stale)
         {
             self.last_sweep = std::time::Instant::now();
+            self.sweep_outdated = false;
             let engine = self.engine.clone();
             let opts = self.opts.clone();
             let frame = img.clone();
@@ -442,6 +523,9 @@ impl LiveSession {
         } else {
             let full = self.engine.recognize(img, &self.opts)?;
             self.bands = calibrate_bands(&full, img.height as usize);
+            // These bands are newer than what a sweep in flight will find, which
+            // would take away the band of the element that asked for this read.
+            self.sweep_outdated = true;
             full
         };
         if use_bands {
@@ -529,6 +613,56 @@ mod tests {
     use ffai_core::engine::{EngineInfo, EngineStatus, Task};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// A frame whose buffer is too short is an error, a frame without pixels as
+    /// well, and the session goes on with the next one.
+    #[test]
+    fn a_short_frame_is_an_error() {
+        let mut frame = ImageBuffer {
+            width: 8,
+            height: 6,
+            format: ffai_core::types::PixelFormat::Rgb8,
+            data: vec![7; 8 * 6 * 3],
+        };
+        let engine = std::sync::Arc::new(CountingEngine(AtomicUsize::new(0)));
+        let mut session = LiveSession::new(engine, OcrOptions::default(), LiveConfig::default());
+        frame.data.truncate(100);
+        assert!(session.push_frame(&frame, 0.0).is_err());
+        let empty = ImageBuffer { width: 0, height: 0, format: frame.format, data: vec![] };
+        assert!(session.push_frame(&empty, 0.0).is_err());
+        frame.data.resize(8 * 6 * 3, 7);
+        assert!(session.push_frame(&frame, 0.1).is_ok());
+    }
+
+    /// The change gate's plane, against the sample-by-sample index it replaced:
+    /// every format, odd and even sizes down to one pixel.
+    #[test]
+    fn decimated_gray_matches_the_indexed_loop() {
+        use ffai_core::types::PixelFormat;
+        for (w, h) in [(1usize, 1usize), (2, 1), (1, 4), (7, 5), (8, 6), (33, 3)] {
+            for format in [PixelFormat::Gray8, PixelFormat::Rgb8, PixelFormat::Rgba8] {
+                let bpp = format.bytes_per_pixel();
+                let data: Vec<u8> = (0..w * h * bpp).map(|i| (i * 131 + i / 7) as u8).collect();
+                let img = ImageBuffer { width: w as u32, height: h as u32, format, data };
+                let mut want = Vec::new();
+                for y in (0..h).step_by(2) {
+                    for x in (0..w).step_by(2) {
+                        let i = (y * w + x) * bpp;
+                        want.push(if bpp == 1 {
+                            f32::from(img.data[i])
+                        } else {
+                            0.299 * f32::from(img.data[i])
+                                + 0.587 * f32::from(img.data[i + 1])
+                                + 0.114 * f32::from(img.data[i + 2])
+                        });
+                    }
+                }
+                let got = decimated_gray(&img).unwrap();
+                assert_eq!(got.len(), want.len(), "{w}x{h} {format:?}");
+                assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "{w}x{h} {format:?}");
+            }
+        }
+    }
+
     /// Counts real calls; answers with a text derived from the frame's first
     /// pixel so tests can force "same pixels" vs "changed pixels".
     struct CountingEngine(AtomicUsize);
@@ -548,12 +682,226 @@ mod tests {
         }
     }
 
+    /// What an engine answers: one block of lines, each `(y, height, text)`.
+    fn page_of(lines: &[(f32, f32, &str)]) -> OcrOutput {
+        let lines = lines
+            .iter()
+            .map(|&(y, height, text)| ffai_core::types::OcrLine {
+                text: text.into(),
+                bbox: Some(ffai_core::types::BoundingBox { x: 0.0, y, width: 8.0, height }),
+                ..Default::default()
+            })
+            .collect();
+        OcrOutput {
+            blocks: vec![ffai_core::types::OcrBlock { lines, bbox: None }],
+            skew_degrees: None,
+            turns: 0,
+        }
+    }
+
+    /// Bands are disjoint, in order and never inside out, also for a tall line
+    /// beside short ones that comes last and for a line below the frame.
+    #[test]
+    fn bands_are_disjoint_for_any_lines() {
+        let rows = |lines: &[(f32, f32, &str)], h| {
+            calibrate_bands(&page_of(lines), h).iter().map(|b| (b.y0, b.y1)).collect::<Vec<_>>()
+        };
+        // Apart: padded by 8 rows, the second one only to the middle of the gap.
+        assert_eq!(rows(&[(30.0, 10.0, "b"), (0.0, 20.0, "a")], 64), [(0, 25), (25, 48)]);
+        // The tall one takes both others in; its pad is a third of its 70 rows.
+        assert_eq!(rows(&[(0.0, 10.0, "a"), (20.0, 10.0, "b"), (5.0, 65.0, "c")], 128), [(0, 93)]);
+        assert_eq!(rows(&[(50.0, 14.0, "a"), (70.0, 10.0, "off")], 64), [(42, 64), (64, 64)]);
+    }
+
     fn frame(v: u8) -> ImageBuffer {
         ImageBuffer {
             width: 8,
             height: 8,
             format: ffai_core::types::PixelFormat::Gray8,
             data: vec![v; 64],
+        }
+    }
+
+    /// One full frame and what is read in it: its size and its lines.
+    type Page = ((u32, u32), &'static [(f32, f32, &'static str)]);
+
+    /// Reads the full frames it is given a script for, in that order, and takes
+    /// everything else for the crop of a band: one line that says the crop's
+    /// largest pixel, so that a test sees which pixels a band was last read from.
+    struct ScriptedEngine(std::sync::Mutex<std::collections::VecDeque<Page>>);
+
+    impl OcrEngine for ScriptedEngine {
+        fn info(&self) -> EngineInfo {
+            EngineInfo {
+                name: "scripted".into(),
+                task: Task::Ocr,
+                status: EngineStatus::Experimental,
+                description: String::new(),
+            }
+        }
+        fn recognize(&self, img: &ImageBuffer, _o: &OcrOptions) -> Result<OcrOutput> {
+            let mut script = self.0.lock().unwrap();
+            if script.front().is_some_and(|page| page.0 == (img.width, img.height)) {
+                return Ok(page_of(script.pop_front().unwrap().1));
+            }
+            let read = img.data.iter().max().unwrap().to_string();
+            Ok(page_of(&[(0.0, img.height as f32, read.as_str())]))
+        }
+    }
+
+    /// An auto-ROI session that uses its bands from the second frame on and
+    /// sweeps on every `full_sweep_every`th read.
+    fn scripted(script: &[Page], full_sweep_every: usize) -> LiveSession {
+        let engine = ScriptedEngine(std::sync::Mutex::new(script.iter().copied().collect()));
+        let cfg = LiveConfig {
+            auto_roi: true,
+            calib_calls: 1,
+            full_sweep_every,
+            sweep_max_age_secs: f64::INFINITY,
+            ..LiveConfig::default()
+        };
+        LiveSession::new(std::sync::Arc::new(engine), OcrOptions::default(), cfg)
+    }
+
+    /// A black `width x height` frame with `rows` at `v`.
+    fn striped((width, height): (u32, u32), rows: std::ops::Range<usize>, v: u8) -> ImageBuffer {
+        let w = width as usize;
+        let mut data = vec![0; w * height as usize];
+        data[rows.start * w..rows.end * w].fill(v);
+        ImageBuffer { width, height, format: ffai_core::types::PixelFormat::Gray8, data }
+    }
+
+    fn wait_for_sweep(s: &LiveSession) {
+        while !s.pending_sweep.as_ref().expect("a sweep in flight").is_finished() {
+            std::thread::yield_now();
+        }
+    }
+
+    /// Nothing of the old size answers for a frame of a new one: not the bands'
+    /// cached text, and not the pixels, though the two decimated planes of the
+    /// second case are the same 1024 values.
+    #[test]
+    fn a_frame_of_another_size_is_read_afresh() {
+        for (size, rows, v) in [((32, 32), 0..16, 200), ((128, 32), 0..8, 100)] {
+            let mut s = scripted(&[((64, 64), &[(0.0, 16.0, "old")]), (size, &[(0.0, 16.0, "new")])], 100);
+            assert_eq!(s.push_frame(&striped((64, 64), 0..16, 100), 0.0).unwrap().text(), "old");
+            assert_eq!(s.push_frame(&striped(size, rows, v), 1.0).unwrap().text(), "new", "{size:?}");
+        }
+    }
+
+    /// A sweep that read a frame of the old size says nothing about the new one.
+    #[test]
+    fn a_sweep_of_another_size_is_dropped() {
+        let mut s = scripted(
+            &[
+                ((64, 64), &[(0.0, 16.0, "old")]),
+                ((64, 64), &[(0.0, 16.0, "swept")]),
+                ((32, 32), &[(0.0, 16.0, "new")]),
+            ],
+            2,
+        );
+        s.push_frame(&striped((64, 64), 0..16, 0), 0.0).unwrap();
+        assert_eq!(s.push_frame(&striped((64, 64), 0..16, 100), 1.0).unwrap().text(), "100");
+        wait_for_sweep(&s);
+        assert_eq!(s.push_frame(&striped((32, 32), 0..16, 100), 2.0).unwrap().text(), "new");
+        assert_eq!(s.stats.sweeps_landed, 0);
+    }
+
+    /// A sweep that began before a new element forced a full read does not know
+    /// the element, and must not take its band away when it lands afterwards.
+    #[test]
+    fn a_sweep_older_than_a_full_read_is_dropped() {
+        const SIZE: (u32, u32) = (64, 64);
+        let mut s = scripted(
+            &[
+                (SIZE, &[(0.0, 16.0, "a")]),
+                (SIZE, &[(0.0, 16.0, "a")]),
+                (SIZE, &[(0.0, 16.0, "a"), (40.0, 16.0, "b")]),
+            ],
+            2,
+        );
+        s.push_frame(&striped(SIZE, 0..16, 0), 0.0).unwrap();
+        s.push_frame(&striped(SIZE, 0..16, 100), 1.0).unwrap();
+        wait_for_sweep(&s);
+        // Out of sight for one frame: a sweep that is not finished yet.
+        let sweep = s.pending_sweep.take();
+        let with_b = |v| {
+            let mut frame = striped(SIZE, 0..16, v);
+            frame.data[40 * 64..56 * 64].fill(100);
+            frame
+        };
+        assert_eq!(s.push_frame(&with_b(100), 2.0).unwrap().text(), "a\nb");
+        s.pending_sweep = sweep;
+        assert_eq!(s.push_frame(&with_b(200), 3.0).unwrap().text(), "200\n\nb");
+        assert_eq!(s.stats.sweeps_landed, 0);
+    }
+
+    /// The frame on which a sweep lands is counted against the bands the sweep
+    /// leaves, whether it found one more or one fewer than there were.
+    #[test]
+    fn a_landing_sweep_does_not_shift_the_changed_bands() {
+        const SIZE: (u32, u32) = (64, 64);
+        let run = |first, swept, rows: std::ops::Range<usize>| {
+            let mut s = scripted(&[(SIZE, first), (SIZE, swept)], 2);
+            s.push_frame(&striped(SIZE, rows.clone(), 0), 0.0).unwrap();
+            s.push_frame(&striped(SIZE, rows.clone(), 100), 1.0).unwrap();
+            wait_for_sweep(&s);
+            let text = s.push_frame(&striped(SIZE, rows, 200), 2.0).unwrap().text();
+            assert_eq!(s.stats.sweeps_landed, 1);
+            text
+        };
+        assert_eq!(run(&[(0.0, 16.0, "a")], &[(0.0, 16.0, "a"), (40.0, 16.0, "b")], 0..16), "200\n\nb");
+        assert_eq!(
+            run(
+                &[(0.0, 8.0, "a"), (24.0, 8.0, "b"), (48.0, 8.0, "c")],
+                &[(24.0, 8.0, "b"), (48.0, 8.0, "c")],
+                48..56,
+            ),
+            "b\n\n200"
+        );
+    }
+
+    /// A sweep that sees the lines grouped in another way, or a row higher or
+    /// lower, neither doubles the text of a band nor loses it.
+    #[test]
+    fn a_regrouping_sweep_keeps_every_text_once() {
+        const SIZE: (u32, u32) = (64, 64);
+        let cases: [(Page, Page, &str); 3] = [
+            // One band is seen as two lines.
+            ((SIZE, &[(0.0, 40.0, "ab")]), (SIZE, &[(0.0, 16.0, "a"), (24.0, 16.0, "b")]), "200"),
+            // Two bands are seen as one line.
+            ((SIZE, &[(0.0, 8.0, "a"), (24.0, 8.0, "b")]), (SIZE, &[(0.0, 32.0, "ab")]), "200\n\nb"),
+            // The second of two touching bands is seen to reach into the first.
+            (
+                (SIZE, &[(0.0, 8.0, "a"), (24.0, 8.0, "b")]),
+                (SIZE, &[(0.0, 8.0, "a"), (22.0, 10.0, "b")]),
+                "200\n\nb",
+            ),
+        ];
+        for (first, swept, want) in cases {
+            let mut s = scripted(&[first, swept], 2);
+            s.push_frame(&striped(SIZE, 0..8, 0), 0.0).unwrap();
+            s.push_frame(&striped(SIZE, 0..8, 100), 1.0).unwrap();
+            wait_for_sweep(&s);
+            assert_eq!(s.push_frame(&striped(SIZE, 0..8, 200), 2.0).unwrap().text(), want);
+            assert_eq!(s.stats.sweeps_landed, 1);
+            assert!(s.bands.is_sorted_by(|a, b| a.y1 <= b.y0), "disjoint and in order");
+        }
+    }
+
+    /// Lines closer than their padding: the one the first read missed reaches
+    /// into the band of the other. The band takes it in with its text, so it
+    /// counts two lines and is not read as a single one.
+    #[test]
+    fn a_line_found_beside_a_band_joins_it_with_its_text() {
+        let bands = |lines: &[(f32, f32, &str)]| calibrate_bands(&page_of(lines), 128);
+        let (a, c) = ((0.0, 20.0, "a"), (30.0, 20.0, "c"));
+        // Alone they are rows 0..28 and 22..58, together 0..25 and 25..58.
+        for known in [a, c] {
+            let merged = merge_sweep(bands(&[known]), bands(&[a, c]));
+            assert_eq!(merged.iter().map(|b| (b.y0, b.y1)).collect::<Vec<_>>(), [(0, 58)]);
+            let lines = merged[0].cached.iter().flat_map(|b| &b.lines);
+            assert_eq!(lines.map(|l| l.text.as_str()).collect::<Vec<_>>(), ["a", "c"]);
         }
     }
 

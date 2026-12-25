@@ -10,12 +10,12 @@
 //! printed reading mixed-case text as ALL CAPS (SROIE-trained) — a lineage
 //! that can't approach a case-scoring CER gate. The g2 charset below is the
 //! reason this model won: 96 characters covering digits, punctuation, and
-//! BOTH cases. Oracle: `tests/crnn_oracle.rs` reproduces the reference's CTC
-//! ids exactly on the pinned fixture tensor.
+//! BOTH cases. Oracle: `tests/oracles.rs` (`crnn_ids_match_…`) reproduces the
+//! reference's CTC ids exactly on the pinned fixture tensor.
 
-use candle_core::{Result, Tensor};
-use candle_nn::rnn::{lstm, Direction, LSTMConfig, LSTM, RNN};
-use candle_nn::{batch_norm, conv2d, linear, BatchNorm, Conv2d, Conv2dConfig, Linear, Module, ModuleT, VarBuilder};
+use candle_core::backend::BackendStorage;
+use candle_core::{CpuStorage, Layout, Result, Storage, Tensor};
+use candle_nn::{batch_norm, conv2d, linear, BatchNorm, Conv2d, Conv2dConfig, Linear, ModuleT, VarBuilder};
 
 /// Index i in CTC output = charset[i-1]; index 0 is the CTC blank.
 ///
@@ -24,9 +24,95 @@ use candle_nn::{batch_norm, conv2d, linear, BatchNorm, Conv2d, Conv2dConfig, Lin
 /// 6 614 CJK characters — see [`charset_for`] and §8.143.
 pub const CHARSET: &str = "0123456789!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~ €ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
+/// One direction of an LSTM layer over one sequence, stepped on slices.
+///
+/// Candle's `LSTM::step` makes some 25 tensors a step (transposes, two
+/// broadcast adds, four chunks, eleven element-wise ops), and with 256 hidden
+/// units the tensors cost a visible part of the arithmetic. The two products
+/// still go to candle's `matmul` with the operands and strides its step hands
+/// it, and the gates are the same scalar functions combined in the same
+/// order, so every state is candle's to the bit
+/// (`tests::lstm_matches_candle`).
+struct Direction {
+    /// `(input, 4 * hidden)`: the transposed view the product takes.
+    w_ih: Tensor,
+    /// `(hidden, 4 * hidden)`, likewise.
+    w_hh: Tensor,
+    b_ih: Vec<f32>,
+    b_hh: Vec<f32>,
+    hidden: usize,
+}
+
+impl Direction {
+    fn new(vb: &VarBuilder, suffix: &str, input: usize, hidden: usize) -> Result<Self> {
+        let gates = 4 * hidden;
+        let bias = |name: &str| vb.get(gates, &format!("{name}_l0{suffix}"))?.to_vec1::<f32>();
+        Ok(Self {
+            w_ih: vb.get((gates, input), &format!("weight_ih_l0{suffix}"))?.t()?,
+            w_hh: vb.get((gates, hidden), &format!("weight_hh_l0{suffix}"))?.t()?,
+            b_ih: bias("bias_ih")?,
+            b_hh: bias("bias_hh")?,
+            hidden,
+        })
+    }
+
+    /// Runs over the timesteps of `x`, `(1, steps, input)` and contiguous, in
+    /// the order given, and hands each one's hidden state to `emit`.
+    fn run(
+        &self,
+        x: &Tensor,
+        order: impl Iterator<Item = usize>,
+        mut emit: impl FnMut(usize, &[f32]),
+    ) -> Result<()> {
+        let (_, steps, input) = x.dims3()?;
+        let (hidden, gates) = (self.hidden, 4 * self.hidden);
+        let (xs, xl) = x.storage_and_layout();
+        let (ih, ih_l) = self.w_ih.storage_and_layout();
+        let (hh, hh_l) = self.w_hh.storage_and_layout();
+        let (Storage::Cpu(xs), Storage::Cpu(ih), Storage::Cpu(hh)) = (&*xs, &*ih, &*hh) else {
+            candle_core::bail!("the CRNN runs on the CPU")
+        };
+        let state_l = Layout::contiguous((1, hidden));
+        let mut state = CpuStorage::F32(vec![0f32; hidden]);
+        let mut cell = vec![0f32; hidden];
+        let mut sum = vec![0f32; gates];
+        let sigmoid = |v: f32| ((-v).exp() + 1.0).recip();
+        for t in order {
+            let step_l =
+                Layout::new((1, input).into(), vec![steps * input, 1], xl.start_offset() + t * input);
+            let from_x = xs.matmul(ih, (1, 1, gates, input), &step_l, ih_l)?;
+            let from_h = state.matmul(hh, (1, 1, gates, hidden), &state_l, hh_l)?;
+            let (from_x, from_h) = (from_x.as_slice::<f32>()?, from_h.as_slice::<f32>()?);
+            for (((s, x), h), (bi, bh)) in
+                sum.iter_mut().zip(from_x).zip(from_h).zip(self.b_ih.iter().zip(&self.b_hh))
+            {
+                *s = (x + bi) + (h + bh);
+            }
+            let (input_gate, rest) = sum.split_at(hidden);
+            let (forget_gate, rest) = rest.split_at(hidden);
+            let (candidate, output_gate) = rest.split_at(hidden);
+            let CpuStorage::F32(state) = &mut state else {
+                candle_core::bail!("the CRNN's state is f32")
+            };
+            for ((((h, c), i), f), (g, o)) in state
+                .iter_mut()
+                .zip(&mut cell)
+                .zip(input_gate)
+                .zip(forget_gate)
+                .zip(candidate.iter().zip(output_gate))
+            {
+                *c = sigmoid(*f) * *c + sigmoid(*i) * g.tanh();
+                *h = sigmoid(*o) * c.tanh();
+            }
+            emit(t, state);
+        }
+        Ok(())
+    }
+}
+
 struct BiLstm {
-    fwd: LSTM,
-    bwd: LSTM,
+    fwd: Direction,
+    bwd: Direction,
     linear: Linear,
 }
 
@@ -34,33 +120,32 @@ impl BiLstm {
     fn new(vb: &VarBuilder, name: &str, input: usize, hidden: usize, out: usize) -> Result<Self> {
         let vb = vb.pp(name);
         Ok(Self {
-            fwd: lstm(input, hidden, LSTMConfig::default(), vb.pp("rnn"))?,
-            bwd: lstm(
-                input,
-                hidden,
-                LSTMConfig { direction: Direction::Backward, ..Default::default() },
-                vb.pp("rnn"),
-            )?,
+            fwd: Direction::new(&vb.pp("rnn"), "", input, hidden)?,
+            bwd: Direction::new(&vb.pp("rnn"), "_reverse", input, hidden)?,
             linear: linear(hidden * 2, out, vb.pp("linear"))?,
         })
     }
 
+    /// Both directions' hidden states: (1, T, input) -> (1, T, 2 * hidden).
+    fn states(&self, x: &Tensor) -> Result<Tensor> {
+        let x = x.contiguous()?;
+        let (lines, t, _) = x.dims3()?;
+        if lines != 1 {
+            candle_core::bail!("the CRNN reads one line at a time, not a batch of {lines}");
+        }
+        let hidden = self.fwd.hidden;
+        let mut out = vec![0f32; t * 2 * hidden];
+        self.fwd.run(&x, 0..t, |t, h| out[2 * t * hidden..][..hidden].copy_from_slice(h))?;
+        // Backward: the last timestep first, each state back at its own step.
+        self.bwd.run(&x, (0..t).rev(), |t, h| {
+            out[(2 * t + 1) * hidden..][..hidden].copy_from_slice(h);
+        })?;
+        Tensor::from_vec(out, (1, t, 2 * hidden), x.device())
+    }
+
     /// (1, T, input) -> (1, T, out)
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let t = x.dim(1)?;
-        let fwd_states = self.fwd.seq(x)?;
-        let fwd: Vec<Tensor> = fwd_states.iter().map(|s| s.h().clone()).collect();
-        let fwd = Tensor::stack(&fwd, 1)?;
-
-        // Backward direction: reverse time, run, reverse back.
-        let rev_idx: Vec<u32> = (0..t as u32).rev().collect();
-        let idx = Tensor::from_vec(rev_idx, t, x.device())?;
-        let xrev = x.index_select(&idx, 1)?;
-        let bwd_states = self.bwd.seq(&xrev)?;
-        let bwd: Vec<Tensor> = bwd_states.iter().map(|s| s.h().clone()).collect();
-        let bwd = Tensor::stack(&bwd, 1)?.index_select(&idx, 1)?;
-
-        Tensor::cat(&[&fwd, &bwd], 2)?.apply(&self.linear)
+        self.states(x)?.apply(&self.linear)
     }
 }
 
@@ -217,33 +302,31 @@ impl Crnn {
 
     /// (1, 1, 64, W) normalized crop -> per-timestep logits (T, `num_class`).
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let t0 = crate::profile::Clock::start();
-        let x = crate::conv3x3::apply(x, &self.convs[0])?.relu()?.max_pool2d_with_stride(2, 2)?;
-        let x = crate::conv3x3::apply(&x, &self.convs[1])?.relu()?.max_pool2d_with_stride(2, 2)?;
+        // Three stages on the profile's `rec_*` rows; the clock runs only when
+        // somebody reads it.
+        let x = crate::profile::timed(|p| &p.rec_cnn, || self.backbone(x))?;
+        let x = crate::profile::timed(|p| &p.rec_rnn, || {
+            self.rnn1.forward(&self.rnn0.forward(&x)?)
+        })?;
+        crate::profile::timed(|p| &p.rec_head, || x.apply(&self.prediction)?.squeeze(0))
+    }
+
+    /// The seven convolutions and the mean over the height: (1, 1, 64, W) to
+    /// (1, timesteps, 256).
+    fn backbone(&self, x: &Tensor) -> Result<Tensor> {
+        use crate::pool::max_pool;
+        let x = max_pool(&crate::conv3x3::apply(x, &self.convs[0])?.relu()?, (2, 2), (2, 2))?;
+        let x = max_pool(&crate::conv3x3::apply(&x, &self.convs[1])?.relu()?, (2, 2), (2, 2))?;
         let x = crate::conv3x3::apply(&x, &self.convs[2])?.relu()?;
-        let x = crate::conv3x3::apply(&x, &self.convs[3])?.relu()?.max_pool2d_with_stride((2, 1), (2, 1))?;
+        let x = max_pool(&crate::conv3x3::apply(&x, &self.convs[3])?.relu()?, (2, 1), (2, 1))?;
         let x = self.bns[0].forward_t(&crate::conv3x3::apply(&x, &self.convs[4])?, false)?.relu()?;
-        let x = self
-            .bns[1]
-            .forward_t(&crate::conv3x3::apply(&x, &self.convs[5])?, false)?
-            .relu()?
-            .max_pool2d_with_stride((2, 1), (2, 1))?;
-        let x = self.convs[6].forward(&x)?.relu()?; // (1, 256, H', W')
+        let x = self.bns[1].forward_t(&crate::conv3x3::apply(&x, &self.convs[5])?, false)?.relu()?;
+        let x = max_pool(&x, (2, 1), (2, 1))?;
+        let x = crate::columns::apply(&x, &self.convs[6])?.relu()?; // (1, 256, H', W')
 
         // AdaptiveAvgPool2d((None, 1)) after permute(0,3,1,2) == mean over
         // the height axis, sequence along width: (1, C, H, W) -> (1, W, C).
-        let x = x.mean(2)?.transpose(1, 2)?.contiguous()?;
-        crate::profile::profile().rec_cnn.add(t0.nanos());
-
-        let t1 = crate::profile::Clock::start();
-        let x = self.rnn0.forward(&x)?;
-        let x = self.rnn1.forward(&x)?;
-        crate::profile::profile().rec_rnn.add(t1.nanos());
-
-        let t2 = crate::profile::Clock::start();
-        let out = x.apply(&self.prediction)?.squeeze(0);
-        crate::profile::profile().rec_head.add(t2.nanos());
-        out
+        crate::mean::mean_height(&x)?.squeeze(2)?.transpose(1, 2)?.contiguous()
     }
 }
 
@@ -258,24 +341,24 @@ pub fn ctc_greedy(logits: &Tensor) -> Result<(String, Option<f32>)> {
 pub fn ctc_greedy_with(logits: &Tensor, charset: &[char]) -> Result<(String, Option<f32>)> {
     let probs = candle_nn::ops::softmax(logits, 1)?;
     let (t, _) = logits.dims2()?;
-    let ids = probs.argmax(1)?.to_vec1::<u32>()?;
     // The kept confidence is the probability OF THE ARGMAX, which is the row
-    // maximum — so take `max(1)`, a T-vector, instead of materialising the whole
-    // (T, n_class) matrix as a `Vec<Vec<f32>>` to read one number per row.
+    // maximum — so take both from the row where it lies, instead of
+    // materialising the whole (T, n_class) matrix as a `Vec<Vec<f32>>` to read
+    // one number per row.
     //
     // With English's 97 classes that was merely wasteful. With `zh_sim_g2`'s
     // 6 719 it is 69x worse and it showed: peak working set went 2 119 -> 2 854
     // MB (+35 %) and two pages of a 236-page run died with an access violation
     // and a stack-buffer overrun. Fixing it here helps BOTH models (§8.144).
-    let maxp = probs.max(1)?.to_vec1::<f32>()?;
+    let (ids, maxp) = crate::best::per_row(&probs)?;
 
     let mut out = String::new();
     let mut confs = Vec::new();
-    let mut prev = 0u32;
+    let mut prev = 0usize;
     for step in 0..t {
         let id = ids[step];
         if id != 0 && id != prev {
-            out.push(charset[id as usize - 1]);
+            out.push(charset[id - 1]);
             confs.push(maxp[step]);
         }
         prev = id;
@@ -351,6 +434,63 @@ pub fn ctc_greedy_masked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The slice loop against candle's own LSTM, both directions, to the bit.
+    #[test]
+    fn lstm_matches_candle() {
+        use candle_core::{DType, Device};
+        use candle_nn::rnn::{lstm, Direction, LSTMConfig, RNN};
+        let d = Device::Cpu;
+        for (input, hidden, t) in [(256usize, 256usize, 7usize), (13, 5, 1), (32, 24, 4)] {
+            let mut weights = std::collections::HashMap::new();
+            for side in ["", "_reverse"] {
+                for (name, cols) in [("weight_ih", input), ("weight_hh", hidden)] {
+                    let w = Tensor::randn(0f32, 0.3, (4 * hidden, cols), &d).unwrap();
+                    weights.insert(format!("0.rnn.{name}_l0{side}"), w);
+                }
+                for name in ["bias_ih", "bias_hh"] {
+                    let b = Tensor::randn(0f32, 0.3, 4 * hidden, &d).unwrap();
+                    weights.insert(format!("0.rnn.{name}_l0{side}"), b);
+                }
+            }
+            weights.insert("0.linear.weight".into(), Tensor::zeros((3, 2 * hidden), DType::F32, &d).unwrap());
+            weights.insert("0.linear.bias".into(), Tensor::zeros(3, DType::F32, &d).unwrap());
+            let vb = VarBuilder::from_tensors(weights, DType::F32, &d);
+            let x = Tensor::randn(0f32, 1.0, (1, t, input), &d).unwrap();
+
+            let run = |x: &Tensor, direction| {
+                let config = LSTMConfig { direction, ..Default::default() };
+                let net = lstm(input, hidden, config, vb.pp("0.rnn")).unwrap();
+                net.states_to_tensor(&net.seq(x).unwrap()).unwrap()
+            };
+            let rev = Tensor::from_vec((0..t as u32).rev().collect::<Vec<_>>(), t, &d).unwrap();
+            let fwd = run(&x, Direction::Forward);
+            let bwd = run(&x.index_select(&rev, 1).unwrap(), Direction::Backward);
+            let want = Tensor::cat(&[fwd, bwd.index_select(&rev, 1).unwrap()], 2).unwrap();
+
+            let got = BiLstm::new(&vb, "0", input, hidden, 3).unwrap().states(&x).unwrap();
+            assert_eq!(got.dims(), want.dims());
+            let bits = |t: &Tensor| {
+                let v = t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                v.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            };
+            assert!(bits(&got) == bits(&want), "input {input}, hidden {hidden}, {t} steps");
+        }
+    }
+
+    /// The LSTM walks one line. A batch is refused, not cut to its first item.
+    #[test]
+    fn a_batch_of_lines_is_an_error() {
+        let d = candle_core::Device::Cpu;
+        let net = Crnn::new(VarBuilder::zeros(candle_core::DType::F32, &d)).unwrap();
+        let read = |lines: usize| {
+            let x = Tensor::zeros((lines, 1, 64, 32), candle_core::DType::F32, &d).unwrap();
+            net.forward(&x)
+        };
+        assert_eq!(read(1).unwrap().dims(), [7, 97]);
+        let e = read(2).unwrap_err().to_string();
+        assert!(e.contains("batch of 2"), "{e}");
+    }
 
     /// Logits for a toy 3-char charset "abc": steps favour a, a, blank, c, b.
     fn toy_logits() -> Tensor {

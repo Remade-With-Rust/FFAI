@@ -37,8 +37,9 @@
 //! must never be used. The fused file simply omits them, which is why
 //! [`RepConv`] can decide by presence instead of by rule.
 //!
-//! Oracle: `tests/mobiledet_oracle.rs` checks the probability map against
-//! paddle's exported program on a pinned page.
+//! Oracle: `tests/oracles.rs` (`mobiledet_probability_map_matches_paddle`)
+//! checks the probability map against paddle's exported program on a pinned
+//! page.
 
 use candle_core::{Result, Tensor, D};
 use candle_nn::{
@@ -191,28 +192,118 @@ fn conv_fast(conv: &Conv2d, x: &Tensor) -> Result<Tensor> {
 /// `kh x kw` block. That is one matmul, `(oc*kh*kw, ic) x (ic, h*w)`, and an
 /// interleave, where candle's conv-transpose walks every tap with a dot
 /// product per output pixel.
-fn conv_transpose_fast(conv: &ConvTranspose2d, x: &Tensor) -> Result<Tensor> {
-    let cfg = conv.config();
-    let w = conv.weight();
-    let (ic, oc, kh, kw) = w.dims4()?;
-    let tiles = cfg.padding == 0
-        && cfg.output_padding == 0
-        && cfg.dilation == 1
-        && kh == cfg.stride
-        && kw == cfg.stride;
-    if !fast() || !tiles {
-        return conv.forward(x);
+struct TiledTranspose {
+    conv: ConvTranspose2d,
+    /// The weight as the matmul's `(oc*kh*kw, ic)` left side, laid out once at
+    /// load; `None` when the layer does not tile and candle runs it.
+    matrix: Option<Tensor>,
+}
+
+impl TiledTranspose {
+    fn new(conv: ConvTranspose2d) -> Result<Self> {
+        let cfg = conv.config();
+        let w = conv.weight();
+        let (ic, oc, kh, kw) = w.dims4()?;
+        let tiles = cfg.padding == 0
+            && cfg.output_padding == 0
+            && cfg.dilation == 1
+            && kh == cfg.stride
+            && kw == cfg.stride;
+        let matrix = if tiles {
+            Some(w.permute((1, 2, 3, 0))?.reshape((oc * kh * kw, ic))?)
+        } else {
+            None
+        };
+        Ok(Self { conv, matrix })
     }
-    let (n, _, h, wd) = x.dims4()?;
-    let wt = w.permute((1, 2, 3, 0))?.reshape((oc * kh * kw, ic))?;
-    let y = wt.broadcast_matmul(&x.reshape((n, ic, h * wd))?)?; // (n, oc*kh*kw, h*w)
-    let y = y
-        .reshape((n, oc, kh, kw, h, wd))?
-        .permute((0, 1, 4, 2, 5, 3))? // (n, oc, h, kh, w, kw)
-        .reshape((n, oc, h * kh, wd * kw))?;
-    match conv.bias() {
-        Some(b) => y.broadcast_add(&b.reshape((1, oc, 1, 1))?),
-        None => Ok(y),
+
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let Some(matrix) = self.matrix.as_ref().filter(|_| fast()) else {
+            return self.conv.forward(x);
+        };
+        let (ic, oc, kh, kw) = self.conv.weight().dims4()?;
+        let (n, _, h, wd) = x.dims4()?;
+        let y = matrix.broadcast_matmul(&x.reshape((n, ic, h * wd))?)?; // (n, oc*kh*kw, h*w)
+        let y = y.contiguous()?.apply_op1_no_bwd(&Interleave { oc, kh, kw, h, w: wd })?;
+        match self.conv.bias() {
+            Some(b) => y.broadcast_add(&b.reshape((1, oc, 1, 1))?),
+            None => Ok(y),
+        }
+    }
+}
+
+/// `(n, oc*kh*kw, h*w)` to `(n, oc, h*kh, w*kw)`: sub-map `(ky, kx)` of a
+/// channel holds the pixels at `(y*kh + ky, x*kw + kx)` of the output.
+///
+/// The same rearrangement as a six-axis permute and a reshape, which candle
+/// copies one element at a time through a strided index because no axis of the
+/// permuted layout is contiguous. Walked by output row instead, each row is
+/// `kw` source rows laced together.
+struct Interleave {
+    oc: usize,
+    kh: usize,
+    kw: usize,
+    h: usize,
+    w: usize,
+}
+
+impl candle_core::CustomOp1 for Interleave {
+    fn name(&self) -> &'static str {
+        "ffai-mobiledet-interleave"
+    }
+
+    fn cpu_fwd(
+        &self,
+        st: &candle_core::CpuStorage,
+        l: &candle_core::Layout,
+    ) -> Result<(candle_core::CpuStorage, candle_core::Shape)> {
+        let candle_core::CpuStorage::F32(inp) = st else {
+            candle_core::bail!("ffai-mobiledet-interleave: f32 only")
+        };
+        let Some((o0, o1)) = l.contiguous_offsets() else {
+            candle_core::bail!("ffai-mobiledet-interleave: non-contiguous input")
+        };
+        let inp = &inp[o0..o1];
+        let &Self { oc, kh, kw, h, w } = self;
+        let (n, maps, px) = l.shape().dims3()?;
+        if maps != oc * kh * kw || px != h * w || inp.is_empty() {
+            candle_core::bail!("ffai-mobiledet-interleave: {:?} is not {oc} channels of {kh}x{kw} maps of {h}x{w}", l.shape())
+        }
+        // SAFETY: the rows of `w * kw` partition the output (its length is
+        // `n * oc * kh * kw * h * w`), and `interleave_row` writes all of the
+        // row it is given.
+        #[allow(unsafe_code)]
+        let out = unsafe {
+            crate::uninit::vec_filled_by(inp.len(), |out| {
+                for (i, orow) in out.chunks_exact_mut(w * kw).enumerate() {
+                    // Row `i` is row `y*kh + ky` of plane `i / (h*kh)`.
+                    let (plane, oy) = (i / (h * kh), i % (h * kh));
+                    let (y, ky) = (oy / kh, oy % kh);
+                    let first = (plane * kh + ky) * kw * px + y * w;
+                    interleave_row(orow, &inp[first..], px, kw);
+                }
+            })
+        };
+        Ok((candle_core::CpuStorage::F32(out), (n, oc, h * kh, w * kw).into()))
+    }
+}
+
+/// Lace `kw` source rows, `gap` apart in `src`, into `out` (all of it).
+fn interleave_row(out: &mut [std::mem::MaybeUninit<f32>], src: &[f32], gap: usize, kw: usize) {
+    use std::mem::MaybeUninit;
+    let w = out.len() / kw;
+    if kw == 2 {
+        // Both of the detector's layers: a plain two-way lace, which the
+        // baseline instruction set unpacks four pixels at a time.
+        let (a, b) = (&src[..w], &src[gap..][..w]);
+        let (pairs, _) = out.as_chunks_mut::<2>();
+        for ((o, &a), &b) in pairs.iter_mut().zip(a).zip(b) {
+            *o = [MaybeUninit::new(a), MaybeUninit::new(b)];
+        }
+        return;
+    }
+    for (x, o) in out.iter_mut().enumerate() {
+        o.write(src[(x % kw) * gap + x / kw]);
     }
 }
 
@@ -248,38 +339,78 @@ impl candle_core::CustomOp1 for RepEpilogue {
         if !self.bias.is_empty() && self.bias.len() != c {
             candle_core::bail!("ffai-mobiledet-epilogue: bias length {} for {c} channels", self.bias.len())
         }
-        let sixth = (1.0f64 / 6.0) as f32;
-        let mut out = vec![0f32; inp.len()];
+        let act = self.act.map(|(s, a)| (s as f32, a as f32));
         let plane = (h * w).max(1);
-        out.par_chunks_mut(plane).zip(inp.par_chunks(plane)).enumerate().for_each(
-            |(i, (o, x))| {
+        #[cfg(target_arch = "x86_64")]
+        let avx2 = std::arch::is_x86_feature_detected!("avx2");
+        let pass = |out: &mut [std::mem::MaybeUninit<f32>]| {
+            out.par_chunks_mut(plane).zip(inp.par_chunks(plane)).enumerate().for_each(|(i, (o, x))| {
                 let bias = self.bias.get(i % c).copied();
-                match (bias, self.act) {
-                    (b, Some((s, a))) => {
-                        let (s, a) = (s as f32, a as f32);
-                        for (o, &x) in o.iter_mut().zip(x) {
-                            let v = match b {
-                                Some(b) => x + b,
-                                None => x,
-                            };
-                            let t = v * 1.0 + 3.0;
-                            let t = if t < 0.0 { 0.0 } else { t };
-                            let t = if t > 6.0 { 6.0 } else { t };
-                            let hs = v * (t * sixth + 0.0);
-                            *o = hs * s + a;
-                        }
-                    }
-                    (Some(b), None) => {
-                        for (o, &x) in o.iter_mut().zip(x) {
-                            *o = x + b;
-                        }
-                    }
-                    (None, None) => o.copy_from_slice(x),
+                #[cfg(target_arch = "x86_64")]
+                if avx2 {
+                    // SAFETY: AVX2 was detected above.
+                    #[allow(unsafe_code)]
+                    unsafe { rep_plane_avx2(bias, act, x, o) };
+                    return;
                 }
-            },
-        );
+                rep_plane(bias, act, x, o);
+            });
+        };
+        // SAFETY: the output has the input's length, both are cut into the same
+        // planes, and `rep_plane` writes the whole of its plane.
+        #[allow(unsafe_code)]
+        let out = unsafe { crate::uninit::vec_filled_by(inp.len(), pass) };
         Ok((candle_core::CpuStorage::F32(out), l.shape().clone()))
     }
+}
+
+/// One plane of [`RepEpilogue`]. `out` is as long as `x` and all of it is
+/// written.
+#[inline(always)]
+fn rep_plane(
+    bias: Option<f32>,
+    act: Option<(f32, f32)>,
+    x: &[f32],
+    out: &mut [std::mem::MaybeUninit<f32>],
+) {
+    let sixth = (1.0f64 / 6.0) as f32;
+    match (bias, act) {
+        (b, Some((s, a))) => {
+            for (o, &x) in out.iter_mut().zip(x) {
+                let v = match b {
+                    Some(b) => x + b,
+                    None => x,
+                };
+                let t = v * 1.0 + 3.0;
+                let t = if t < 0.0 { 0.0 } else { t };
+                let t = if t > 6.0 { 6.0 } else { t };
+                let hs = v * (t * sixth + 0.0);
+                o.write(hs * s + a);
+            }
+        }
+        (Some(b), None) => {
+            for (o, &x) in out.iter_mut().zip(x) {
+                o.write(x + b);
+            }
+        }
+        (None, None) => {
+            out.write_copy_of_slice(x);
+        }
+    }
+}
+
+/// The same loop compiled for eight lanes. FMA stays off, and Rust fuses
+/// nothing by itself, so every operation rounds as it does at the baseline and
+/// the bits cannot differ. aarch64 and wasm32 use their baseline lanes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn rep_plane_avx2(
+    bias: Option<f32>,
+    act: Option<(f32, f32)>,
+    x: &[f32],
+    out: &mut [std::mem::MaybeUninit<f32>],
+) {
+    rep_plane(bias, act, x, out);
 }
 
 /// Squeeze-excitation: global average, two 1x1s with `ReLU` between, hardsigmoid,
@@ -337,6 +468,90 @@ impl RseLayer {
     }
 }
 
+/// `lat + upsample_nearest(low)`: one step down the neck's top-down path.
+///
+/// Every level is exactly twice the one below it (the input is a multiple of
+/// 32), so the upsample is each value twice, on two rows. Candle writes that
+/// out through two index tables, one checked element at a time, and adds it in
+/// a second pass; here each value goes straight into its four sums. One
+/// addition of the same two numbers either way.
+fn add_upsampled(lat: &Tensor, low: &Tensor) -> Result<Tensor> {
+    let ((n, c, h, w), (ln, lc, lh, lw)) = (lat.dims4()?, low.dims4()?);
+    if fast() && (n, c, h, w) == (ln, lc, 2 * lh, 2 * lw) && lat.elem_count() > 0 {
+        return lat.contiguous()?.apply_op2_no_bwd(&low.contiguous()?, &AddDoubled);
+    }
+    lat + low.upsample_nearest2d(h, w)?
+}
+
+struct AddDoubled;
+
+impl candle_core::CustomOp2 for AddDoubled {
+    fn name(&self) -> &'static str {
+        "ffai-mobiledet-add-doubled"
+    }
+
+    fn cpu_fwd(
+        &self,
+        s1: &candle_core::CpuStorage,
+        l1: &candle_core::Layout,
+        s2: &candle_core::CpuStorage,
+        l2: &candle_core::Layout,
+    ) -> Result<(candle_core::CpuStorage, candle_core::Shape)> {
+        let (candle_core::CpuStorage::F32(lat), candle_core::CpuStorage::F32(low)) = (s1, s2) else {
+            candle_core::bail!("ffai-mobiledet-add-doubled: f32 only")
+        };
+        let (Some((a0, a1)), Some((b0, b1))) = (l1.contiguous_offsets(), l2.contiguous_offsets())
+        else {
+            candle_core::bail!("ffai-mobiledet-add-doubled: non-contiguous input")
+        };
+        let (lat, low) = (&lat[a0..a1], &low[b0..b1]);
+        let (_, _, _, w) = l1.shape().dims4()?;
+        if lat.len() != 4 * low.len() || w % 2 != 0 || w == 0 || lat.len() % (2 * w) != 0 {
+            candle_core::bail!("ffai-mobiledet-add-doubled: {:?} is not twice {:?}", l1.shape(), l2.shape())
+        }
+        // SAFETY: `lat` is a whole number of row pairs (tested above) and
+        // `low` has a row for each, so `add_doubled` writes both rows of every
+        // pair.
+        #[allow(unsafe_code)]
+        let out = unsafe {
+            crate::uninit::vec_filled_by(lat.len(), |out| {
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    // SAFETY (inside the block above): AVX2 was just detected.
+                    add_doubled_avx2(lat, low, w, out);
+                    return;
+                }
+                add_doubled(lat, low, w, out);
+            })
+        };
+        Ok((candle_core::CpuStorage::F32(out), l1.shape().clone()))
+    }
+}
+
+/// Rows `2y` and `2y + 1` of the `w`-wide `lat`, each plus row `y` of `low`
+/// with every value doubled. Writes all of `out`.
+#[inline(always)]
+fn add_doubled(lat: &[f32], low: &[f32], w: usize, out: &mut [std::mem::MaybeUninit<f32>]) {
+    use std::mem::MaybeUninit;
+    let pairs = lat.chunks_exact(2 * w).zip(out.chunks_exact_mut(2 * w));
+    for (low, (lat, out)) in low.chunks_exact(w / 2).zip(pairs) {
+        for (lat, out) in lat.chunks_exact(w).zip(out.chunks_exact_mut(w)) {
+            let ((lat, _), (out, _)) = (lat.as_chunks::<2>(), out.as_chunks_mut::<2>());
+            for ((o, l), &u) in out.iter_mut().zip(lat).zip(low) {
+                *o = [MaybeUninit::new(l[0] + u), MaybeUninit::new(l[1] + u)];
+            }
+        }
+    }
+}
+
+/// The same loop compiled for eight lanes: one addition an element, so the
+/// bits cannot differ. Other targets use their baseline lanes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn add_doubled_avx2(lat: &[f32], low: &[f32], w: usize, out: &mut [std::mem::MaybeUninit<f32>]) {
+    add_doubled(lat, low, w, out);
+}
+
 pub struct MobileDet {
     stem: Conv2d,
     blocks: Vec<Block>,
@@ -344,8 +559,8 @@ pub struct MobileDet {
     ins: Vec<RseLayer>,
     inp: Vec<RseLayer>,
     head1: Conv2d,
-    head2: ConvTranspose2d,
-    head3: ConvTranspose2d,
+    head2: TiledTranspose,
+    head3: TiledTranspose,
 }
 
 impl MobileDet {
@@ -390,8 +605,8 @@ impl MobileDet {
             ins,
             inp,
             head1: conv2d(96, 24, 3, Conv2dConfig { padding: 1, ..Default::default() }, hb.pp("conv1"))?,
-            head2: conv_transpose2d(24, 24, 2, tcfg, hb.pp("conv2"))?,
-            head3: conv_transpose2d(24, 1, 2, tcfg, hb.pp("conv3"))?,
+            head2: TiledTranspose::new(conv_transpose2d(24, 24, 2, tcfg, hb.pp("conv2"))?)?,
+            head3: TiledTranspose::new(conv_transpose2d(24, 1, 2, tcfg, hb.pp("conv3"))?)?,
         })
     }
 
@@ -427,9 +642,7 @@ impl MobileDet {
             .collect::<Result<Vec<_>>>()?;
         let mut outs = vec![lat[3].clone()];
         for i in (0..3).rev() {
-            let (_, _, lh, lw) = lat[i].dims4()?;
-            let up = outs.last().unwrap().upsample_nearest2d(lh, lw)?;
-            outs.push((&lat[i] + up)?);
+            outs.push(add_upsampled(&lat[i], outs.last().unwrap())?);
         }
         outs.reverse(); // outs[i] is now neck level i
 
@@ -445,9 +658,68 @@ impl MobileDet {
         )?;
 
         let y = conv_fast(&self.head1, &fused)?.relu()?;
-        let y = conv_transpose_fast(&self.head2, &y)?.relu()?;
-        candle_nn::ops::sigmoid(&conv_transpose_fast(&self.head3, &y)?)
+        let y = self.head2.forward(&y)?.relu()?;
+        probabilities(self.head3.forward(&y)?)
     }
+}
+
+/// The map's sigmoid, in place, with the workspace's polynomial `exp` in lanes
+/// where candle calls libm for every pixel.
+///
+/// NOT bit-identical: the polynomial is good to about 4e-6 of a value. The two
+/// things that read the map are a threshold at 0.3 and a mean compared with
+/// 0.6, and the map itself is held to the reference within 5e-3
+/// (`tests/oracles.rs`, `mobiledet_probability_map_matches_paddle`).
+struct Sigmoid;
+
+impl candle_core::InplaceOp1 for Sigmoid {
+    fn name(&self) -> &'static str {
+        "ffai-mobiledet-sigmoid"
+    }
+
+    fn cpu_fwd(&self, s: &mut candle_core::CpuStorage, l: &candle_core::Layout) -> Result<()> {
+        let candle_core::CpuStorage::F32(data) = s else {
+            candle_core::bail!("ffai-mobiledet-sigmoid: f32 only")
+        };
+        let Some((start, end)) = l.contiguous_offsets() else {
+            candle_core::bail!("ffai-mobiledet-sigmoid: non-contiguous input")
+        };
+        let map = &mut data[start..end];
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was just detected.
+            #[allow(unsafe_code)]
+            unsafe { sigmoid_avx2(map) };
+            return Ok(());
+        }
+        sigmoid(map);
+        Ok(())
+    }
+}
+
+/// [`Sigmoid`] on the tensor the last layer has just made and nobody else
+/// holds.
+fn probabilities(logits: Tensor) -> Result<Tensor> {
+    if !(logits.device().is_cpu() && logits.dtype() == candle_core::DType::F32 && logits.is_contiguous()) {
+        return candle_nn::ops::sigmoid(&logits);
+    }
+    logits.inplace_op1(&Sigmoid)?;
+    Ok(logits)
+}
+
+#[inline(always)]
+fn sigmoid(map: &mut [f32]) {
+    for v in map {
+        *v = ffai_core::fastmath::sigmoid(*v);
+    }
+}
+
+/// The same loop compiled for eight lanes, without FMA, so with the same bits.
+/// aarch64 and wasm32 use their baseline lanes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn sigmoid_avx2(map: &mut [f32]) {
+    sigmoid(map);
 }
 
 // ---------------------------------------------------------------------------
@@ -481,6 +753,134 @@ const MIN_SIDE: f32 = 3.0;
 
 fn env_f32(key: &str, default: f32) -> f32 {
     std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+/// The binarised map inside a frame of clear cells, one byte a cell.
+///
+/// The frame is what the flood fill's range tests were for: no pixel's
+/// neighbourhood leaves the array and a step over an edge lands on a cell that
+/// is never set, so each neighbour is a fixed distance away and needs no test
+/// of its own.
+struct Mask {
+    cells: Vec<u8>,
+    /// Cells per row, the frame's two included.
+    stride: usize,
+}
+
+impl Mask {
+    /// Marks the cells of a `w`-wide map that are above `threshold`.
+    fn above(prob: &[f32], w: usize, threshold: f32) -> Self {
+        let stride = w + 2;
+        let rows = prob.len().checked_div(w).unwrap_or(0);
+        // One byte of slack, so that the four-byte read of a neighbour row in
+        // `take_blob` stays inside for the last pixel of the map too.
+        let mut cells = vec![0u8; (rows + 2) * stride + 1];
+        if w > 0 {
+            for (row, src) in cells[stride..].chunks_exact_mut(stride).zip(prob.chunks_exact(w)) {
+                for (m, &p) in row[1..=w].iter_mut().zip(src) {
+                    *m = u8::from(p > threshold);
+                }
+            }
+        }
+        Self { cells, stride }
+    }
+
+    /// The next set cell at or after `from`, in raster order.
+    ///
+    /// A page is mostly paper, and a blob is cleared as soon as its first cell
+    /// is found, so nearly everything this reads is zero: it is skipped 32
+    /// cells at a time, and only a block that holds something is looked at
+    /// cell by cell.
+    fn next_set(&self, from: usize) -> Option<usize> {
+        let mut rest = self.cells.get(from..)?;
+        while let Some((block, after)) = rest.split_first_chunk::<32>() {
+            let (words, _) = block.as_chunks::<8>();
+            if words.iter().fold(0, |any, w| any | u64::from_ne_bytes(*w)) != 0 {
+                break;
+            }
+            rest = after;
+        }
+        let at = self.cells.len() - rest.len();
+        rest.iter().position(|&c| c != 0).map(|i| at + i)
+    }
+
+    /// Clears the 8-connected blob that contains `start` and records the first
+    /// and last column it reaches in each row it covers, `rows[0]` being
+    /// `start`'s own row.
+    ///
+    /// `start` must be the blob's first cell in raster order, which is what
+    /// [`Self::next_set`] finds: then no cell of the blob lies above it, and
+    /// because a step moves down one row at most, a new row is always the next
+    /// one.
+    ///
+    /// 8-connectivity, matching `cv2.findContours`' notion of a foreground
+    /// blob; 4-connectivity splits diagonal strokes into separate words.
+    fn take_blob(&mut self, start: usize, stack: &mut Vec<(u32, u32)>, rows: &mut Vec<(u32, u32)>) {
+        let Self { cells, stride } = self;
+        let stride = *stride;
+        rows.clear();
+        // Each entry is a cell and the row it is in, counted from `start`'s.
+        stack.push((start as u32, 0));
+        cells[start] = 0;
+        let origin = start - start % stride;
+        while let Some((cell, row)) = stack.pop() {
+            let at = cell as usize;
+            // The frame is column 0, so the map's column is one less.
+            let x = (at - origin - row as usize * stride) as u32 - 1;
+            if let Some((first, last)) = rows.get_mut(row as usize) {
+                *first = (*first).min(x);
+                *last = (*last).max(x);
+            } else {
+                rows.push((x, x));
+            }
+            // The three cells above, beside and below, each read as one word:
+            // nearly every one of them is already clear.
+            for (i, left) in [at - stride - 1, at - 1, at + stride - 1].into_iter().enumerate() {
+                let near: &mut [u8; 4] =
+                    (&mut cells[left..left + 4]).try_into().expect("four bytes");
+                // The mask is the three cells, which a count of trailing zeros
+                // would say less plainly.
+                #[allow(clippy::verbose_bit_mask)]
+                let clear = u32::from_le_bytes(*near) & 0x00FF_FFFF == 0;
+                if clear {
+                    continue;
+                }
+                for (k, c) in near[..3].iter_mut().enumerate() {
+                    if *c != 0 {
+                        *c = 0;
+                        // `row` cannot be 0 here with `i` 0: nothing above
+                        // `start`'s row is connected to it.
+                        stack.push(((left + k) as u32, (row + i as u32).wrapping_sub(1)));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The map row that cell `at` is in.
+    fn row_of(&self, at: usize) -> usize {
+        at / self.stride - 1
+    }
+}
+
+/// The end pixels of every row of a blob, for [`convex_hull`].
+///
+/// They are all the hull can use. A pixel strictly between two others of its
+/// row is not a vertex, and the hull starts at the leftmost pixel, topmost
+/// first, which ends its row too. So the hull of these is the hull of the
+/// whole blob, vertex for vertex, and it sorts two points a row instead of
+/// every pixel. (The cross products are exact on both sides: map coordinates
+/// are integers below 4096.)
+fn row_ends(rows: &[(u32, u32)], top: usize) -> Vec<(f32, f32)> {
+    let mut p = Vec::with_capacity(rows.len() * 2);
+    for (i, &(first, last)) in rows.iter().enumerate() {
+        let y = (top + i) as f32;
+        p.push((first as f32, y));
+        if last != first {
+            p.push((last as f32, y));
+        }
+    }
+    p
 }
 
 /// Andrew's monotone chain, counter-clockwise, no collinear points.
@@ -705,36 +1105,16 @@ fn box_score_fast(prob: &[f32], w: usize, h: usize, quad: &[(f32, f32); 4]) -> f
 /// in IMAGE pixels.
 pub fn skew_degrees(prob: &[f32], w: usize, h: usize, sx: f32, sy: f32) -> Option<f32> {
     let bin_thr = env_f32("FFAI_DB_BIN", BIN_THRESHOLD);
-    let mut mask: Vec<bool> = prob.iter().map(|&p| p > bin_thr).collect();
+    let mut mask = Mask::above(&prob[..w * h], w, bin_thr);
     let mut stack = Vec::new();
-    let mut pts: Vec<(f32, f32)> = Vec::new();
+    let mut rows: Vec<(u32, u32)> = Vec::new();
     // (angle in degrees, weight = long side in map pixels)
     let mut votes: Vec<(f32, f32)> = Vec::new();
-    for start in 0..w * h {
-        if !mask[start] {
-            continue;
-        }
-        pts.clear();
-        stack.push(start);
-        mask[start] = false;
-        while let Some(i) = stack.pop() {
-            let (x, y) = (i % w, i / w);
-            pts.push((x as f32, y as f32));
-            for dy in -1i32..=1 {
-                for dx in -1i32..=1 {
-                    let (nx, ny) = (x as i32 + dx, y as i32 + dy);
-                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
-                        continue;
-                    }
-                    let j = ny as usize * w + nx as usize;
-                    if mask[j] {
-                        mask[j] = false;
-                        stack.push(j);
-                    }
-                }
-            }
-        }
-        let Some(rect) = min_area_rect(&convex_hull(pts.clone())) else { continue };
+    let mut from = 0;
+    while let Some(start) = mask.next_set(from) {
+        from = start + 1;
+        mask.take_blob(start, &mut stack, &mut rows);
+        let Some(rect) = min_area_rect(&convex_hull(row_ends(&rows, mask.row_of(start)))) else { continue };
         let (rw, rh) = rect.dims();
         let (long, short) = (rw.max(rh), rw.min(rh));
         if short < MIN_SIDE || long < SKEW_MIN_ASPECT * short {
@@ -807,39 +1187,17 @@ pub fn boxes_from_probability(
     let box_thr = env_f32("FFAI_DB_BOX", BOX_THRESHOLD);
     let ratio = env_f32("FFAI_DB_UNCLIP", unclip);
 
-    let mut mask: Vec<bool> = prob.iter().map(|&p| p > bin_thr).collect();
+    let mut mask = Mask::above(&prob[..w * h], w, bin_thr);
     let mut out = Vec::new();
     let mut stack = Vec::new();
-    let mut pts: Vec<(f32, f32)> = Vec::new();
+    let mut rows: Vec<(u32, u32)> = Vec::new();
 
-    for start in 0..w * h {
-        if !mask[start] {
-            continue;
-        }
-        // 8-connectivity, matching cv2.findContours' notion of a foreground
-        // blob; 4-connectivity splits diagonal strokes into separate words.
-        pts.clear();
-        stack.push(start);
-        mask[start] = false;
-        while let Some(i) = stack.pop() {
-            let (x, y) = (i % w, i / w);
-            pts.push((x as f32, y as f32));
-            for dy in -1i32..=1 {
-                for dx in -1i32..=1 {
-                    let (nx, ny) = (x as i32 + dx, y as i32 + dy);
-                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
-                        continue;
-                    }
-                    let j = ny as usize * w + nx as usize;
-                    if mask[j] {
-                        mask[j] = false;
-                        stack.push(j);
-                    }
-                }
-            }
-        }
+    let mut from = 0;
+    while let Some(start) = mask.next_set(from) {
+        from = start + 1;
+        mask.take_blob(start, &mut stack, &mut rows);
 
-        let Some(rect) = min_area_rect(&convex_hull(pts.clone())) else { continue };
+        let Some(rect) = min_area_rect(&convex_hull(row_ends(&rows, mask.row_of(start)))) else { continue };
         let (rw, rh) = rect.dims();
         if rw.min(rh) < MIN_SIDE {
             continue;
@@ -978,4 +1336,244 @@ fn split_internal_gutters(
     }
     let _ = (prob, h, sy, bin_thr);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::Device;
+
+    fn bits(t: &Tensor) -> Vec<u32> {
+        t.flatten_all().unwrap().to_vec1::<f32>().unwrap().iter().map(|v| v.to_bits()).collect()
+    }
+
+    /// The direct interleave against the permute-and-reshape it replaces.
+    #[test]
+    fn interleave_matches_permute() {
+        for (n, oc, kh, kw, h, w) in
+            [(1, 24, 2, 2, 7, 13), (1, 1, 2, 2, 5, 8), (2, 3, 2, 2, 1, 1), (2, 3, 3, 3, 4, 5), (1, 2, 1, 4, 3, 3)]
+        {
+            let y = Tensor::randn(0f32, 1.0, (n, oc * kh * kw, h * w), &Device::Cpu).unwrap();
+            let want = y
+                .reshape((n, oc, kh, kw, h, w))
+                .unwrap()
+                .permute((0, 1, 4, 2, 5, 3))
+                .unwrap()
+                .reshape((n, oc, h * kh, w * kw))
+                .unwrap();
+            let got = y.apply_op1_no_bwd(&Interleave { oc, kh, kw, h, w }).unwrap();
+            assert_eq!(got.dims(), want.dims());
+            assert_eq!(bits(&got), bits(&want), "{n} {oc} {kh}x{kw} {h}x{w}");
+        }
+    }
+
+    /// The hull of the row ends is the hull of the whole blob, vertex for
+    /// vertex and in the same order, on blobs of every shape from one pixel up.
+    #[test]
+    fn row_ends_give_the_whole_blobs_hull() {
+        let (w, h) = (41usize, 29usize);
+        let mut seed = 0x2545_F491u32;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut blobs = 0;
+        for density in [6u32, 25, 40, 50, 70, 100] {
+            for _ in 0..6 {
+                let prob: Vec<f32> = (0..w * h).map(|_| (rnd() % 100) as f32).collect();
+                let mut mask = Mask::above(&prob, w, (100 - density) as f32 - 0.5);
+                let mut seen: Vec<bool> =
+                    prob.iter().map(|&p| p > (100 - density) as f32 - 0.5).collect();
+                let mut from = 0;
+                while let Some(start) = mask.next_set(from) {
+                    from = start + 1;
+                    let (mut stack, mut rows) = (Vec::new(), Vec::new());
+                    mask.take_blob(start, &mut stack, &mut rows);
+                    // The same blob by the plain fill, range tests and all.
+                    let first = seen.iter().position(|&m| m).unwrap();
+                    assert_eq!(first, mask.row_of(start) * w + start % mask.stride - 1);
+                    let mut all: Vec<(f32, f32)> = Vec::new();
+                    let mut todo = vec![first];
+                    seen[first] = false;
+                    while let Some(i) = todo.pop() {
+                        let (x, y) = ((i % w) as i32, (i / w) as i32);
+                        all.push((x as f32, y as f32));
+                        for (nx, ny) in (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (x + dx, y + dy))) {
+                            if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                                continue;
+                            }
+                            let j = ny as usize * w + nx as usize;
+                            if std::mem::take(&mut seen[j]) {
+                                todo.push(j);
+                            }
+                        }
+                    }
+                    assert!(!all.is_empty() && stack.is_empty());
+                    assert_eq!(convex_hull(row_ends(&rows, mask.row_of(start))), convex_hull(all));
+                    blobs += 1;
+                }
+                assert!(seen.iter().all(|&m| !m) && mask.cells.iter().all(|&m| m == 0));
+            }
+        }
+        assert!(blobs > 100, "only {blobs} blobs");
+    }
+
+    /// The one-pass epilogue against candle's chain of ops, in all four of its
+    /// forms: every element is written, with the same bits.
+    #[test]
+    fn rep_epilogue_matches_candle_chain() {
+        let d = Device::Cpu;
+        let x = (Tensor::randn(0f32, 1.0, (2, 5, 7, 19), &d).unwrap() * 4.0).unwrap();
+        let b = Tensor::randn(0f32, 1.0, 5, &d).unwrap();
+        for biased in [false, true] {
+            for act in [None, Some((1.25f64, -0.375f64))] {
+                let bias = if biased { b.to_vec1::<f32>().unwrap() } else { Vec::new() };
+                let got = x.apply_op1_no_bwd(&RepEpilogue { bias, act }).unwrap();
+                let mut want = x.clone();
+                if biased {
+                    want = want.broadcast_add(&b.reshape((1, 5, 1, 1)).unwrap()).unwrap();
+                }
+                if let Some((s, a)) = act {
+                    want = hardswish(&want).unwrap().affine(s, a).unwrap();
+                }
+                assert_eq!(got.dims(), want.dims());
+                assert_eq!(bits(&got), bits(&want), "bias {biased} act {act:?}");
+            }
+        }
+    }
+
+    /// The map's sigmoid against the exact one, and its eight-lane build
+    /// against the baseline one over every tail length.
+    #[test]
+    fn map_sigmoid_matches_exact() {
+        let x: Vec<f32> = (0..=60_000).map(|i| i as f32 * 1e-3 - 30.0).collect();
+        let n = x.len();
+        let t = Tensor::from_vec(x.clone(), (1, 1, 1, n), &candle_core::Device::Cpu).unwrap();
+        let got = probabilities(t).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        for (x, g) in x.iter().zip(&got) {
+            let want = 1.0 / (1.0 + (-f64::from(*x)).exp());
+            let d = (f64::from(*g) - want).abs();
+            assert!(d < 5e-6, "sigmoid({x}) = {g}, exactly {want}");
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            for n in 0..70usize {
+                let mut plain: Vec<f32> = (0..n).map(|i| i as f32 * 0.37 - 9.0).collect();
+                if n > 5 {
+                    plain[5] = f32::NAN;
+                }
+                let mut wide = plain.clone();
+                sigmoid(&mut plain);
+                // SAFETY: AVX2 was just detected.
+                #[allow(unsafe_code)]
+                unsafe { sigmoid_avx2(&mut wide) };
+                let same = plain.iter().zip(&wide).all(|(a, b)| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()));
+                assert!(same, "{n} pixels");
+            }
+        }
+    }
+
+    /// The eight-lane build of the epilogue against the baseline one, over
+    /// every tail length, across both clamps, with signed zeros and a NaN.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn rep_plane_avx2_matches_scalar() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        for n in 0..70usize {
+            let x: Vec<f32> = (0..n)
+                .map(|i| match i {
+                    3 => -0.0,
+                    11 => f32::NAN,
+                    _ => ((i * 37 + n) % 101) as f32 * 0.17 - 8.0,
+                })
+                .collect();
+            for bias in [None, Some(0.31f32)] {
+                for act in [None, Some((1.25f32, -0.375f32))] {
+                    // SAFETY: both builds write all `n` elements, and AVX2 was
+                    // detected above.
+                    #[allow(unsafe_code)]
+                    let (plain, wide) = unsafe {
+                        (
+                            crate::uninit::vec_filled_by(n, |o| rep_plane(bias, act, &x, o)),
+                            crate::uninit::vec_filled_by(n, |o| rep_plane_avx2(bias, act, &x, o)),
+                        )
+                    };
+                    let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                    assert_eq!(bits(&wide), bits(&plain), "{n} elements, {bias:?} {act:?}");
+                }
+            }
+        }
+    }
+
+    /// The block scan finds what a cell-by-cell scan finds, from every start,
+    /// with set cells on either side of a block's edge and none at all.
+    #[test]
+    fn next_set_matches_a_plain_scan() {
+        for set in [&[][..], &[0], &[31, 32, 33], &[5, 64, 127, 128, 199], &[200]] {
+            let mut cells = vec![0u8; 201];
+            for &i in set {
+                cells[i] = 1;
+            }
+            let mask = Mask { cells, stride: 3 };
+            for from in 0..=202 {
+                let want = (from..201).find(|&i| mask.cells[i] != 0);
+                assert_eq!(mask.next_set(from), want, "{set:?} from {from}");
+            }
+        }
+    }
+
+    /// The one-pass top-down step against candle's upsample and add, on both
+    /// builds of the loop.
+    #[test]
+    fn add_upsampled_matches_candle() {
+        let d = Device::Cpu;
+        for (c, h, w) in [(96, 9, 23), (3, 1, 1), (2, 4, 16), (1, 5, 17)] {
+            let low = Tensor::randn(0f32, 1.0, (1, c, h, w), &d).unwrap();
+            let lat = Tensor::randn(0f32, 1.0, (1, c, 2 * h, 2 * w), &d).unwrap();
+            let want = (&lat + low.upsample_nearest2d(2 * h, 2 * w).unwrap()).unwrap();
+            let got = add_upsampled(&lat, &low).unwrap();
+            assert_eq!(got.dims(), want.dims());
+            assert_eq!(bits(&got), bits(&want), "{c}x{h}x{w}");
+            let flat = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            // SAFETY: the plain loop writes every row pair of the output.
+            #[allow(unsafe_code)]
+            let plain = unsafe {
+                crate::uninit::vec_filled_by(want.elem_count(), |o| {
+                    add_doubled(&flat(&lat), &flat(&low), 2 * w, o);
+                })
+            };
+            assert_eq!(plain, flat(&want));
+        }
+        // Four times the values in rows that do not pair up: refused by the op
+        // itself, which would otherwise leave part of its output unwritten.
+        let flat = |shape| Tensor::ones(shape, candle_core::DType::F32, &d).unwrap();
+        for (lat, low) in [((1, 1, 1, 8), (1, 1, 1, 2)), ((1, 1, 3, 4), (1, 1, 3, 1))] {
+            assert!(flat(lat).apply_op2_no_bwd(&flat(low), &AddDoubled).is_err(), "{lat:?} {low:?}");
+        }
+        // A level that is not twice the other still goes through candle.
+        let low = Tensor::ones((1, 2, 2, 3), candle_core::DType::F32, &d).unwrap();
+        let lat = Tensor::ones((1, 2, 6, 6), candle_core::DType::F32, &d).unwrap();
+        assert_eq!(add_upsampled(&lat, &low).unwrap().dims(), &[1, 2, 6, 6]);
+    }
+
+    /// The matmul form against candle's own transposed convolution.
+    #[test]
+    fn tiled_transpose_matches_candle() {
+        let d = Device::Cpu;
+        let w = Tensor::randn(0f32, 1.0, (6, 4, 2, 2), &d).unwrap();
+        let b = Tensor::randn(0f32, 1.0, 4, &d).unwrap();
+        let conv = ConvTranspose2d::new(w, Some(b), ConvTranspose2dConfig { stride: 2, ..Default::default() });
+        let x = Tensor::randn(0f32, 1.0, (1, 6, 9, 11), &d).unwrap();
+        let want = conv.forward(&x).unwrap();
+        let ours = TiledTranspose::new(conv).unwrap();
+        assert!(ours.matrix.is_some());
+        let got = ours.forward(&x).unwrap();
+        assert_eq!(got.dims(), want.dims());
+        let diff = (got - want).unwrap().abs().unwrap().max_all().unwrap().to_scalar::<f32>().unwrap();
+        assert!(diff < 1e-5, "max abs diff {diff}");
+    }
 }

@@ -8,25 +8,57 @@ use candle_core::{Device, Result as CandleResult, Tensor};
 use ffai_core::error::{Error, Result};
 use ffai_core::types::{ImageBuffer, PixelFormat};
 
+/// The number of pixels `img` claims, once its buffer is known to hold them.
+///
+/// Every reader below indexes the buffer by width and height, so a buffer that
+/// is too short is refused here, as an error, before one of them panics on it.
+/// The product is taken in 64 bits: a `u32` one wraps for the largest images.
+/// An image without pixels is refused too: a resize has nothing to sample.
+pub fn checked_pixels(img: &ImageBuffer) -> Result<usize> {
+    let data = &img.data;
+    let bpp = match img.format {
+        PixelFormat::Gray8 => 1,
+        PixelFormat::Rgb8 => 3,
+        PixelFormat::Rgba8 => 4,
+    };
+    let pixels = u64::from(img.width) * u64::from(img.height);
+    if pixels == 0 {
+        return Err(Error::Other(format!("a {}x{} image has no pixels", img.width, img.height)));
+    }
+    if ((data.len() / bpp) as u64) < pixels {
+        return Err(Error::Other(format!(
+            "a {}x{} {:?} image needs {pixels} pixels and its buffer holds {}",
+            img.width,
+            img.height,
+            img.format,
+            data.len() / bpp
+        )));
+    }
+    Ok(pixels as usize)
+}
+
 /// Grayscale plane (0..255 f32) from any supported pixel format, ITU-R 601
 /// luma coefficients — the same conversion cv2's BGR2GRAY applies in the
 /// reference pipeline.
+///
+/// An image without pixels, or whose buffer is shorter than its size claims, is
+/// an error (see [`checked_pixels`]).
 pub fn to_gray_f32(img: &ImageBuffer) -> Result<Vec<f32>> {
-    let n = (img.width * img.height) as usize;
     let data = &img.data;
+    let n = checked_pixels(img)?;
+    // By index: walking `chunks_exact(3)` instead was counted at 2 % more
+    // instructions for this loop, which the compiler widens either way.
     Ok(match img.format {
-        PixelFormat::Gray8 => data.iter().map(|&p| f32::from(p)).collect(),
-        PixelFormat::Rgb8 => (0..n)
-            .map(|i| {
-                0.299 * f32::from(data[3 * i]) + 0.587 * f32::from(data[3 * i + 1]) + 0.114 * f32::from(data[3 * i + 2])
-            })
-            .collect(),
-        PixelFormat::Rgba8 => (0..n)
-            .map(|i| {
-                0.299 * f32::from(data[4 * i]) + 0.587 * f32::from(data[4 * i + 1]) + 0.114 * f32::from(data[4 * i + 2])
-            })
-            .collect(),
+        PixelFormat::Gray8 => data[..n].iter().map(|&p| f32::from(p)).collect(),
+        PixelFormat::Rgb8 => (0..n).map(|i| luma(data[3 * i], data[3 * i + 1], data[3 * i + 2])).collect(),
+        PixelFormat::Rgba8 => (0..n).map(|i| luma(data[4 * i], data[4 * i + 1], data[4 * i + 2])).collect(),
     })
+}
+
+/// ITU-R 601 luma of one pixel, 0..255.
+#[inline(always)]
+pub(crate) fn luma(r: u8, g: u8, b: u8) -> f32 {
+    0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b)
 }
 
 /// Bilinear resize of a single-channel plane, `align_corners=false` semantics
@@ -65,13 +97,155 @@ pub fn resize_bilinear(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize) 
     out
 }
 
+/// Where each output column of a bilinear resize from `sw` to `dw` columns
+/// reads: the left of its two neighbouring source columns, and the fraction
+/// between them.
+///
+/// It depends on the column alone, so one table serves every row and channel.
+fn bilinear_columns(sw: usize, dw: usize) -> (Vec<u32>, Vec<f32>) {
+    let sx = sw as f32 / dw as f32;
+    (0..dw)
+        .map(|ox| {
+            let fx = ((ox as f32 + 0.5) * sx - 0.5).max(0.0);
+            let (fx_i, wx) = ffai_core::fastmath::floor_frac_nonneg(fx);
+            (fx_i.min(sw as u32 - 1), wx)
+        })
+        .unzip()
+}
+
+/// One channel of an interleaved `u8` row as `f32`, with its last value
+/// repeated once behind it: `out` is one longer than the row has pixels.
+///
+/// The repeat is the edge rule of the resize. The right neighbour of the last
+/// column is that column itself, and with the copy in place it is simply the
+/// next element, as it is for every other column.
+fn widen_channel(src: &[u8], bpp: usize, c: usize, out: &mut [f32]) {
+    let n = out.len() - 1;
+    debug_assert_eq!(src.len(), n * bpp);
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+    let mut done = 0;
+    #[cfg(target_arch = "x86_64")]
+    if (1..=4).contains(&bpp) && c < bpp && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was just detected.
+        #[allow(unsafe_code)]
+        unsafe {
+            done = widen_channel_avx2(src, bpp, c, out);
+        }
+    }
+    for (o, p) in out[done..n].iter_mut().zip(src[done * bpp..].chunks_exact(bpp)) {
+        *o = f32::from(p[c]);
+    }
+    out[n] = out[n - 1];
+}
+
+/// Eight pixels a step while whole 16-byte loads fit; returns how many pixels
+/// were written. A byte shuffle picks the channel out of four pixels and
+/// zero-extends it in the same instruction. `u8 -> f32` is exact.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+fn widen_channel_avx2(src: &[u8], bpp: usize, c: usize, out: &mut [f32]) -> usize {
+    use std::arch::x86_64::*;
+    assert!((1..=4).contains(&bpp) && c < bpp);
+    let pick: [i8; 16] =
+        std::array::from_fn(|i| if i % 4 == 0 { (c + i / 4 * bpp) as i8 } else { -1 });
+    // SAFETY: `pick` is sixteen bytes.
+    let pick = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(pick.as_ptr().cast()) });
+    let mut i = 0;
+    while i + 8 <= out.len() && (i + 4) * bpp + 16 <= src.len() {
+        // SAFETY: the loop condition bounds the second, higher load by the end
+        // of `src` and the store by the end of `out`.
+        unsafe {
+            let p = src.as_ptr().add(i * bpp);
+            let px = _mm256_inserti128_si256::<1>(
+                _mm256_castsi128_si256(_mm_loadu_si128(p.cast())),
+                _mm_loadu_si128(p.add(4 * bpp).cast()),
+            );
+            let v = _mm256_cvtepi32_ps(_mm256_shuffle_epi8(px, pick));
+            _mm256_storeu_ps(out.as_mut_ptr().add(i), v);
+        }
+        i += 8;
+    }
+    i
+}
+
+/// One output row of a bilinear resize from its two source rows, each padded
+/// by [`widen_channel`]'s repeat. The scalar form, and the oracle of the lanes.
+fn bilinear_row(row0: &[f32], row1: &[f32], left: &[u32], wx: &[f32], wy: f32, out: &mut [f32]) {
+    for ((d, &x), &wx) in out.iter_mut().zip(left).zip(wx) {
+        let x = x as usize;
+        let top = row0[x] * (1.0 - wx) + row0[x + 1] * wx;
+        let bot = row1[x] * (1.0 - wx) + row1[x + 1] * wx;
+        *d = top * (1.0 - wy) + bot * wy;
+    }
+}
+
+/// [`bilinear_row`] eight columns a step; returns how many it wrote.
+///
+/// The two neighbours of a column are adjacent, so one 8-byte load fetches
+/// both and a shuffle sorts the lefts from the rights: eight loads a row, and
+/// no gather, which would take four and is slow on several cores. Products
+/// and sums are the scalar ones, unfused, in the same order: the same bits.
+/// aarch64 and wasm32 keep the scalar row.
+///
+/// # Safety
+/// The CPU must support AVX2, and every entry of `left` must be below the last
+/// index of both rows. (`left`, `wx` and `out` may have any lengths.)
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+unsafe fn bilinear_row_avx2(
+    row0: &[f32],
+    row1: &[f32],
+    left: &[u32],
+    wx: &[f32],
+    wy: f32,
+    out: &mut [f32],
+) -> usize {
+    use std::arch::x86_64::*;
+    let one = _mm256_set1_ps(1.0);
+    let (vwy, vwy1) = (_mm256_set1_ps(wy), _mm256_set1_ps(1.0 - wy));
+    // `(left values, right values)` of the eight columns `x`.
+    let neighbours = |row: &[f32], x: &[u32; 8]| {
+        let two = |i: usize| {
+            // SAFETY: the caller's contract puts every entry of `left` below
+            // the row's last index, so element `x` and the one after it are
+            // both inside.
+            let at = |i: usize| unsafe {
+                row.as_ptr().add(x[i] as usize).cast::<f64>().read_unaligned()
+            };
+            _mm_castpd_ps(_mm_set_pd(at(i + 1), at(i)))
+        };
+        let (a, b) = (_mm256_set_m128(two(4), two(0)), _mm256_set_m128(two(6), two(2)));
+        (_mm256_shuffle_ps::<0b10_00_10_00>(a, b), _mm256_shuffle_ps::<0b11_01_11_01>(a, b))
+    };
+    let mut done = 0;
+    let blocks = left.as_chunks::<8>().0.iter().zip(wx.as_chunks::<8>().0);
+    for ((x, wx), out) in blocks.zip(out.as_chunks_mut::<8>().0) {
+        debug_assert!(x.iter().all(|&x| (x as usize) + 1 < row0.len().min(row1.len())));
+        // SAFETY: `wx` is eight floats.
+        let w = unsafe { _mm256_loadu_ps(wx.as_ptr()) };
+        let w1 = _mm256_sub_ps(one, w);
+        let mix = |row: &[f32]| {
+            let (l, r) = neighbours(row, x);
+            _mm256_add_ps(_mm256_mul_ps(l, w1), _mm256_mul_ps(r, w))
+        };
+        let (top, bot) = (mix(row0), mix(row1));
+        let v = _mm256_add_ps(_mm256_mul_ps(top, vwy1), _mm256_mul_ps(bot, vwy));
+        // SAFETY: `out` is eight floats.
+        unsafe { _mm256_storeu_ps(out.as_mut_ptr(), v) };
+        done += 8;
+    }
+    done
+}
+
 /// Bilinear resize that samples ONE CHANNEL of an interleaved `u8` image
 /// directly, without materialising an `f32` plane of the source first.
 ///
 /// Arithmetically identical to `resize_bilinear(&plane, ..)` where
 /// `plane[i] = f32::from(src[i * bpp + c])`: `u8 -> f32` is exact, and the same
 /// four taps are combined by the same operations in the same order — the
-/// `mobiledet_matches_plane_path` test asserts that bit for bit rather than
+/// `resize_u8_matches_plane_path` test asserts that bit for bit rather than
 /// trusting the argument.
 ///
 /// What it saves is the plane. `mobiledet_input` built one per channel, three
@@ -88,34 +262,55 @@ pub fn resize_bilinear_u8(
     dw: usize,
     dh: usize,
 ) -> Vec<f32> {
-    let sx = sw as f32 / dw as f32;
     let sy = sh as f32 / dh as f32;
-    // The channel must be inside the pixel, and saying so is not defensive
-    // tidying: it is the fact that lets the compiler prove `x * bpp + c` is
-    // inside a row of `sw * bpp` bytes and drop the per-pixel bounds check.
     assert!(c < bpp, "channel {c} is outside a {bpp}-byte pixel");
+    let (left, wx) = bilinear_columns(sw, dw);
+    // What the unchecked loads of the vector row rely on: with the repeated
+    // last value, `x` and `x + 1` are both inside a widened row.
+    assert!(left.iter().all(|&x| (x as usize) < sw));
+    #[cfg(target_arch = "x86_64")]
+    let lanes = std::arch::is_x86_feature_detected!("avx2");
+    // The two source rows in use, widened to `f32` once each: neighbouring
+    // output rows read the same ones, and an output pixel reads four samples
+    // where a source pixel is converted once.
+    let mut rows = [vec![0f32; sw + 1], vec![0f32; sw + 1]];
+    let mut have = [usize::MAX; 2];
+    let load = |y: usize, row: &mut [f32]| {
+        widen_channel(&src[y * sw * bpp..][..sw * bpp], bpp, c, row);
+    };
     let mut out = vec![0f32; dw * dh];
     for oy in 0..dh {
         let fy = ((oy as f32 + 0.5) * sy - 0.5).max(0.0);
         let (fy_i, wy) = ffai_core::fastmath::floor_frac_nonneg(fy);
         let y0 = (fy_i as usize).min(sh - 1);
         let y1 = (y0 + 1).min(sh - 1);
-        // Interleaved rows of EXACTLY `sw * bpp` bytes. With `c < bpp` asserted
-        // and `x < sw`, `x * bpp + c` is inside the row by construction.
-        let row0 = &src[y0 * sw * bpp..][..sw * bpp];
-        let row1 = &src[y1 * sw * bpp..][..sw * bpp];
-        let drow = &mut out[oy * dw..][..dw];
-        let at0 = |x: usize| f32::from(row0[x * bpp + c]);
-        let at1 = |x: usize| f32::from(row1[x * bpp + c]);
-        for ox in 0..dw {
-            let fx = ((ox as f32 + 0.5) * sx - 0.5).max(0.0);
-            let (fx_i, wx) = ffai_core::fastmath::floor_frac_nonneg(fx);
-            let x0 = (fx_i as usize).min(sw - 1);
-            let x1 = (x0 + 1).min(sw - 1);
-            let top = at0(x0) * (1.0 - wx) + at0(x1) * wx;
-            let bot = at1(x0) * (1.0 - wx) + at1(x1) * wx;
-            drow[ox] = top * (1.0 - wy) + bot * wy;
+        if have[0] != y0 {
+            if have[1] == y0 {
+                rows.swap(0, 1);
+                have.swap(0, 1);
+            } else {
+                load(y0, &mut rows[0]);
+                have[0] = y0;
+            }
         }
+        if y1 != y0 && have[1] != y1 {
+            load(y1, &mut rows[1]);
+            have[1] = y1;
+        }
+        let (row0, row1) = (&rows[0], if y1 == y0 { &rows[0] } else { &rows[1] });
+        let drow = &mut out[oy * dw..][..dw];
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+        let mut done = 0;
+        #[cfg(target_arch = "x86_64")]
+        if lanes {
+            // SAFETY: AVX2 was detected above, and every entry of `left` is
+            // below `sw`, the last index of both rows.
+            #[allow(unsafe_code)]
+            unsafe {
+                done = bilinear_row_avx2(row0, row1, &left, &wx, wy, drow);
+            }
+        }
+        bilinear_row(row0, row1, &left[done..], &wx[done..], wy, &mut drow[done..]);
     }
     out
 }
@@ -143,26 +338,42 @@ pub fn resize_bicubic(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize) -
     let sx = sw as f32 / dw as f32;
     let sy = sh as f32 / dh as f32;
     let clamp = |v: i64, n: usize| v.clamp(0, n as i64 - 1) as usize;
+    // Where a column samples and with what weights is the same in every row:
+    // worked out once, not `dh` times.
+    let columns: Vec<(usize, [f32; 4])> = (0..dw)
+        .map(|ox| {
+            let fx = (ox as f32 + 0.5) * sx - 0.5;
+            let x0 = i64::from(ffai_core::fastmath::floor_i32(fx));
+            let wx = std::array::from_fn(|k| kernel(fx - (x0 - 1 + k as i64) as f32));
+            // As a column of `wide`, below. `fx > -0.5` always, so the first
+            // tap is at -2 or right of it.
+            (((x0 - 1).clamp(-2, sw as i64) + 2) as usize, wx)
+        })
+        .collect();
+    // Each source row between copies of its end pixels, so that the four taps
+    // of any column are neighbours and no tap needs a clamp of its own.
+    let stride = sw + 6;
+    let mut wide = Vec::with_capacity(sh * stride);
+    for row in src[..sw * sh].chunks_exact(sw) {
+        wide.extend_from_slice(&[row[0]; 2]);
+        wide.extend_from_slice(row);
+        wide.extend_from_slice(&[row[sw - 1]; 4]);
+    }
     let mut out = vec![0f32; dw * dh];
-    for oy in 0..dh {
+    for (oy, drow) in out.chunks_exact_mut(dw).enumerate() {
         let fy = (oy as f32 + 0.5) * sy - 0.5;
         let y0 = i64::from(ffai_core::fastmath::floor_i32(fy));
         let wy: [f32; 4] = std::array::from_fn(|k| kernel(fy - (y0 - 1 + k as i64) as f32));
-        let drow = &mut out[oy * dw..][..dw];
-        for ox in 0..dw {
-            let fx = (ox as f32 + 0.5) * sx - 0.5;
-            let x0 = i64::from(ffai_core::fastmath::floor_i32(fx));
-            let wx: [f32; 4] = std::array::from_fn(|k| kernel(fx - (x0 - 1 + k as i64) as f32));
+        let rows: [&[f32]; 4] =
+            std::array::from_fn(|k| &wide[clamp(y0 - 1 + k as i64, sh) * stride..][..stride]);
+        for (d, (at, wx)) in drow.iter_mut().zip(&columns) {
             let mut acc = 0f32;
-            for (ky, wyv) in wy.iter().enumerate() {
-                // A row slice of exactly `sw`; `clamp(_, sw)` cannot exceed
-                // `sw - 1`, so the tap index is provably inside it.
-                let row = &src[clamp(y0 - 1 + ky as i64, sh) * sw..][..sw];
-                for (kx, wxv) in wx.iter().enumerate() {
-                    acc += row[clamp(x0 - 1 + kx as i64, sw)] * wyv * wxv;
+            for (row, wyv) in rows.iter().zip(&wy) {
+                for (v, wxv) in row[*at..][..4].iter().zip(wx) {
+                    acc += v * wyv * wxv;
                 }
             }
-            drow[ox] = acc;
+            *d = acc;
         }
     }
     out
@@ -191,6 +402,9 @@ pub fn craft_input_scaled(
     device: &Device,
 ) -> Result<(Tensor, f32)> {
     const CANVAS: f32 = 2560.0;
+    if w == 0 || h == 0 {
+        return Err(Error::Other(format!("a {w}x{h} plane has no pixels")));
+    }
     let long_side = w.max(h) as f32;
     let scale = requested.min(CANVAS / long_side);
 
@@ -289,8 +503,28 @@ pub fn is_reversed(crop: &[f32], w: usize, h: usize) -> bool {
     ring + 16.0 < all
 }
 
+/// The `k`-th smallest value of `v`, which is what `v[k]` holds after a sort by
+/// `total_cmp`. Reorders `v`.
+pub(crate) fn nth_smallest(v: &mut [f32], k: usize) -> f32 {
+    *v.select_nth_unstable_by(k, f32::total_cmp).1
+}
+
+/// The grey level a fiftieth of the crop lies below, and the one a fiftieth
+/// lies above.
+fn spread_2_98(mut v: Vec<f32>) -> (f32, f32) {
+    let (lo, hi) = (v.len() / 50, v.len() - 1 - v.len() / 50);
+    let top = nth_smallest(&mut v, hi);
+    // Everything before `hi` is no larger than it, so the low one is in there
+    // (or is the same element, in a crop of one or two pixels).
+    let low = if lo < hi { nth_smallest(&mut v[..hi], lo) } else { top };
+    (low, top)
+}
+
 /// The CRNN tensor for an already-extracted patch (straight or straightened).
 pub fn crnn_input_patch(crop: &[f32], cw: usize, ch: usize, device: &Device) -> Result<Tensor> {
+    if cw == 0 || ch == 0 {
+        return Err(Error::Other("degenerate crop".into()));
+    }
     // POLARITY (§8.146). The recognizer is trained on dark ink over light paper;
     // a reversed heading is a different image to it, not a stylistic variant.
     // §8.145 measured those crops at mean confidence 0.916 against 0.972
@@ -334,10 +568,7 @@ pub fn crnn_input_patch(crop: &[f32], cw: usize, ch: usize, device: &Device) -> 
         };
         // Percentile anchors, not min/max: a single dust speck or blown
         // highlight would otherwise set the whole scale.
-        let mut sorted = flipped.clone();
-        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let lo = sorted[sorted.len() / 50];
-        let hi = sorted[sorted.len() - 1 - sorted.len() / 50];
+        let (lo, hi) = spread_2_98(flipped.clone());
         // Stretch ONLY a crop that is actually compressed (§8.149).
         //
         // The first cut stretched every crop, and a crop already spanning
@@ -504,6 +735,7 @@ pub fn split_ink_words(
 /// across threshold sweeps — the threshold-insensitivity was the tell).
 /// Same scale/pad/normalize contract as `craft_input`.
 pub fn craft_input_color(img: &ImageBuffer, device: &Device) -> Result<(Tensor, f32)> {
+    checked_pixels(img)?;
     let (w, h) = (img.width as usize, img.height as usize);
     let bpp = img.format.bytes_per_pixel();
     if bpp == 1 {
@@ -535,49 +767,6 @@ pub fn craft_input_color(img: &ImageBuffer, device: &Device) -> Result<(Tensor, 
     Ok((t, scale))
 }
 
-/// Input for PP-OCRv5 mobile-det, reproducing `DetResizeForTest`'s policy.
-///
-/// Returns the tensor and the per-axis scale from source to network pixels,
-/// which the postprocess needs to map boxes back. The axes scale
-/// independently — paddle resizes straight to the /32-rounded size rather than
-/// resizing proportionally and padding, so `sx != sy` in general.
-///
-/// ## The policy had a floor and no ceiling
-///
-/// `min_side` brings a SMALL image up. Nothing brought a LARGE one down except
-/// `max_side`, and `max_side` only watches the LONG side — so a 3000x4000 phone
-/// photo sits exactly at the 4000 cap and reaches the detector at 12 MP, every
-/// pixel of it above the ~736 short side the network works at. `max_short`
-/// (`FFAI_DET_MAX_SHORT`, or [`set_det_max_short`] where there is no
-/// environment) is the missing ceiling, and floor and ceiling now bound the
-/// SAME quantity: the short side lands in `[min_side, max_short]`.
-///
-/// **It defaults to 1280, and the section below is why it is not 736.** The
-/// aggressive form of this idea — cap the LONG side, as `PaddleOCR`'s own
-/// `limit_type='max', limit_side_len=960` does — is the arm that destroyed a
-/// receipt here, and a 736 short-side ceiling reproduces that failure at
-/// smaller magnitude on both gated corpora. [`DET_MAX_SHORT_DEFAULT`] carries
-/// the table that chose 1280 instead.
-///
-/// ## The policy is a MINIMUM side, not a maximum, and that is the whole ball game
-///
-/// The obvious reading of `inference.yml` — "`resize_long`: 960", so scale the
-/// long side to 960 — is wrong, and wrong by a factor of 17 in pixel count.
-/// The reference resizes only to bring the SHORT side UP to `min_side`, leaves
-/// larger images alone, and then caps the long side at `max_side`. A 2376x4224
-/// receipt therefore reaches the detector at 2240x4000, not 544x960.
-///
-/// Measured, not inferred: the reference logs
-/// `Resized image size (2376x4224) exceeds max_side_limit of 4000`, which can
-/// only happen if the ratio was still 1.0 when the cap was applied. Running our
-/// port at 544x960 merged an entire receipt into one 1903x1781 blob — and so
-/// did paddle's own postprocess on paddle's own probability map at that size.
-/// The detector was never the problem; the input was.
-///
-/// One faithful oddity, deliberate: channels are **BGR**. `PaddleOCR` decodes BGR
-/// and then normalizes with `ImageNet`'s *RGB* statistics, so mean 0.485 lands on
-/// the blue channel. It looks like a bug and is not one — it is what these
-/// weights were trained against.
 /// Programmatic override for [`det_max_short`], for targets with no environment.
 ///
 /// `std::env::var` returns `Err` on `wasm32-unknown-unknown` — every `FFAI_*`
@@ -706,6 +895,49 @@ fn det_max_up() -> f32 {
 /// the LIVE record is untouched.
 pub const DET_MAX_UP_DEFAULT: f32 = 4.0;
 
+/// Input for PP-OCRv5 mobile-det, reproducing `DetResizeForTest`'s policy.
+///
+/// Returns the tensor and the per-axis scale from source to network pixels,
+/// which the postprocess needs to map boxes back. The axes scale
+/// independently — paddle resizes straight to the /32-rounded size rather than
+/// resizing proportionally and padding, so `sx != sy` in general.
+///
+/// ## The policy had a floor and no ceiling
+///
+/// `min_side` brings a SMALL image up. Nothing brought a LARGE one down except
+/// `max_side`, and `max_side` only watches the LONG side — so a 3000x4000 phone
+/// photo sits exactly at the 4000 cap and reaches the detector at 12 MP, every
+/// pixel of it above the ~736 short side the network works at. `max_short`
+/// (`FFAI_DET_MAX_SHORT`, or [`set_det_max_short`] where there is no
+/// environment) is the missing ceiling, and floor and ceiling now bound the
+/// SAME quantity: the short side lands in `[min_side, max_short]`.
+///
+/// **It defaults to 1280, and the section below is why it is not 736.** The
+/// aggressive form of this idea — cap the LONG side, as `PaddleOCR`'s own
+/// `limit_type='max', limit_side_len=960` does — is the arm that destroyed a
+/// receipt here, and a 736 short-side ceiling reproduces that failure at
+/// smaller magnitude on both gated corpora. [`DET_MAX_SHORT_DEFAULT`] carries
+/// the table that chose 1280 instead.
+///
+/// ## The policy is a MINIMUM side, not a maximum, and that is the whole ball game
+///
+/// The obvious reading of `inference.yml` — "`resize_long`: 960", so scale the
+/// long side to 960 — is wrong, and wrong by a factor of 17 in pixel count.
+/// The reference resizes only to bring the SHORT side UP to `min_side`, leaves
+/// larger images alone, and then caps the long side at `max_side`. A 2376x4224
+/// receipt therefore reaches the detector at 2240x4000, not 544x960.
+///
+/// Measured, not inferred: the reference logs
+/// `Resized image size (2376x4224) exceeds max_side_limit of 4000`, which can
+/// only happen if the ratio was still 1.0 when the cap was applied. Running our
+/// port at 544x960 merged an entire receipt into one 1903x1781 blob — and so
+/// did paddle's own postprocess on paddle's own probability map at that size.
+/// The detector was never the problem; the input was.
+///
+/// One faithful oddity, deliberate: channels are **BGR**. `PaddleOCR` decodes BGR
+/// and then normalizes with `ImageNet`'s *RGB* statistics, so mean 0.485 lands on
+/// the blue channel. It looks like a bug and is not one — it is what these
+/// weights were trained against.
 pub fn mobiledet_input(
     img: &ImageBuffer,
     min_side: usize,
@@ -714,6 +946,7 @@ pub fn mobiledet_input(
     const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
     const STD: [f32; 3] = [0.229, 0.224, 0.225];
 
+    checked_pixels(img)?;
     let (w, h) = (img.width as usize, img.height as usize);
     let max_side = det_max_side();
 
@@ -746,10 +979,14 @@ pub fn mobiledet_input(
 
     let bpp = img.format.bytes_per_pixel();
     let mut chw = vec![0f32; 3 * cw * ch];
+    let mut resized = Vec::new();
     for c in 0..3 {
-        // Tensor channel 0 is blue; a grey source replicates its single plane.
-        let src_c = if bpp == 1 { 0 } else { 2 - c };
-        let resized = resize_bilinear_u8(&img.data, bpp, src_c, w, h, cw, ch);
+        // Tensor channel 0 is blue. A grey source has one plane for all three,
+        // so it is resized once and only the normalisation differs.
+        if bpp != 1 || c == 0 {
+            let src_c = if bpp == 1 { 0 } else { 2 - c };
+            resized = resize_bilinear_u8(&img.data, bpp, src_c, w, h, cw, ch);
+        }
         let (mean, std) = (MEAN[c], STD[c]);
         let dst = &mut chw[c * cw * ch..(c + 1) * cw * ch];
         for (d, &s) in dst.iter_mut().zip(&resized) {
@@ -774,6 +1011,167 @@ pub fn ok<T>(r: CandleResult<T>) -> Result<T> {
 mod tests {
     use super::*;
 
+    /// The column table and the padded rows against the resize written out per
+    /// pixel, to the bit.
+    #[test]
+    fn bicubic_matches_the_per_pixel_form() {
+        /// The resize as it was: position and weights worked out per pixel,
+        /// and a clamp on every tap.
+        fn per_pixel(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<f32> {
+            fn kernel(x: f32) -> f32 {
+                const A: f32 = -0.5;
+                let x = x.abs();
+                if x < 1.0 {
+                    (A + 2.0) * x * x * x - (A + 3.0) * x * x + 1.0
+                } else if x < 2.0 {
+                    A * x * x * x - 5.0 * A * x * x + 8.0 * A * x - 4.0 * A
+                } else {
+                    0.0
+                }
+            }
+            let (sx, sy) = (sw as f32 / dw as f32, sh as f32 / dh as f32);
+            let tap = |f: f32, k: i64| f.floor() as i64 - 1 + k;
+            let clamp = |v: i64, n: usize| v.clamp(0, n as i64 - 1) as usize;
+            let mut out = Vec::new();
+            for oy in 0..dh {
+                let fy = (oy as f32 + 0.5) * sy - 0.5;
+                for ox in 0..dw {
+                    let fx = (ox as f32 + 0.5) * sx - 0.5;
+                    let mut acc = 0f32;
+                    for ky in 0..4 {
+                        for kx in 0..4 {
+                            acc += src[clamp(tap(fy, ky), sh) * sw + clamp(tap(fx, kx), sw)]
+                                * kernel(fy - tap(fy, ky) as f32)
+                                * kernel(fx - tap(fx, kx) as f32);
+                        }
+                    }
+                    out.push(acc);
+                }
+            }
+            out
+        }
+        for (sw, sh, dw, dh) in
+            [(1, 1, 8, 64), (2, 3, 9, 64), (37, 21, 113, 64), (150, 90, 107, 64), (400, 64, 31, 64), (5, 200, 8, 64)]
+        {
+            let src: Vec<f32> = (0..sw * sh).map(|i| ((i * 7919) % 256) as f32).collect();
+            let (got, want) = (resize_bicubic(&src, sw, sh, dw, dh), per_pixel(&src, sw, sh, dw, dh));
+            assert_eq!(got.len(), want.len());
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(g.to_bits(), w.to_bits(), "{sw}x{sh} -> {dw}x{dh}, pixel {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_spread_is_the_sorted_crops() {
+        for n in [1usize, 2, 3, 49, 50, 51, 100, 101, 4096] {
+            let v: Vec<f32> = (0..n).map(|i| ((i * 7919) % 256) as f32 * 0.7).collect();
+            let mut s = v.clone();
+            s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let (lo, hi) = spread_2_98(v);
+            assert_eq!(lo.to_bits(), s[n / 50].to_bits(), "{n}");
+            assert_eq!(hi.to_bits(), s[n - 1 - n / 50].to_bits(), "{n}");
+        }
+    }
+
+    #[test]
+    fn gray_matches_the_indexed_loop() {
+        let (w, h) = (13u32, 7u32);
+        let n = (w * h) as usize;
+        for (format, bpp) in [(PixelFormat::Rgb8, 3), (PixelFormat::Rgba8, 4)] {
+            // One spare byte: a longer buffer than the size claims is legal.
+            let data: Vec<u8> = (0..=n * bpp).map(|i| (i * 167 + i / 5) as u8).collect();
+            let img = ImageBuffer { width: w, height: h, format, data: data.clone() };
+            let got = to_gray_f32(&img).unwrap();
+            assert_eq!(got.len(), n);
+            for (i, g) in got.iter().enumerate() {
+                let want = 0.299 * f32::from(data[bpp * i])
+                    + 0.587 * f32::from(data[bpp * i + 1])
+                    + 0.114 * f32::from(data[bpp * i + 2]);
+                assert_eq!(g.to_bits(), want.to_bits(), "{format:?} pixel {i}");
+            }
+        }
+    }
+
+    /// A size the buffer does not back is an error in every format, also when
+    /// the number of pixels does not fit 32 bits (this one wraps to zero).
+    #[test]
+    fn gray_refuses_a_size_the_buffer_does_not_back() {
+        for format in [PixelFormat::Gray8, PixelFormat::Rgb8, PixelFormat::Rgba8] {
+            for (width, height) in [(1 << 16, 1 << 16), (4, 4)] {
+                let img = ImageBuffer { width, height, format, data: vec![7; 12] };
+                assert!(to_gray_f32(&img).is_err(), "{width}x{height} {format:?}");
+            }
+            let img = ImageBuffer { width: 3, height: 1, format, data: vec![7; 12] };
+            assert!(to_gray_f32(&img).is_ok(), "3x1 {format:?}");
+        }
+    }
+
+    /// Bytes behind the last pixel are not pixels: the plane is as large as the
+    /// image in every format, and the ink of a line is found where it is.
+    #[test]
+    fn spare_bytes_are_not_in_the_gray_plane() {
+        // Black on white, columns 90..95 of 200, and more black behind the end.
+        let (w, h) = (200usize, 8usize);
+        let line: Vec<u8> = (0..w * h).map(|i| if (90..95).contains(&(i % w)) { 0 } else { 255 }).collect();
+        for (format, bpp) in [(PixelFormat::Gray8, 1), (PixelFormat::Rgb8, 3), (PixelFormat::Rgba8, 4)] {
+            let mut data: Vec<u8> = line.iter().flat_map(|&p| std::iter::repeat_n(p, bpp)).collect();
+            data.resize(data.len() + 9000, 0);
+            let img = ImageBuffer { width: w as u32, height: h as u32, format, data };
+            let gray = to_gray_f32(&img).unwrap();
+            assert_eq!(gray.len(), w * h, "{format:?}");
+            assert_eq!(ink_extent(&gray, w, h), (74, 111), "{format:?}");
+        }
+    }
+
+    /// Both detector inputs refuse a buffer shorter than the size claims.
+    #[test]
+    fn detector_inputs_refuse_a_size_the_buffer_does_not_back() {
+        for format in [PixelFormat::Gray8, PixelFormat::Rgb8, PixelFormat::Rgba8] {
+            let img = ImageBuffer { width: 4, height: 4, format, data: vec![7; 12] };
+            assert!(craft_input_color(&img, &Device::Cpu).is_err(), "{format:?}");
+            assert!(mobiledet_input(&img, 32, &Device::Cpu).is_err(), "{format:?}");
+        }
+    }
+
+    /// No network's input can be made of an image without pixels.
+    #[test]
+    fn an_image_without_pixels_is_an_error() {
+        let d = Device::Cpu;
+        for (width, height) in [(0u32, 0u32), (100, 0), (0, 100)] {
+            for format in [PixelFormat::Gray8, PixelFormat::Rgb8, PixelFormat::Rgba8] {
+                let img = ImageBuffer { width, height, format, data: vec![] };
+                assert!(checked_pixels(&img).is_err(), "{width}x{height} {format:?}");
+                assert!(mobiledet_input(&img, 32, &d).is_err(), "{width}x{height} {format:?}");
+                assert!(craft_input_color(&img, &d).is_err(), "{width}x{height} {format:?}");
+            }
+            let (w, h) = (width as usize, height as usize);
+            assert!(craft_input(&[], w, h, &d).is_err(), "{w}x{h}");
+            assert!(crnn_input_patch(&[], w, h, &d).is_err(), "{w}x{h}");
+            assert!(crate::parseq::parseq_input(&[], w, h, &d).is_err(), "{w}x{h}");
+        }
+    }
+
+    /// A grey page reaches the detector exactly as the same page stored as RGB
+    /// does, though its plane is resized once and not three times.
+    #[test]
+    fn a_grey_page_is_the_rgb_page_with_equal_channels() {
+        let (w, h) = (61u32, 47u32);
+        let gray: Vec<u8> = (0..w * h).map(|i| ((i * 73 + i / 7) % 253) as u8).collect();
+        let rgb: Vec<u8> = gray.iter().flat_map(|&p| [p; 3]).collect();
+        let input = |format, data| {
+            let img = ImageBuffer { width: w, height: h, format, data };
+            let (t, sx, sy) = mobiledet_input(&img, 96, &Device::Cpu).unwrap();
+            let v = t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            (t.dims().to_vec(), sx, sy, v.iter().map(|v| v.to_bits()).collect::<Vec<_>>())
+        };
+        let (a, b) = (input(PixelFormat::Gray8, gray), input(PixelFormat::Rgb8, rgb));
+        assert!(a == b);
+        // The three channels differ by their normalisation, so none is missing.
+        let n = a.3.len() / 3;
+        assert!(a.3[..n] != a.3[n..2 * n] && a.3[n..2 * n] != a.3[2 * n..]);
+    }
+
     /// `resize_bilinear_u8` must be BIT-identical to materialising the plane
     /// and calling `resize_bilinear` — the claim its doc comment makes, and the
     /// only reason it is allowed to replace that path silently.
@@ -789,11 +1187,62 @@ mod tests {
             for c in 0..bpp {
                 let plane: Vec<f32> =
                     (0..sw * sh).map(|i| f32::from(src[i * bpp + c])).collect();
-                for (dw, dh) in [(64usize, 96usize), (16, 8), (sw, sh)] {
+                for (dw, dh) in [(64usize, 96usize), (16, 8), (sw, sh), (53, 31), (7, 5), (300, 23)] {
                     let want = resize_bilinear(&plane, sw, sh, dw, dh);
                     let got = resize_bilinear_u8(&src, bpp, c, sw, sh, dw, dh);
                     assert_eq!(want, got, "bpp {bpp} channel {c} -> {dw}x{dh}");
                 }
+            }
+        }
+    }
+
+    /// The same comparison on images only a few pixels wide or high, where the
+    /// clamped edges are most of what is read.
+    #[test]
+    fn resize_u8_matches_plane_path_on_slivers() {
+        for (sw, sh) in [(1usize, 1usize), (1, 9), (2, 3), (9, 1), (8, 2)] {
+            for bpp in [1usize, 3, 4] {
+                let src: Vec<u8> = (0..sw * sh * bpp).map(|i| (i * 91 % 256) as u8).collect();
+                let c = bpp - 1;
+                let plane: Vec<f32> = (0..sw * sh).map(|i| f32::from(src[i * bpp + c])).collect();
+                for (dw, dh) in [(33usize, 17usize), (8, 1), (1, 1)] {
+                    let want = resize_bilinear(&plane, sw, sh, dw, dh);
+                    let got = resize_bilinear_u8(&src, bpp, c, sw, sh, dw, dh);
+                    assert_eq!(want, got, "{sw}x{sh}x{bpp} -> {dw}x{dh}");
+                }
+            }
+        }
+    }
+
+    /// The row helpers' lanes against their scalar forms, to the bit.
+    #[test]
+    fn bilinear_row_and_widen_match_scalar() {
+        let n = 61usize;
+        for bpp in 1..=4usize {
+            let src: Vec<u8> = (0..n * bpp).map(|i| (i * 173 % 256) as u8).collect();
+            for c in 0..bpp {
+                let mut got = vec![-1f32; n + 1];
+                widen_channel(&src, bpp, c, &mut got);
+                let mut want: Vec<f32> = src.chunks_exact(bpp).map(|p| f32::from(p[c])).collect();
+                want.push(want[n - 1]);
+                assert_eq!(got, want, "bpp {bpp} channel {c}");
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            let row = |k: usize| -> Vec<f32> { (0..=n).map(|i| (i * k % 256) as f32).collect() };
+            let (row0, row1) = (row(37), row(91));
+            let (left, wx) = bilinear_columns(n, 100);
+            assert!(left.iter().all(|&x| (x as usize) < n));
+            let mut want = vec![0f32; 100];
+            bilinear_row(&row0, &row1, &left, &wx, 0.300_1, &mut want);
+            let mut got = vec![0f32; 100];
+            // SAFETY: AVX2 was detected and the table was checked above.
+            #[allow(unsafe_code)]
+            let done = unsafe { bilinear_row_avx2(&row0, &row1, &left, &wx, 0.300_1, &mut got) };
+            assert_eq!(done, 96);
+            for (g, w) in got[..done].iter().zip(&want) {
+                assert_eq!(g.to_bits(), w.to_bits());
             }
         }
     }

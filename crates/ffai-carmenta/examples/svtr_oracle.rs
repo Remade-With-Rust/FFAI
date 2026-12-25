@@ -14,10 +14,11 @@ fn read_f32(p: &PathBuf) -> Vec<f32> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let fix = PathBuf::from("corpora/refs/fixtures");
-    // LOCALAPPDATA is where `carmenta_svtr_prepare.py` writes; no new dep.
-    let weights = PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default())
-        .join("ffai/models/ppocrv5-mobile-rec/rec.safetensors");
+    // `FFAI_FIXTURES` and `FFAI_CACHE` let a checkout without the untracked
+    // corpora, on any OS, run the same comparison.
+    let fix = std::env::var_os("FFAI_FIXTURES")
+        .map_or_else(|| PathBuf::from("corpora/refs/fixtures"), PathBuf::from);
+    let weights = ffai_models::cache_dir().join("models/ppocrv5-mobile-rec/rec.safetensors");
     let dev = Device::Cpu;
     let m = ffai_carmenta::svtr::load(&weights, &dev, 18385)?;
 

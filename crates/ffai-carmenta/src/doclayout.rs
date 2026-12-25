@@ -114,6 +114,7 @@ impl DocLayout {
     /// step, and the difference would show up as a silent coordinate drift
     /// between the layout boxes and the text boxes they are meant to contain.
     fn input(&self, img: &ImageBuffer) -> Result<Tensor> {
+        crate::image::checked_pixels(img)?;
         let (w, h) = (img.width as usize, img.height as usize);
         let bpp = img.format.bytes_per_pixel();
         let mut chw = vec![0f32; 3 * SIDE * SIDE];
@@ -234,4 +235,24 @@ fn nms(mut c: Vec<Region>, iou_thr: f32) -> Vec<Region> {
         keep.push(r);
     }
     keep
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A crop whose buffer is shorter than its size claims, or whose size has
+    /// no pixels, is refused before a pixel is read. The model is an empty graph: it never gets to run.
+    #[test]
+    fn a_short_buffer_is_an_error() {
+        let arch = serde_json::from_str(r#"{"name": "empty", "nodes": []}"#).unwrap();
+        let graph = crate::onnx_graph::Graph { arch, weights: HashMap::new() };
+        let model = DocLayout { graph, device: Device::Cpu };
+        let format = ffai_core::types::PixelFormat::Rgb8;
+        for (height, want) in [(4, "needs 16 pixels"), (0, "has no pixels")] {
+            let img = ImageBuffer { width: 4, height, format, data: vec![7; 12] };
+            let e = model.detect(&img, 0.5, 0.5).unwrap_err().to_string();
+            assert!(e.contains(want), "{e}");
+        }
+    }
 }

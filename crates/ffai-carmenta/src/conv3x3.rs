@@ -43,6 +43,8 @@
 //!
 //! The scalar path is the oracle and the fallback on any non-AVX2 CPU.
 
+use std::mem::MaybeUninit;
+
 use candle_core::{CpuStorage, CustomOp2, Layout, Result, Shape, Tensor};
 use candle_nn::Conv2d;
 
@@ -60,20 +62,39 @@ use candle_nn::Conv2d;
 /// oracle also caught the subtler trap: zeroing a reused buffer only when it
 /// GROWS is wrong, because a later narrower call has a smaller stride and its
 /// padding positions still hold the previous call's interior.
+///
+/// So the buffer is a fresh one, and what is written into it here is each
+/// position ONCE: the image row, and zeros in the border only. The free zero
+/// pages above are what the first call of a process gets; the later ones get a
+/// block that was just freed, which `vec![0f32; n]` clears by hand.
 fn pad(inp: &[f32], c_in: usize, h: usize, w: usize) -> Vec<f32> {
     let sw = w + 2;
-    let mut out = vec![0f32; c_in * (h + 3) * sw];
-    for c in 0..c_in {
-        for y in 0..h {
-            let src = c * h * w + y * w;
-            let dst = c * (h + 3) * sw + (y + 1) * sw + 1;
-            out[dst..dst + w].copy_from_slice(&inp[src..src + w]);
-        }
+    let zero = MaybeUninit::new(0f32);
+    let inp = &inp[..c_in * h * w];
+    // SAFETY: a plane is `sw + 1` zeros, `h` rows of `w` samples and two zeros,
+    // and zeros to its end; the loop writes the three parts one after another,
+    // for each of the `c_in` planes that make up the buffer.
+    #[allow(unsafe_code)]
+    unsafe {
+        crate::uninit::vec_filled_by(c_in * (h + 3) * sw, |out| {
+            for (c, plane) in out.chunks_exact_mut((h + 3) * sw).enumerate() {
+                let (above, rest) = plane.split_at_mut(sw + 1);
+                above.fill(zero);
+                let (rows, below) = rest.split_at_mut(h * sw);
+                for (y, row) in rows.chunks_exact_mut(sw).enumerate() {
+                    row[..w].write_copy_of_slice(&inp[(c * h + y) * w..][..w]);
+                    row[w] = zero;
+                    row[w + 1] = zero;
+                }
+                below.fill(zero);
+            }
+        })
     }
-    out
 }
 
 /// Scalar oracle. Correct on every CPU; the AVX2 twin is checked against it.
+/// A wasm32 build always has its own twin, so only its tests would use this.
+#[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) fn conv3x3_scalar(
     in_p: &[f32],
     w: &[f32],
@@ -81,7 +102,7 @@ pub(crate) fn conv3x3_scalar(
     c_out: usize,
     h: usize,
     wd: usize,
-    out: &mut [f32],
+    out: &mut [MaybeUninit<f32>],
 ) {
     let sw = wd + 2;
     let plane_p = (h + 3) * sw;
@@ -95,7 +116,7 @@ pub(crate) fn conv3x3_scalar(
                         acc += w[(co * c_in + ci) * 9 + tap] * in_p[off];
                     }
                 }
-                out[co * h * wd + y * wd + x] = acc;
+                out[co * h * wd + y * wd + x] = MaybeUninit::new(acc);
             }
         }
     }
@@ -106,7 +127,8 @@ pub(crate) fn conv3x3_scalar(
 ///
 /// # Safety
 /// `in_p` must be the `c_in x (h+3) x (wd+2)` padded input from [`pad`], `w`
-/// must hold `c_out * c_in * 9`, and `out` `c_out * h * wd`. Every vector load
+/// must hold `c_out * c_in * 9`, and `out` `c_out * h * wd`, all of which is
+/// written. Every vector load
 /// reads at most `tile + 24 + 2*sw + 2 <= plane_p`, which [`pad`]'s extra row
 /// guarantees; the `< 24` remainder of the flattened plane takes the scalar
 /// tail. Requires AVX2 + FMA, checked by the caller.
@@ -120,10 +142,38 @@ pub(crate) unsafe fn conv3x3_avx2(
     c_out: usize,
     h: usize,
     wd: usize,
-    out: &mut [f32],
+    out: &mut [MaybeUninit<f32>],
+) { unsafe {
+    const CO: usize = 4;
+    for co0 in (0..c_out).step_by(CO) {
+        // The block's width is a compile-time constant: with a runtime count
+        // every tap asks, channel by channel, whether there is another one.
+        match c_out - co0 {
+            1 => block_avx2::<1>(in_p, w, c_in, co0, h, wd, out),
+            2 => block_avx2::<2>(in_p, w, c_in, co0, h, wd, out),
+            3 => block_avx2::<3>(in_p, w, c_in, co0, h, wd, out),
+            _ => block_avx2::<CO>(in_p, w, c_in, co0, h, wd, out),
+        }
+    }
+}}
+
+/// `CO` output channels, from `co0` on, over the whole plane.
+///
+/// # Safety
+/// [`conv3x3_avx2`]'s contract, and `co0 + CO <= c_out`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(unsafe_code)]
+unsafe fn block_avx2<const CO: usize>(
+    in_p: &[f32],
+    w: &[f32],
+    c_in: usize,
+    co0: usize,
+    h: usize,
+    wd: usize,
+    out: &mut [MaybeUninit<f32>],
 ) { unsafe {
     use std::arch::x86_64::*;
-    const CO: usize = 4;
     let sw = wd + 2;
     let n = h * sw;
     let plane_p = (h + 3) * sw;
@@ -137,57 +187,69 @@ pub(crate) unsafe fn conv3x3_avx2(
     // fits L2 on one core anyway, and neutral on all cores too — 12/24 paired
     // rounds, z = 0.00. The bandwidth story that motivated it was wrong.
 
-    for co0 in (0..c_out).step_by(CO) {
-        let co_n = CO.min(c_out - co0);
-        for tile in (0..n_vec).step_by(24) {
-            let mut a: [[__m256; 3]; CO] = [[_mm256_setzero_ps(); 3]; CO];
-            for ci in 0..c_in {
-                let base = ci * plane_p + tile;
-                for tap in 0..9usize {
-                    let ptr = in_p.as_ptr().add(base + (tap / 3) * sw + tap % 3);
-                    let v0 = _mm256_loadu_ps(ptr);
-                    let v1 = _mm256_loadu_ps(ptr.add(8));
-                    let v2 = _mm256_loadu_ps(ptr.add(16));
-                    for (i, ai) in a.iter_mut().enumerate().take(co_n) {
-                        let wb =
-                            _mm256_set1_ps(*w.get_unchecked(((co0 + i) * c_in + ci) * 9 + tap));
-                        ai[0] = _mm256_fmadd_ps(wb, v0, ai[0]);
-                        ai[1] = _mm256_fmadd_ps(wb, v1, ai[1]);
-                        ai[2] = _mm256_fmadd_ps(wb, v2, ai[2]);
-                    }
-                }
-            }
-            let mut tmp = [0f32; 24];
-            for (i, ai) in a.iter().enumerate().take(co_n) {
-                _mm256_storeu_ps(tmp.as_mut_ptr(), ai[0]);
-                _mm256_storeu_ps(tmp.as_mut_ptr().add(8), ai[1]);
-                _mm256_storeu_ps(tmp.as_mut_ptr().add(16), ai[2]);
-                for (k, t) in tmp.iter().enumerate() {
-                    let pos = tile + k;
-                    let (y, x) = (pos / sw, pos % sw);
-                    // The two padded columns accumulate garbage by design; they
-                    // are simply not written back.
-                    if x < wd && y < h {
-                        *out.get_unchecked_mut((co0 + i) * h * wd + y * wd + x) = *t;
-                    }
+    for tile in (0..n_vec).step_by(24) {
+        let mut a: [[__m256; 3]; CO] = [[_mm256_setzero_ps(); 3]; CO];
+        for ci in 0..c_in {
+            let base = ci * plane_p + tile;
+            for tap in 0..9usize {
+                let ptr = in_p.as_ptr().add(base + (tap / 3) * sw + tap % 3);
+                let v0 = _mm256_loadu_ps(ptr);
+                let v1 = _mm256_loadu_ps(ptr.add(8));
+                let v2 = _mm256_loadu_ps(ptr.add(16));
+                for (i, ai) in a.iter_mut().enumerate() {
+                    let wb = _mm256_set1_ps(*w.get_unchecked(((co0 + i) * c_in + ci) * 9 + tap));
+                    ai[0] = _mm256_fmadd_ps(wb, v0, ai[0]);
+                    ai[1] = _mm256_fmadd_ps(wb, v1, ai[1]);
+                    ai[2] = _mm256_fmadd_ps(wb, v2, ai[2]);
                 }
             }
         }
-        for pos in n_vec..n {
-            let (y, x) = (pos / sw, pos % sw);
-            if x >= wd || y >= h {
+        // Where the tile starts, once for all its channels. `y < h` holds for
+        // every position below `n`.
+        let (y0, x0) = (tile / sw, tile % sw);
+        for (i, ai) in a.iter().enumerate() {
+            let plane = out.as_mut_ptr().cast::<f32>().add((co0 + i) * h * wd);
+            if x0 + 24 <= wd {
+                // The tile lies inside one image row: three stores.
+                let row = plane.add(y0 * wd + x0);
+                _mm256_storeu_ps(row, ai[0]);
+                _mm256_storeu_ps(row.add(8), ai[1]);
+                _mm256_storeu_ps(row.add(16), ai[2]);
                 continue;
             }
-            for i in 0..co_n {
-                let mut acc = 0f32;
-                for ci in 0..c_in {
-                    for tap in 0..9usize {
-                        let off = ci * plane_p + pos + (tap / 3) * sw + tap % 3;
-                        acc += w[((co0 + i) * c_in + ci) * 9 + tap] * in_p[off];
-                    }
+            // It runs over the end of one or more rows. The two padded columns
+            // accumulate garbage by design; they are simply not written back.
+            let mut tmp = [0f32; 24];
+            _mm256_storeu_ps(tmp.as_mut_ptr(), ai[0]);
+            _mm256_storeu_ps(tmp.as_mut_ptr().add(8), ai[1]);
+            _mm256_storeu_ps(tmp.as_mut_ptr().add(16), ai[2]);
+            let (mut row, mut x) = (y0 * wd, x0);
+            for t in tmp {
+                if x < wd {
+                    *plane.add(row + x) = t;
                 }
-                out[(co0 + i) * h * wd + y * wd + x] = acc;
+                x += 1;
+                if x == sw {
+                    x = 0;
+                    row += wd;
+                }
             }
+        }
+    }
+    for pos in n_vec..n {
+        let (y, x) = (pos / sw, pos % sw);
+        if x >= wd || y >= h {
+            continue;
+        }
+        for i in 0..CO {
+            let mut acc = 0f32;
+            for ci in 0..c_in {
+                for tap in 0..9usize {
+                    let off = ci * plane_p + pos + (tap / 3) * sw + tap % 3;
+                    acc += w[((co0 + i) * c_in + ci) * 9 + tap] * in_p[off];
+                }
+            }
+            out[(co0 + i) * h * wd + y * wd + x] = MaybeUninit::new(acc);
         }
     }
 }}
@@ -204,11 +266,12 @@ pub(crate) unsafe fn conv3x3_avx2(
 /// is the single number that decides what a wasm build should default to, and
 /// without a switch it cannot be measured on hardware that has AVX2. Diana
 /// carries the same instrument as `FFAI_DIANA_NO_AVX2`.
+#[cfg(target_arch = "x86_64")]
 fn force_scalar() -> bool {
     std::env::var("FFAI_CONV3X3").as_deref() == Ok("scalar")
 }
 
-/// The wasm SIMD128 twin — Step 2 of `docs/plans/carmenta-wasm-plan.md`.
+/// The wasm SIMD128 twin — Step 2 of `docs/finished/carmenta-wasm-plan.md`.
 ///
 /// **Why this exists when the AVX2 kernel could not simply be `cfg`-ed wider.**
 /// A browser build has no AVX2, so it fell to [`conv3x3_scalar`], and measured
@@ -248,7 +311,7 @@ pub(crate) unsafe fn conv3x3_simd128(
     c_out: usize,
     h: usize,
     wd: usize,
-    out: &mut [f32],
+    out: &mut [MaybeUninit<f32>],
 ) { unsafe {
     use core::arch::wasm32::*;
     const CO: usize = 4;
@@ -294,7 +357,7 @@ pub(crate) unsafe fn conv3x3_simd128(
                     // The two padded columns accumulate garbage by design; they
                     // are simply not written back.
                     if x < wd && y < h {
-                        *out.get_unchecked_mut((co0 + i) * h * wd + y * wd + x) = *t;
+                        *out.get_unchecked_mut((co0 + i) * h * wd + y * wd + x) = MaybeUninit::new(*t);
                     }
                 }
             }
@@ -312,7 +375,7 @@ pub(crate) unsafe fn conv3x3_simd128(
                         acc += w[((co0 + i) * c_in + ci) * 9 + tap] * in_p[off];
                     }
                 }
-                out[(co0 + i) * h * wd + y * wd + x] = acc;
+                out[(co0 + i) * h * wd + y * wd + x] = MaybeUninit::new(acc);
             }
         }
     }
@@ -346,44 +409,58 @@ impl CustomOp2 for Conv3x3Op {
             None => candle_core::bail!("ffai-conv3x3: non-contiguous weight"),
         };
         let in_p = pad(inp, c_in, h, w);
-        let mut out = vec![0f32; c_out * h * w];
-
-        #[cfg(target_arch = "x86_64")]
-        if !force_scalar()
-            && std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
-        {
-            // SAFETY: `in_p` is `pad`'s output for exactly these dims, `wt` has
-            // `c_out*c_in*9` elements (the dims4 above plus the caller's 3x3
-            // guard), and `out` has `c_out*h*w`.
-            #[allow(unsafe_code)]
-            unsafe { conv3x3_avx2(&in_p, wt, c_in, c_out, h, w, &mut out) };
-            return Ok((CpuStorage::F32(out), (1, c_out, h, w).into()));
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            // Unconditional, unlike the x86 arm's runtime check. wasm
-            // validates a whole module ahead of time, so a `v128` instruction
-            // anywhere makes the MODULE require SIMD — there is no
-            // `is_wasm_feature_detected!` and no per-call dispatch. SIMD128 is
-            // therefore a baseline requirement of a Carmenta wasm build, which
-            // every browser has shipped since Safari 16.4 (March 2023); a
-            // non-SIMD fallback would have to be a second module, not a second
-            // branch.
-            //
-            // SAFETY: identical contract to the AVX2 twin — `in_p` is `pad`'s
-            // output for exactly these dims, `wt` has `c_out*c_in*9` elements,
-            // and `out` has `c_out*h*wd`.
-            #[allow(unsafe_code)]
-            unsafe { conv3x3_simd128(&in_p, wt, c_in, c_out, h, w, &mut out) };
-            return Ok((CpuStorage::F32(out), (1, c_out, h, w).into()));
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            conv3x3_scalar(&in_p, wt, c_in, c_out, h, w, &mut out);
-            Ok((CpuStorage::F32(out), (1, c_out, h, w).into()))
-        }
+        // SAFETY: every arm walks the `h * sw` positions of each output
+        // channel, in tiles and a tail, and writes the ones that are not
+        // padding: all `h * w` of them.
+        #[allow(unsafe_code)]
+        let out = unsafe {
+            crate::uninit::vec_filled_by(c_out * h * w, |out| {
+                run(&in_p, wt, (c_in, c_out, h, w), out);
+            })
+        };
+        Ok((CpuStorage::F32(out), (1, c_out, h, w).into()))
     }
+}
+
+/// The arm this machine gets. `in_p` is [`pad`]'s output for `(c_in, h, w)`,
+/// `wt` the `c_out x c_in x 3 x 3` weight, and `out` holds `c_out * h * w`,
+/// all of which is written.
+fn run(
+    in_p: &[f32],
+    wt: &[f32],
+    (c_in, c_out, h, w): (usize, usize, usize, usize),
+    out: &mut [MaybeUninit<f32>],
+) {
+    // The kernels index these without checks.
+    assert!(
+        in_p.len() == c_in * (h + 3) * (w + 2)
+            && wt.len() == c_out * c_in * 9
+            && out.len() == c_out * h * w,
+        "conv3x3: buffers do not fit {c_in}x{h}x{w} -> {c_out}"
+    );
+    #[cfg(target_arch = "x86_64")]
+    if !force_scalar()
+        && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma")
+    {
+        // SAFETY: the lengths were just checked, and so was the CPU.
+        #[allow(unsafe_code)]
+        unsafe { conv3x3_avx2(in_p, wt, c_in, c_out, h, w, out) };
+        return;
+    }
+    // Unconditional, unlike the x86 arm's runtime check. wasm validates a whole
+    // module ahead of time, so a `v128` instruction anywhere makes the MODULE
+    // require SIMD — there is no `is_wasm_feature_detected!` and no per-call
+    // dispatch. SIMD128 is therefore a baseline requirement of a Carmenta wasm
+    // build, which every browser has shipped since Safari 16.4 (March 2023); a
+    // non-SIMD fallback would have to be a second module, not a second branch.
+    //
+    // SAFETY: the lengths were just checked.
+    #[cfg(target_arch = "wasm32")]
+    #[allow(unsafe_code)]
+    unsafe { conv3x3_simd128(in_p, wt, c_in, c_out, h, w, out) };
+    #[cfg(not(target_arch = "wasm32"))]
+    conv3x3_scalar(in_p, wt, c_in, c_out, h, w, out);
 }
 
 /// Apply `conv`, using the register-tiled kernel when its preconditions hold and
@@ -407,7 +484,7 @@ pub fn apply(x: &Tensor, conv: &Conv2d) -> Result<Tensor> {
         && x.device().is_cpu()
         && std::env::var("FFAI_CONV3X3").as_deref() != Ok("0")
         // Not on wasm32, and this is a MEASURED default rather than a
-        // concession (Step 0, docs/plans/carmenta-wasm-plan.md).
+        // concession (Step 0, docs/finished/carmenta-wasm-plan.md).
         //
         // The kernel only beats candle when it is VECTORISED: §8.101 measured
         // every scalar form below candle and only the AVX2 one above it. wasm
@@ -466,21 +543,47 @@ mod tests {
                 return;
             }
             for (ci, co, h, w) in
-                [(32, 64, 32, 181), (64, 128, 16, 90), (256, 256, 8, 90), (3, 8, 5, 7), (1, 4, 2, 3)]
+                // The last three end on a block of one, two and three channels.
+                [
+                    (32, 64, 32, 181),
+                    (64, 128, 16, 90),
+                    (256, 256, 8, 90),
+                    (3, 8, 5, 7),
+                    (1, 4, 2, 3),
+                    (5, 9, 6, 31),
+                    (4, 6, 9, 22),
+                    (2, 3, 4, 50),
+                ]
             {
                 let inp: Vec<f32> =
                     (0..ci * h * w).map(|i| ((i * 37 % 251) as f32 / 251.0) - 0.5).collect();
                 let wt: Vec<f32> =
                     (0..co * ci * 9).map(|i| ((i * 53 % 197) as f32 / 197.0) - 0.5).collect();
                 let in_p = pad(&inp, ci, h, w);
-                let mut a = vec![0f32; co * h * w];
-                let mut b = vec![0f32; co * h * w];
+                // The input padded the plain way: cleared, then the rows.
+                let sw = w + 2;
+                let mut plain = vec![0f32; ci * (h + 3) * sw];
+                for c in 0..ci {
+                    for y in 0..h {
+                        plain[(c * (h + 3) + y + 1) * sw + 1..][..w]
+                            .copy_from_slice(&inp[(c * h + y) * w..][..w]);
+                    }
+                }
+                assert_eq!(in_p, plain, "pad {ci}x{h}x{w}");
+                // NaN stands for "not written": it would fail the comparison.
+                let mut a = vec![MaybeUninit::new(f32::NAN); co * h * w];
+                let mut b = a.clone();
                 conv3x3_scalar(&in_p, &wt, ci, co, h, w, &mut a);
-                // SAFETY: shapes match `pad`'s output exactly.
+                // SAFETY: shapes match `pad`'s output exactly, and both outputs
+                // are initialised.
                 #[allow(unsafe_code)]
-                unsafe { conv3x3_avx2(&in_p, &wt, ci, co, h, w, &mut b) };
+                let (a, b) = unsafe {
+                    conv3x3_avx2(&in_p, &wt, ci, co, h, w, &mut b);
+                    (a.assume_init_ref(), b.assume_init_ref())
+                };
+                assert!(a.iter().chain(b).all(|v| v.is_finite()), "shape {ci}x{co}x{h}x{w}: a hole");
                 let scale = a.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-9);
-                let err = a.iter().zip(&b).fold(0f32, |m, (x, y)| m.max((x - y).abs())) / scale;
+                let err = a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs())) / scale;
                 assert!(err < 1e-5, "shape {ci}x{co}x{h}x{w}: rel err {err:e}");
             }
         }

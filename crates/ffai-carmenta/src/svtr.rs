@@ -106,22 +106,25 @@ const HEAD_DIM: usize = 15;
 pub struct Svtr {
     vb: VarBuilder<'static>,
     n_class: usize,
-    /// Every tensor this graph fetches, materialised once.
+    /// The whole graph with its weights in hand, built by the first forward.
     ///
-    /// # Why a cache and not just a lookup
+    /// # Why not a lookup per forward
     ///
     /// `VarBuilder::get_unchecked` on a mmaped safetensors backend is not a
     /// map lookup. It calls `MmapedSafetensors::load`, which calls candle's
     /// `convert` — and that **allocates a fresh tensor and copies the weight
-    /// out of the mapping**, every call. This graph fetches through
-    /// `conv`/`bn`/`lab`/`ln`/`linear` at twelve sites, and `forward` runs the
-    /// encoder blocks in a loop, so the whole parameter set was being copied
-    /// once per forward, per crop, forever.
+    /// out of the mapping**, every call: the whole parameter set, once per
+    /// crop. Keeping the tensors in a map under their names removed that copy
+    /// and left the rest: two hundred names formatted, hashed and compared,
+    /// every batch norm's scale and shift worked out again, every epilogue's
+    /// parameters copied into fresh vectors. None of it depends on the crop,
+    /// so all of it is done here, once.
     ///
-    /// A `RwLock` rather than a `RefCell` because the recognizer is shared
-    /// across rayon workers; after the first forward every access is a read
-    /// lock over a hit, and `Tensor::clone` is an `Arc` bump.
-    cache: RwLock<HashMap<String, Tensor>>,
+    /// Built on the first forward rather than at load, so an engine that never
+    /// sees a line of text never pays for the copy. If several forwards arrive
+    /// first, each builds a graph and one is kept: a caller about to read
+    /// crops in parallel calls [`Svtr::prepare`] before it fans out.
+    graph: OnceLock<Graph>,
 }
 
 fn hardswish(x: &Tensor) -> Result<Tensor> {
@@ -140,18 +143,91 @@ fn swish(x: &Tensor) -> Result<Tensor> {
 /// and candle's conv for 1x1s, so the fast path stays one variable from its
 /// oracle.
 fn fused() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| std::env::var("FFAI_SVTR_FUSED").as_deref() != Ok("0"))
 }
 
-/// See [`Svtr::block_epilogue`]. Each parameter is per channel, or one value
-/// broadcast to every channel.
+/// `lab(hardswish(lab(conv + bias)))` in ONE pass over the activation. Each
+/// parameter is per channel, or one value broadcast to every channel.
+///
+/// The unfused form ([`Epilogue::chain`]) is eight candle ops — bias add, two
+/// affine blocks of two ops each, and hardswish's add, clamp, multiply and
+/// divide — each a full read, write and allocation of the block's output.
+/// `PdfCraft`'s page profile put those passes at a third of the backbone. The
+/// arithmetic below is candle's own, operation for operation (`+ 3.0` is
+/// `v * 1 + 3`, `clamp` is maximum-then-minimum, `/ 6.0` is `v * (1/6) + 0`),
+/// and Rust never contracts a multiply-add on its own, so the result is
+/// bit-identical to the unfused chain. `FFAI_SVTR_FUSED=0` restores that chain
+/// for an A/B.
 struct Epilogue {
     bias: Vec<f32>,
     s1: Vec<f32>,
     b1: Vec<f32>,
     s2: Vec<f32>,
     b2: Vec<f32>,
+}
+
+impl Epilogue {
+    /// The candle ops the one pass replaces, which stay as its oracle.
+    fn chain(&self, x: &Tensor) -> Result<Tensor> {
+        let p = |v: &[f32]| Tensor::from_slice(v, (1, v.len(), 1, 1), x.device());
+        let y = x.broadcast_add(&p(&self.bias)?)?;
+        let y = y.broadcast_mul(&p(&self.s1)?)?.broadcast_add(&p(&self.b1)?)?;
+        hardswish(&y)?.broadcast_mul(&p(&self.s2)?)?.broadcast_add(&p(&self.b2)?)
+    }
+}
+
+/// Softmax over the last dimension, in place, a row at a time.
+///
+/// The head has 18,385 classes per timestep. Candle's softmax walks them five
+/// times — max, subtract, `exp`, sum, divide — into three buffers of the full
+/// size; here each row gets the house row kernels (max, then `exp` and sum
+/// together) and one division, where it lies. The kernel's `exp` is a
+/// polynomial, about 4e-6 relative off libm's, so this is close to candle's
+/// answer and not bit-equal to it. `FFAI_SVTR_FUSED=0` runs candle's.
+struct SoftmaxRows;
+
+impl candle_core::InplaceOp1 for SoftmaxRows {
+    fn name(&self) -> &'static str {
+        "ffai-svtr-softmax"
+    }
+
+    fn cpu_fwd(
+        &self,
+        s: &mut candle_core::CpuStorage,
+        l: &candle_core::Layout,
+    ) -> Result<()> {
+        let candle_core::CpuStorage::F32(data) = s else {
+            candle_core::bail!("ffai-svtr-softmax: f32 only")
+        };
+        let Some((o0, o1)) = l.contiguous_offsets() else {
+            candle_core::bail!("ffai-svtr-softmax: non-contiguous input")
+        };
+        let n = l.shape().dims().last().copied().unwrap_or(1).max(1);
+        let kernels = ffai_core::fastmath::row_kernels();
+        for row in data[o0..o1].chunks_exact_mut(n) {
+            softmax_row(row, &kernels);
+        }
+        Ok(())
+    }
+}
+
+fn softmax_row(row: &mut [f32], kernels: &ffai_core::fastmath::RowKernels) {
+    let max = (kernels.max)(row);
+    // `max` is the row's own, which is this kernel's precondition.
+    let sum = (kernels.exp_sub_rowmax_sum)(row, max);
+    for v in row {
+        *v /= sum;
+    }
+}
+
+/// [`SoftmaxRows`] on a tensor this module has just computed and holds alone.
+fn softmax_rows(y: Tensor) -> Result<Tensor> {
+    if !(fused() && y.device().is_cpu() && y.dtype() == DType::F32 && y.is_contiguous()) {
+        return softmax(&y, D::Minus1);
+    }
+    y.inplace_op1(&SoftmaxRows)?;
+    Ok(y)
 }
 
 impl candle_core::CustomOp1 for Epilogue {
@@ -178,58 +254,271 @@ impl candle_core::CustomOp1 for Epilogue {
             candle_core::bail!("ffai-svtr-epilogue: parameter length is neither 1 nor {c}")
         }
         let at = |p: &[f32], ch: usize| if p.len() == 1 { p[0] } else { p[ch] };
-        // Candle's `/ 6.0` is an affine with this multiplier.
-        let sixth = (1.0f64 / 6.0) as f32;
-        let mut out = vec![0f32; inp.len()];
         let plane = (h * w).max(1);
-        out.par_chunks_mut(plane).zip(inp.par_chunks(plane)).enumerate().for_each(
-            |(i, (o, x))| {
-                let ch = i % c;
-                let (bias, s1, b1) = (at(&self.bias, ch), at(&self.s1, ch), at(&self.b1, ch));
-                let (s2, b2) = (at(&self.s2, ch), at(&self.b2, ch));
-                for (o, &x) in o.iter_mut().zip(x) {
-                    let v = x + bias;
-                    let v = v * s1 + b1;
-                    let t = v * 1.0 + 3.0;
-                    let t = if t < 0.0 { 0.0 } else { t };
-                    let t = if t > 6.0 { 6.0 } else { t };
-                    let v = (t * v) * sixth + 0.0;
-                    *o = v * s2 + b2;
+        #[cfg(target_arch = "x86_64")]
+        let avx2 = std::arch::is_x86_feature_detected!("avx2");
+        let pass = |out: &mut [std::mem::MaybeUninit<f32>]| {
+            out.par_chunks_mut(plane).zip(inp.par_chunks(plane)).enumerate().for_each(|(i, (o, x))| {
+                let p = [&self.bias, &self.s1, &self.b1, &self.s2, &self.b2].map(|p| at(p, i % c));
+                #[cfg(target_arch = "x86_64")]
+                if avx2 {
+                    // SAFETY: AVX2 was detected above.
+                    #[allow(unsafe_code)]
+                    unsafe { epilogue_plane_avx2(p, x, o) };
+                    return;
                 }
-            },
-        );
+                epilogue_plane(p, x, o);
+            });
+        };
+        // SAFETY: the output has the input's length, both are cut into the same
+        // planes, and `epilogue_plane` writes every element of its plane.
+        #[allow(unsafe_code)]
+        let out = unsafe { crate::uninit::vec_filled_by(inp.len(), pass) };
         Ok((candle_core::CpuStorage::F32(out), l.shape().clone()))
+    }
+}
+
+/// One plane of [`Epilogue`], its parameters in the order of the fields. `out`
+/// is as long as `x` and all of it is written.
+#[inline(always)]
+fn epilogue_plane(
+    [bias, s1, b1, s2, b2]: [f32; 5],
+    x: &[f32],
+    out: &mut [std::mem::MaybeUninit<f32>],
+) {
+    // Candle's `/ 6.0` is an affine with this multiplier.
+    let sixth = (1.0f64 / 6.0) as f32;
+    for (o, &x) in out.iter_mut().zip(x) {
+        let v = x + bias;
+        let v = v * s1 + b1;
+        let t = v * 1.0 + 3.0;
+        let t = if t < 0.0 { 0.0 } else { t };
+        let t = if t > 6.0 { 6.0 } else { t };
+        let v = (t * v) * sixth + 0.0;
+        o.write(v * s2 + b2);
+    }
+}
+
+/// The same loop compiled for eight lanes. FMA stays off, and Rust fuses
+/// nothing by itself, so every operation rounds as it does at the baseline and
+/// the bits cannot differ. aarch64 and wasm32 use their baseline lanes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn epilogue_plane_avx2(p: [f32; 5], x: &[f32], out: &mut [std::mem::MaybeUninit<f32>]) {
+    epilogue_plane(p, x, out);
+}
+
+/// A convolution of the recorded graph: weight, stride, padding and groups,
+/// and the bias as `(1, c, 1, 1)` where this layer is the one that adds it.
+struct Conv {
+    w: Tensor,
+    bias: Option<Tensor>,
+    stride: (usize, usize),
+    pad: (usize, usize),
+    groups: usize,
+}
+
+/// A batch norm at inference: one scale and one shift per channel.
+struct Norm {
+    scale: Tensor,
+    shift: Tensor,
+}
+
+struct LayerNorm {
+    w: Tensor,
+    b: Tensor,
+    eps: f64,
+}
+
+struct Linear {
+    w: Tensor,
+    b: Tensor,
+}
+
+enum Step {
+    Block(Conv, Epilogue),
+    Se(Conv, Conv),
+}
+
+/// One SVTR block: norm, attention, norm, MLP.
+struct EncBlock {
+    ln1: LayerNorm,
+    qkv: Linear,
+    proj: Linear,
+    ln2: LayerNorm,
+    fc1: Linear,
+    fc2: Linear,
+}
+
+/// The recorded graph with every weight resolved. See [`Svtr::graph`].
+struct Graph {
+    stem: (Conv, Norm),
+    backbone: Vec<Step>,
+    neck: [(Conv, Norm); 2],
+    blocks: [EncBlock; 2],
+    norm: LayerNorm,
+    head: [(Conv, Norm); 3],
+    classes: Linear,
+}
+
+/// Copies a weight out of the mapping.
+///
+/// Counted so the traffic is a DETERMINISTIC number rather than a wall clock:
+/// `examples/svtr_weight_traffic.rs` reports elements copied on the first
+/// forward against every forward after it.
+fn fetch(vb: &VarBuilder<'static>, name: &str) -> Result<Tensor> {
+    let t = vb.get_unchecked(name)?;
+    ffai_core::cost::copy(t.elem_count() as u64);
+    Ok(t)
+}
+
+/// One value per channel, shaped to broadcast over `(b, c, h, w)`.
+fn per_channel(t: &Tensor) -> Result<Tensor> {
+    t.reshape((1, t.elem_count(), 1, 1))
+}
+
+impl Conv {
+    fn resolve(
+        vb: &VarBuilder<'static>,
+        name: &str,
+        stride: (usize, usize),
+        pad: (usize, usize),
+        groups: usize,
+        bias: bool,
+    ) -> Result<Self> {
+        let w = fetch(vb, &format!("{name}.w_0"))?;
+        let bias = if bias {
+            Some(per_channel(&fetch(vb, &format!("{name}.b_0"))?)?)
+        } else {
+            None
+        };
+        Ok(Self { w, bias, stride, pad, groups })
+    }
+}
+
+impl Norm {
+    fn resolve(vb: &VarBuilder<'static>, name: &str) -> Result<Self> {
+        let mean = fetch(vb, &format!("{name}.w_1"))?;
+        let var = fetch(vb, &format!("{name}.w_2"))?;
+        let gamma = fetch(vb, &format!("{name}.w_0"))?;
+        let beta = fetch(vb, &format!("{name}.b_0"))?;
+        let s = (gamma / (var + BN_EPS)?.sqrt()?)?;
+        let shift = (beta - (mean * &s)?)?;
+        Ok(Self { scale: per_channel(&s)?, shift: per_channel(&shift)? })
+    }
+}
+
+impl LayerNorm {
+    fn resolve(vb: &VarBuilder<'static>, name: &str, eps: f64) -> Result<Self> {
+        let w = fetch(vb, &format!("{name}.w_0"))?;
+        let b = fetch(vb, &format!("{name}.b_0"))?;
+        Ok(Self { w, b, eps })
+    }
+}
+
+impl Linear {
+    fn resolve(vb: &VarBuilder<'static>, name: &str) -> Result<Self> {
+        let w = fetch(vb, &format!("{name}.w_0"))?;
+        let b = fetch(vb, &format!("{name}.b_0"))?;
+        Ok(Self { w, b })
+    }
+}
+
+impl Epilogue {
+    /// The folded bias of `conv` and the affine blocks `lab` and `lab + 1`:
+    /// the recorded graph numbers them in the order it consumes them.
+    fn resolve(vb: &VarBuilder<'static>, conv: &str, lab: usize) -> Result<Self> {
+        let v = |name: String| fetch(vb, &name)?.flatten_all()?.to_vec1::<f32>();
+        Ok(Self {
+            bias: v(format!("{conv}.b_0"))?,
+            s1: v(format!("learnable_affine_block_{lab}.w_0"))?,
+            b1: v(format!("learnable_affine_block_{lab}.w_1"))?,
+            s2: v(format!("learnable_affine_block_{}.w_0", lab + 1))?,
+            b2: v(format!("learnable_affine_block_{}.w_1", lab + 1))?,
+        })
+    }
+}
+
+impl Graph {
+    fn resolve(vb: &VarBuilder<'static>) -> Result<Self> {
+        let unit = |conv: &str, stride, pad, bn: &str| {
+            Ok::<_, candle_core::Error>((
+                Conv::resolve(vb, conv, stride, pad, 1, false)?,
+                Norm::resolve(vb, bn)?,
+            ))
+        };
+        let block = |ln: [&str; 2], lin: [&str; 4]| {
+            Ok::<_, candle_core::Error>(EncBlock {
+                ln1: LayerNorm::resolve(vb, ln[0], LN_EPS)?,
+                qkv: Linear::resolve(vb, lin[0])?,
+                proj: Linear::resolve(vb, lin[1])?,
+                ln2: LayerNorm::resolve(vb, ln[1], LN_EPS)?,
+                fc1: Linear::resolve(vb, lin[2])?,
+                fc2: Linear::resolve(vb, lin[3])?,
+            })
+        };
+        let stem = unit("conv2d_0", (2, 2), (1, 1), "batch_norm2d_0")?;
+        let mut lab = 0usize;
+        let mut backbone = Vec::new();
+        for st in backbone_spec() {
+            backbone.push(match st {
+                Stage::Blk(Blk(name, groups, stride, pad)) => {
+                    let epilogue = Epilogue::resolve(vb, name, lab)?;
+                    lab += 2;
+                    Step::Block(Conv::resolve(vb, name, stride, pad, groups, false)?, epilogue)
+                }
+                Stage::Se(Se(reduce, expand)) => Step::Se(
+                    Conv::resolve(vb, reduce, (1, 1), (0, 0), 1, true)?,
+                    Conv::resolve(vb, expand, (1, 1), (0, 0), 1, true)?,
+                ),
+            });
+        }
+        Ok(Self {
+            stem,
+            backbone,
+            neck: [
+                unit("conv2d_131", (1, 1), (0, 1), "batch_norm2d_146")?,
+                unit("conv2d_132", (1, 1), (0, 0), "batch_norm2d_147")?,
+            ],
+            blocks: [
+                block(["layer_norm_0", "layer_norm_1"], ["linear_0", "linear_1", "linear_2", "linear_3"])?,
+                block(["layer_norm_2", "layer_norm_3"], ["linear_4", "linear_5", "linear_6", "linear_7"])?,
+            ],
+            norm: LayerNorm::resolve(vb, "layer_norm_4", LN_EPS_FINAL)?,
+            head: [
+                unit("conv2d_133", (1, 1), (0, 0), "batch_norm2d_148")?,
+                unit("conv2d_134", (1, 1), (0, 1), "batch_norm2d_149")?,
+                unit("conv2d_135", (1, 1), (0, 0), "batch_norm2d_150")?,
+            ],
+            classes: Linear::resolve(vb, "linear_8")?,
+        })
     }
 }
 
 impl Svtr {
     pub fn new(vb: VarBuilder<'static>, n_class: usize) -> Result<Self> {
-        Ok(Self { vb, n_class, cache: RwLock::new(HashMap::new()) })
+        Ok(Self { vb, n_class, graph: OnceLock::new() })
     }
 
-    /// Fetch a tensor by name, materialising it from the mapping at most once.
+    /// Builds the graph now, unless a forward already has.
     ///
-    /// See [`Svtr::cache`] for what this is avoiding.
-    fn fetch(&self, name: &str) -> Result<Tensor> {
-        // Poison-tolerant on purpose. The map is a pure memo: a panic in
-        // another thread cannot leave a broken invariant here, because the
-        // worst state reachable is a missing entry and the next miss re-fills
-        // it. `unwrap()` on the guard would convert one unrelated panic
-        // anywhere in the process into a permanently dead recognizer — a
-        // user-reachable panic, which this codebase does not ship.
-        if let Some(t) = self.cache.read().unwrap_or_else(PoisonError::into_inner).get(name) {
-            return Ok(t.clone());
+    /// The first forward does this by itself. Called before reading crops on
+    /// several threads it keeps them from each copying the whole parameter set
+    /// (16.5 MB) out of the weight file at the same moment, only for all but
+    /// one copy to be thrown away.
+    pub fn prepare(&self) -> Result<()> {
+        self.graph().map(|_| ())
+    }
+
+    /// The resolved graph, building it if this is the first forward.
+    fn graph(&self) -> Result<&Graph> {
+        if let Some(g) = self.graph.get() {
+            return Ok(g);
         }
-        let t = self.vb.get_unchecked(name)?;
-        // Counted so the win is a DETERMINISTIC number rather than a wall
-        // clock: `examples/svtr_weight_traffic.rs` reports elements copied on
-        // the first forward against every forward after it.
-        ffai_core::cost::copy(t.elem_count() as u64);
-        self.cache
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(name.to_string(), t.clone());
-        Ok(t)
+        // No lock around the build: a rayon worker waiting on one could hold
+        // up the very worker that is building.
+        let built = Graph::resolve(&self.vb)?;
+        Ok(self.graph.get_or_init(|| built))
     }
 
     // Unreferenced today. Kept rather than deleted because it is the
@@ -241,43 +530,27 @@ impl Svtr {
     }
 
     /// Conv with the recorded stride/pad/groups, then the folded bias.
-    fn conv(
-        &self,
-        x: &Tensor,
-        name: &str,
-        stride: (usize, usize),
-        pad: (usize, usize),
-        groups: usize,
-        bias: bool,
-    ) -> Result<Tensor> {
-        let w = self.fetch(&format!("{name}.w_0"))?;
-        let y = if crate::dwconv::applies(x, &w, groups) {
+    fn conv(x: &Tensor, c: &Conv) -> Result<Tensor> {
+        let y = if crate::dwconv::applies(x, &c.w, c.groups) {
             // 14 of the 30 backbone convs. Candle splits a grouped conv into
             // one convolution per channel (see `dwconv`), and the kernel takes
             // the asymmetric stride directly instead of computing a stride-1
             // output and keeping every other row of it.
-            crate::dwconv::depthwise(x, &w, stride, pad)?
+            crate::dwconv::depthwise(x, &c.w, c.stride, c.pad)?
         } else {
-            self.dense(x, w, stride, pad, groups)?
+            Self::dense(x, c)?
         };
-        if bias {
-            let b = self.fetch(&format!("{name}.b_0"))?;
-            y.broadcast_add(&b.reshape((1, b.elem_count(), 1, 1))?)
-        } else {
-            Ok(y)
+        match &c.bias {
+            Some(b) => y.broadcast_add(b),
+            None => Ok(y),
         }
     }
 
     /// Candle's conv for everything that is not depthwise: the stem and the
     /// pointwise and head convs.
-    fn dense(
-        &self,
-        x: &Tensor,
-        w: Tensor,
-        stride: (usize, usize),
-        pad: (usize, usize),
-        groups: usize,
-    ) -> Result<Tensor> {
+    fn dense(x: &Tensor, c: &Conv) -> Result<Tensor> {
+        let Conv { w, stride, pad, groups, .. } = c;
+        let (stride, pad, groups) = (*stride, *pad, *groups);
         let (oc, icg, kh, kw) = w.dims4()?;
         if fused() && (kh, kw) == (1, 1) && stride == (1, 1) && pad == (0, 0) && groups == 1 {
             // A 1x1 conv in NCHW IS a matmul — `(oc, ic) x (ic, h*w)` — with
@@ -296,7 +569,7 @@ impl Svtr {
         let native = if stride.0 == stride.1 { stride.0 } else { 1 };
         let cfg = candle_nn::Conv2dConfig { padding: 0, stride: native, dilation: 1, groups,
             ..Default::default() };
-        let y = candle_nn::Conv2d::new(w, None, cfg).forward(&x)?;
+        let y = candle_nn::Conv2d::new(w.clone(), None, cfg).forward(&x)?;
         let stride = if native > 1 { (1, 1) } else { stride };
         let y = if stride.0 > 1 {
             let n = y.dim(2)?.div_ceil(stride.0);
@@ -327,76 +600,32 @@ impl Svtr {
         Ok(y)
     }
 
-    fn bn(&self, x: &Tensor, name: &str) -> Result<Tensor> {
-        let mean = self.fetch(&format!("{name}.w_1"))?;
-        let var = self.fetch(&format!("{name}.w_2"))?;
-        let gamma = self.fetch(&format!("{name}.w_0"))?;
-        let beta = self.fetch(&format!("{name}.b_0"))?;
-        let s = (gamma / (var + BN_EPS)?.sqrt()?)?;
-        let shift = (beta - (mean * &s)?)?;
-        let c = s.elem_count();
-        x.broadcast_mul(&s.reshape((1, c, 1, 1))?)?
-            .broadcast_add(&shift.reshape((1, c, 1, 1))?)
+    /// A convolution and the batch norm after it.
+    fn conv_bn(x: &Tensor, (conv, norm): &(Conv, Norm)) -> Result<Tensor> {
+        Self::conv(x, conv)?.broadcast_mul(&norm.scale)?.broadcast_add(&norm.shift)
     }
 
-    /// `lab(hardswish(lab(conv + bias)))` in ONE pass over the activation.
-    ///
-    /// The unfused form is eight candle ops — bias add, two affine blocks of
-    /// two ops each, and hardswish's add, clamp, multiply and divide — each a
-    /// full read, write and allocation of the block's output. PdfCraft's page
-    /// profile put those passes at a third of the backbone. The arithmetic
-    /// below is candle's own, operation for operation (`+ 3.0` is
-    /// `v * 1 + 3`, `clamp` is maximum-then-minimum, `/ 6.0` is
-    /// `v * (1/6) + 0`), and Rust never contracts a multiply-add on its own, so
-    /// the result is bit-identical to the unfused chain. `FFAI_SVTR_FUSED=0`
-    /// restores that chain for an A/B.
-    fn block_epilogue(&self, x: &Tensor, conv: &str, i: &mut usize) -> Result<Tensor> {
-        let v = |t: Tensor| t.flatten_all().and_then(|t| t.to_vec1::<f32>());
-        let bias = v(self.fetch(&format!("{conv}.b_0"))?)?;
-        let s1 = v(self.fetch(&format!("learnable_affine_block_{i}.w_0"))?)?;
-        let b1 = v(self.fetch(&format!("learnable_affine_block_{i}.w_1"))?)?;
-        let s2 = v(self.fetch(&format!("learnable_affine_block_{}.w_0", *i + 1))?)?;
-        let b2 = v(self.fetch(&format!("learnable_affine_block_{}.w_1", *i + 1))?)?;
-        *i += 2;
-        x.contiguous()?.apply_op1_no_bwd(&Epilogue { bias, s1, b1, s2, b2 })
-    }
-
-    /// Learnable affine block: per-channel scale then shift, consumed in order.
-    fn lab(&self, x: &Tensor, i: &mut usize) -> Result<Tensor> {
-        let w = self.fetch(&format!("learnable_affine_block_{i}.w_0"))?;
-        let b = self.fetch(&format!("learnable_affine_block_{i}.w_1"))?;
-        *i += 1;
-        let c = w.elem_count();
-        x.broadcast_mul(&w.reshape((1, c, 1, 1))?)?
-            .broadcast_add(&b.reshape((1, c, 1, 1))?)
-    }
-
-    fn ln(&self, x: &Tensor, name: &str, eps: f64) -> Result<Tensor> {
-        let w = self.fetch(&format!("{name}.w_0"))?;
-        let b = self.fetch(&format!("{name}.b_0"))?;
+    fn ln(x: &Tensor, n: &LayerNorm) -> Result<Tensor> {
         let mean = x.mean_keepdim(D::Minus1)?;
         let d = x.broadcast_sub(&mean)?;
         let var = d.sqr()?.mean_keepdim(D::Minus1)?;
-        d.broadcast_div(&(var + eps)?.sqrt()?)?
-            .broadcast_mul(&w)?
-            .broadcast_add(&b)
+        d.broadcast_div(&(var + n.eps)?.sqrt()?)?
+            .broadcast_mul(&n.w)?
+            .broadcast_add(&n.b)
     }
 
-    fn linear(&self, x: &Tensor, name: &str) -> Result<Tensor> {
-        let w = self.fetch(&format!("{name}.w_0"))?;
-        let b = self.fetch(&format!("{name}.b_0"))?;
+    fn linear(x: &Tensor, l: &Linear) -> Result<Tensor> {
         // Instrumented so the scale-fold question below can be answered with a
         // deterministic count instead of a stopwatch.
-        if let (Ok((bs, m, k)), Ok((_, n))) = (x.dims3(), w.dims2()) {
+        if let (Ok((bs, m, k)), Ok((_, n))) = (x.dims3(), l.w.dims2()) {
             ffai_core::cost::matmul(bs as u64, m as u64, k as u64, n as u64);
         }
-        x.broadcast_matmul(&w)?.broadcast_add(&b)
+        x.broadcast_matmul(&l.w)?.broadcast_add(&l.b)
     }
 
-    fn attention(&self, x: &Tensor, qkv: &str, proj: &str) -> Result<Tensor> {
+    fn attention(x: &Tensor, qkv: &Linear, proj: &Linear) -> Result<Tensor> {
         let (b, n, c) = x.dims3()?;
-        let t = self
-            .linear(x, qkv)?
+        let t = Self::linear(x, qkv)?
             .reshape((b, n, 3, HEADS, HEAD_DIM))?
             .permute((2, 0, 3, 1, 4))?
             .contiguous()?;
@@ -438,53 +667,50 @@ impl Svtr {
         let a = q.contiguous()?.matmul(&k.transpose(2, 3)?.contiguous()?)?;
         let a = softmax(&a, D::Minus1)?;
         let o = a.matmul(&v.contiguous()?)?.transpose(1, 2)?.reshape((b, n, c))?;
-        self.linear(&o, proj)
+        Self::linear(&o, proj)
     }
 
-    fn enc_block(
-        &self,
-        x: &Tensor,
-        l1: &str,
-        qkv: &str,
-        proj: &str,
-        l2: &str,
-        fc1: &str,
-        fc2: &str,
-    ) -> Result<Tensor> {
-        let x = (x + self.attention(&self.ln(x, l1, LN_EPS)?, qkv, proj)?)?;
-        let h = swish(&self.linear(&self.ln(&x, l2, LN_EPS)?, fc1)?)?;
-        &x + self.linear(&h, fc2)?
+    fn enc_block(x: &Tensor, e: &EncBlock) -> Result<Tensor> {
+        let x = (x + Self::attention(&Self::ln(x, &e.ln1)?, &e.qkv, &e.proj)?)?;
+        let h = swish(&Self::linear(&Self::ln(&x, &e.ln2)?, &e.fc1)?)?;
+        &x + Self::linear(&h, &e.fc2)?
     }
 
     /// (1, 3, 48, W) normalised to [-1, 1] -> (1, T, n_class) probabilities.
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        // Three stages on the profile's `rec_*` rows, so `FFAI_PROFILE=1`
-        // says WHERE a recognizer forward goes rather than one opaque number.
-        let x = crate::profile::timed(|p| &p.rec_cnn, || self.backbone(x))?;
-        let (x, shortcut) = crate::profile::timed(|p| &p.rec_rnn, || self.encoder(&x))?;
-        crate::profile::timed(|p| &p.rec_head, || self.head(&x, &shortcut))
+        let y = self.logits(x)?;
+        // `logits` ends in a broadcast add, which allocates: nobody else can
+        // see what this overwrites.
+        crate::profile::timed(|p| &p.rec_head, || softmax_rows(y))
     }
 
-    fn backbone(&self, x: &Tensor) -> Result<Tensor> {
-        let mut x = self.bn(&self.conv(x, "conv2d_0", (2, 2), (1, 1), 1, false)?, "batch_norm2d_0")?;
-        let mut lab = 0usize;
-        for st in backbone_spec() {
-            match st {
-                Stage::Blk(Blk(name, groups, stride, pad)) => {
-                    if fused() {
-                        x = self.conv(&x, name, stride, pad, groups, false)?;
-                        x = self.block_epilogue(&x, name, &mut lab)?;
+    /// [`Self::forward`] without its softmax, for [`ctc_greedy_logits`], which
+    /// needs the probabilities of a few steps only.
+    pub fn logits(&self, x: &Tensor) -> Result<Tensor> {
+        let g = self.graph()?;
+        // Three stages on the profile's `rec_*` rows, so `FFAI_PROFILE=1`
+        // says WHERE a recognizer forward goes rather than one opaque number.
+        let x = crate::profile::timed(|p| &p.rec_cnn, || Self::backbone(x, g))?;
+        let (x, shortcut) = crate::profile::timed(|p| &p.rec_rnn, || Self::encoder(&x, g))?;
+        crate::profile::timed(|p| &p.rec_head, || self.head(&x, &shortcut, g))
+    }
+
+    fn backbone(x: &Tensor, g: &Graph) -> Result<Tensor> {
+        let mut x = Self::conv_bn(x, &g.stem)?;
+        for step in &g.backbone {
+            match step {
+                Step::Block(conv, epilogue) => {
+                    let y = Self::conv(&x, conv)?;
+                    x = if fused() {
+                        y.contiguous()?.apply_op1_no_bwd(epilogue)?
                     } else {
-                        x = self.conv(&x, name, stride, pad, groups, true)?;
-                        x = self.lab(&x, &mut lab)?;
-                        x = hardswish(&x)?;
-                        x = self.lab(&x, &mut lab)?;
-                    }
+                        epilogue.chain(&y)?
+                    };
                 }
-                Stage::Se(Se(reduce, expand)) => {
-                    let s = x.mean_keepdim(2)?.mean_keepdim(3)?;
-                    let s = self.conv(&s, reduce, (1, 1), (0, 0), 1, true)?.relu()?;
-                    let s = self.conv(&s, expand, (1, 1), (0, 0), 1, true)?;
+                Step::Se(reduce, expand) => {
+                    let s = crate::mean::mean_height(&x)?.mean_keepdim(3)?;
+                    let s = Self::conv(&s, reduce)?.relu()?;
+                    let s = Self::conv(&s, expand)?;
                     x = x.broadcast_mul(&hardsigmoid(&s)?)?;
                 }
             }
@@ -494,7 +720,7 @@ impl Svtr {
 
     /// Neck pool, the two SVTR blocks and the final norm. Returns the encoder
     /// output and the pooled SHORTCUT the head concatenates with it.
-    fn encoder(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
+    fn encoder(x: &Tensor, g: &Graph) -> Result<(Tensor, Tensor)> {
         // Neck pool k=(3,2) s=(3,2): H 3->1, W 80->40 (the timesteps).
         let (_, _, h, w) = x.dims4()?;
         let x = x.avg_pool2d_with_stride((3, 2), (3, 2))?;
@@ -502,28 +728,27 @@ impl Svtr {
         // SHORTCUT: EncoderWithSVTR keeps the pre-reduction tensor and
         // concatenates it with the encoder output later. 960 = 480 + 480.
         let shortcut = x.clone();
-        let x = swish(&self.bn(&self.conv(&x, "conv2d_131", (1, 1), (0, 1), 1, false)?, "batch_norm2d_146")?)?;
-        let x = swish(&self.bn(&self.conv(&x, "conv2d_132", (1, 1), (0, 0), 1, false)?, "batch_norm2d_147")?)?;
+        let x = swish(&Self::conv_bn(&x, &g.neck[0])?)?;
+        let x = swish(&Self::conv_bn(&x, &g.neck[1])?)?;
         let (b, c, h, w) = x.dims4()?;
         let x = x.reshape((b, c, h * w))?.transpose(1, 2)?.contiguous()?;
-        let x = self.enc_block(&x, "layer_norm_0", "linear_0", "linear_1", "layer_norm_1", "linear_2", "linear_3")?;
-        let x = self.enc_block(&x, "layer_norm_2", "linear_4", "linear_5", "layer_norm_3", "linear_6", "linear_7")?;
-        let x = self.ln(&x, "layer_norm_4", LN_EPS_FINAL)?;
+        let x = Self::enc_block(&x, &g.blocks[0])?;
+        let x = Self::enc_block(&x, &g.blocks[1])?;
+        let x = Self::ln(&x, &g.norm)?;
         Ok((x, shortcut))
     }
 
-    fn head(&self, x: &Tensor, shortcut: &Tensor) -> Result<Tensor> {
+    fn head(&self, x: &Tensor, shortcut: &Tensor, g: &Graph) -> Result<Tensor> {
         // Head: (B,N,C) -> (B,C,1,N) -> conv133 -> cat(shortcut) -> conv134 -> conv135
         let (b, n, c) = x.dims3()?;
         let hd = x.reshape((b, 1, n, c))?.permute((0, 3, 1, 2))?.contiguous()?;
-        let hd = swish(&self.bn(&self.conv(&hd, "conv2d_133", (1, 1), (0, 0), 1, false)?, "batch_norm2d_148")?)?;
+        let hd = swish(&Self::conv_bn(&hd, &g.head[0])?)?;
         let hd = Tensor::cat(&[shortcut, &hd], 1)?;
-        let hd = swish(&self.bn(&self.conv(&hd, "conv2d_134", (1, 1), (0, 1), 1, false)?, "batch_norm2d_149")?)?;
-        let hd = swish(&self.bn(&self.conv(&hd, "conv2d_135", (1, 1), (0, 0), 1, false)?, "batch_norm2d_150")?)?;
+        let hd = swish(&Self::conv_bn(&hd, &g.head[1])?)?;
+        let hd = swish(&Self::conv_bn(&hd, &g.head[2])?)?;
         let x = hd.squeeze(2)?.transpose(1, 2)?.contiguous()?;
-        let y = self.linear(&x, "linear_8")?;
         let _ = self.n_class;
-        softmax(&y, D::Minus1)
+        Self::linear(&x, &g.classes)
     }
 }
 
@@ -554,6 +779,7 @@ pub fn svtr_input(
     if x1 <= x0 + 1 || y1 <= y0 + 1 {
         return Err(candle_core::Error::Msg("degenerate crop".into()));
     }
+    crate::image::checked_pixels(img).map_err(candle_core::Error::wrap)?;
     let (cw, ch) = (x1 - x0, y1 - y0);
     let w = (((H as f32) * cw as f32 / ch as f32).ceil() as usize).clamp(8, 2048);
     let stride = match img.format {
@@ -627,16 +853,15 @@ pub fn svtr_input(
 /// (non-blank, non-repeat) steps, matching what `crnn::decode` reports.
 pub fn ctc_greedy(probs: &Tensor, charset: &[String]) -> Result<(String, Option<f32>)> {
     let (_, t, n) = probs.dims3()?;
-    let best = probs.argmax(D::Minus1)?.flatten_all()?.to_vec1::<u32>()?;
-    let conf = probs.max(D::Minus1)?.flatten_all()?.to_vec1::<f32>()?;
+    let (best, conf) = crate::best::per_row(probs)?;
     let mut out = String::new();
     let mut kept = Vec::new();
-    let mut prev = u32::MAX;
+    let mut prev = usize::MAX;
     for i in 0..t {
         let k = best[i];
         if k != 0 && k != prev {
             // class k -> charset[k - 1]; the blank occupies index 0
-            if let Some(s) = charset.get(k as usize - 1) {
+            if let Some(s) = charset.get(k - 1) {
                 out.push_str(s);
             }
             kept.push(conf[i]);
@@ -722,11 +947,7 @@ pub fn ctc_greedy_emits(
 ) -> Result<(String, Option<f32>, Vec<crate::words::Emit>, usize)> {
     let (_, t, n) = probs.dims3()?;
     let (best, conf): (Vec<usize>, Vec<f32>) = match mask {
-        None => {
-            let best = probs.argmax(D::Minus1)?.flatten_all()?.to_vec1::<u32>()?;
-            let conf = probs.max(D::Minus1)?.flatten_all()?.to_vec1::<f32>()?;
-            (best.into_iter().map(|k| k as usize).collect(), conf)
-        }
+        None => crate::best::per_row(probs)?,
         Some(mask) => {
             if mask.len() != n || !mask[0] {
                 return Err(candle_core::Error::Msg(format!(
@@ -746,22 +967,104 @@ pub fn ctc_greedy_emits(
                 .unzip()
         }
     };
+    let (text, conf, emits) = collapse(&best, &conf, t, charset);
+    Ok((text, conf, emits, t))
+}
+
+/// [`ctc_greedy_emits`] straight from [`Svtr::logits`], to the same answer.
+///
+/// The decoder reads a step's probability only where the step emits: a blank
+/// and a repeat of the step before are dropped, and they are most of a line.
+/// The softmax does not reorder a row, so those two are recognised from the
+/// logits, and the row of 18,385 exponentials is computed for the steps that
+/// emit.
+///
+/// "Does not reorder" is exact for the function and not for floats: classes
+/// that nearly tie can round into another order. A step is therefore only
+/// dropped early when its largest logit stands clear of all others by
+/// [`CLEAR`]; any other step, and any with a NaN or an infinity at the top,
+/// goes through the softmax and is decided there. With a mask, or with
+/// `FFAI_SVTR_FUSED=0`, every step does.
+pub fn ctc_greedy_logits(
+    logits: &Tensor,
+    charset: &[String],
+    mask: Option<&[bool]>,
+) -> Result<(String, Option<f32>, Vec<crate::words::Emit>, usize)> {
+    let (_, t, n) = logits.dims3()?;
+    let picked = {
+        let (storage, layout) = logits.storage_and_layout();
+        match (&*storage, layout.contiguous_offsets()) {
+            (candle_core::Storage::Cpu(candle_core::CpuStorage::F32(data)), Some((start, end)))
+                if fused() && mask.is_none() && n > 0 =>
+            {
+                Some(pick_steps(&data[start..end], n))
+            }
+            _ => None,
+        }
+    };
+    let Some((best, conf)) = picked else {
+        // A copy, because `softmax_rows` works in place and the caller's
+        // tensor may be shared.
+        return ctc_greedy_emits(&softmax_rows(logits.copy()?)?, charset, mask);
+    };
+    let (text, conf, emits) = collapse(&best, &conf, t, charset);
+    Ok((text, conf, emits, t))
+}
+
+/// How far, in logits, the largest class must stand from the others for a step
+/// to be decided without its softmax. The next one's probability is then below
+/// 0.9991 of the largest; the row kernel is good to about 1e-5 of a value.
+const CLEAR: f32 = 1e-3;
+
+/// The class of every step and, for the steps that emit, its probability. A
+/// step that is blank or repeats the one before may carry a NaN there: nothing
+/// reads it.
+fn pick_steps(logits: &[f32], n: usize) -> (Vec<usize>, Vec<f32>) {
+    let kernels = ffai_core::fastmath::row_kernels();
+    let mut scratch: Vec<f32> = Vec::with_capacity(n);
+    let mut prev = usize::MAX;
+    logits
+        .chunks_exact(n)
+        .map(|row| {
+            let (k, top) = crate::best::of_row(row);
+            let step = if (k == 0 || k == prev) && crate::best::stands_clear(row, top, CLEAR) {
+                (k, f32::NAN)
+            } else {
+                scratch.clear();
+                scratch.extend_from_slice(row);
+                softmax_row(&mut scratch, &kernels);
+                crate::best::of_row(&scratch)
+            };
+            prev = step.0;
+            step
+        })
+        .unzip()
+}
+
+/// The CTC collapse: the text, its confidence and the emissions, from each
+/// step's class and its probability. `conf` is read only where a step emits.
+/// Of a batch only the first line is read, its `t` steps, as in [`ctc_greedy`].
+fn collapse(
+    best: &[usize],
+    conf: &[f32],
+    t: usize,
+    charset: &[String],
+) -> (String, Option<f32>, Vec<crate::words::Emit>) {
     let mut out = String::new();
     let mut kept = Vec::new();
     let mut emits: Vec<crate::words::Emit> = Vec::new();
     let mut prev = usize::MAX;
     // Whether the run `prev` belongs to was pushed as an emission.
     let mut open = false;
-    for i in 0..t {
-        let k = best[i];
+    for (i, (&k, &p)) in best.iter().zip(conf).take(t).enumerate() {
         if k != 0 && k != prev {
             open = false;
             if let Some(s) = charset.get(k - 1) {
                 out.push_str(s);
-                emits.push(crate::words::Emit { text: s.clone(), t0: i, t1: i, p: conf[i] });
+                emits.push(crate::words::Emit { text: s.clone(), t0: i, t1: i, p });
                 open = true;
             }
-            kept.push(conf[i]);
+            kept.push(p);
         } else if k != 0
             && open
             && let Some(e) = emits.last_mut()
@@ -770,7 +1073,7 @@ pub fn ctc_greedy_emits(
         }
         prev = k;
     }
-    Ok((out, crate::crnn::line_confidence(&kept), emits, t))
+    (out, crate::crnn::line_confidence(&kept), emits)
 }
 
 /// One emitted run of characters, with WHERE ON THE LINE it came from.
@@ -801,16 +1104,15 @@ pub fn ctc_greedy_spans(
     charset: &[String],
 ) -> Result<(String, Option<f32>, Vec<CharSpan>)> {
     let (_, t, _) = probs.dims3()?;
-    let best = probs.argmax(D::Minus1)?.flatten_all()?.to_vec1::<u32>()?;
-    let conf = probs.max(D::Minus1)?.flatten_all()?.to_vec1::<f32>()?;
+    let (best, conf) = crate::best::per_row(probs)?;
     let mut out = String::new();
     let mut spans = Vec::new();
     let (mut sum, mut kept) = (0f32, 0usize);
-    let mut prev = u32::MAX;
+    let mut prev = usize::MAX;
     for i in 0..t {
         let k = best[i];
         if k != 0 && k != prev {
-            if let Some(s) = charset.get(k as usize - 1) {
+            if let Some(s) = charset.get(k - 1) {
                 spans.push(CharSpan {
                     byte: out.len(),
                     x: (i as f32 + 0.5) / t as f32,
@@ -847,8 +1149,7 @@ pub fn charset_from_str(txt: &str) -> Vec<String> {
 }
 
 use candle_core::IndexOp;
-use std::collections::HashMap;
-use std::sync::{PoisonError, RwLock};
+use std::sync::OnceLock;
 
 /// Load from a safetensors file produced by `tools/carmenta_svtr_prepare.py`.
 pub fn load(path: &std::path::Path, device: &Device, n_class: usize) -> Result<Svtr> {
@@ -859,7 +1160,382 @@ pub fn load(path: &std::path::Path, device: &Device, n_class: usize) -> Result<S
 
 #[cfg(test)]
 mod tests {
-    use super::{ATTN_SCALE, HEAD_DIM, HEADS};
+    use super::{
+        ATTN_SCALE, Blk, Epilogue, Graph, HEAD_DIM, HEADS, Se, Stage, Step, Svtr, backbone_spec,
+        epilogue_plane, hardswish, softmax_rows,
+    };
+    use candle_core::{DType, Device, Result, Shape, Tensor};
+    use candle_nn::VarBuilder;
+    use candle_nn::var_builder::SimpleBackend;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn bits(t: &Tensor) -> Vec<u32> {
+        t.flatten_all().unwrap().to_vec1::<f32>().unwrap().iter().map(|v| v.to_bits()).collect()
+    }
+
+    /// The one-pass block epilogue against the eight ops it replaces, with
+    /// scalar and with per-channel affine blocks.
+    #[test]
+    fn epilogue_matches_candle_chain() {
+        let d = Device::Cpu;
+        let c = 6;
+        let x = (Tensor::randn(0f32, 1.0, (2, c, 3, 21), &d).unwrap() * 5.0).unwrap();
+        for n in [1, c] {
+            let p: Vec<Tensor> = [c, n, n, n, n]
+                .iter()
+                .map(|&len| Tensor::randn(0f32, 1.0, len, &d).unwrap())
+                .collect();
+            let v = |i: usize| p[i].to_vec1::<f32>().unwrap();
+            let r = |i: usize| p[i].reshape((1, p[i].elem_count(), 1, 1)).unwrap();
+            let op = Epilogue { bias: v(0), s1: v(1), b1: v(2), s2: v(3), b2: v(4) };
+            let got = x.apply_op1_no_bwd(&op).unwrap();
+            let y = x.broadcast_add(&r(0)).unwrap();
+            let y = y.broadcast_mul(&r(1)).unwrap().broadcast_add(&r(2)).unwrap();
+            let y = hardswish(&y).unwrap();
+            let want = y.broadcast_mul(&r(3)).unwrap().broadcast_add(&r(4)).unwrap();
+            assert_eq!(got.dims(), want.dims());
+            assert_eq!(bits(&got), bits(&want), "affine blocks of {n}");
+            assert_eq!(bits(&op.chain(&x).unwrap()), bits(&want), "oracle chain, blocks of {n}");
+        }
+    }
+
+    /// The eight-lane build of the epilogue against the baseline one, over
+    /// every tail length, across both clamps, with signed zeros and a NaN.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn epilogue_plane_avx2_matches_scalar() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        for n in 0..70usize {
+            let x: Vec<f32> = (0..n)
+                .map(|i| match i {
+                    3 => -0.0,
+                    11 => f32::NAN,
+                    _ => ((i * 37 + n) % 101) as f32 * 0.17 - 8.0,
+                })
+                .collect();
+            for p in [[0.31f32, 1.25, -0.375, 0.8, 0.05], [0.0, 1.0, 0.0, 1.0, 0.0]] {
+                // SAFETY: both builds write all `n` elements, and AVX2 was
+                // detected above.
+                #[allow(unsafe_code)]
+                let (plain, wide) = unsafe {
+                    (
+                        crate::uninit::vec_filled_by(n, |o| epilogue_plane(p, &x, o)),
+                        crate::uninit::vec_filled_by(n, |o| super::epilogue_plane_avx2(p, &x, o)),
+                    )
+                };
+                let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&wide), bits(&plain), "{n} elements, {p:?}");
+            }
+        }
+    }
+
+    /// Decodes `rows`, one step of `n` logits after the other, from the logits
+    /// and from the probabilities of every step, and holds the two to the same
+    /// text, confidence and emissions, to the bit. Class `k` reads as `<k>`.
+    fn decode_both_ways(rows: &[f32], n: usize, what: &str) -> String {
+        let charset: Vec<String> = (1..n - 1).map(|i| format!("<{i}>")).collect();
+        let logits = Tensor::from_slice(rows, (1, rows.len() / n, n), &Device::Cpu).unwrap();
+        // A deep copy: the softmax below works in place.
+        let probs = softmax_rows(logits.copy().unwrap()).unwrap();
+        let want = super::ctc_greedy_emits(&probs, &charset, None).unwrap();
+        let got = super::ctc_greedy_logits(&logits, &charset, None).unwrap();
+        assert_eq!(got.0, want.0, "{what}");
+        assert_eq!(got.1.map(f32::to_bits), want.1.map(f32::to_bits), "{what}");
+        assert_eq!(got.3, want.3, "{what}");
+        let flat = |e: &[crate::words::Emit]| {
+            e.iter().map(|e| (e.text.clone(), e.t0, e.t1, e.p.to_bits())).collect::<Vec<_>>()
+        };
+        assert_eq!(flat(&got.2), flat(&want.2), "{what}");
+        got.0
+    }
+
+    /// Decoding from logits against decoding from probabilities, with repeats,
+    /// blanks, exact ties, a second class on both sides of the margin, and a
+    /// step that is not a number. The peaks are too large for the softmax to
+    /// round two of them together; the next test is the one that needs the
+    /// margin.
+    #[test]
+    fn logits_decode_as_their_probabilities_do() {
+        let n = 101usize;
+        for seed in 0..40usize {
+            let t = 23;
+            let mut rows: Vec<f32> =
+                (0..t * n).map(|i| ((i * 7919 + seed * 104_729 + i * i % 811) % 997) as f32 / 180.0).collect();
+            for (step, row) in rows.chunks_exact_mut(n).enumerate() {
+                // Blank, repeat and new class in turn, a peak or none.
+                let k = [0, 0, 7, 7, 7, (seed * 13 + step) % n][(step + seed) % 6];
+                row[k] = 6.0 + (step % 3) as f32;
+                let near = [0.0, 1e-7, 5e-4, 2e-3][(step + seed / 6) % 4];
+                if step % 4 == 1 {
+                    row[(k + 40) % n] = row[k] - near;
+                }
+                if step == seed {
+                    row[n / 2] = [f32::NAN, f32::INFINITY][seed % 2];
+                }
+            }
+            decode_both_ways(&rows, n, &format!("seed {seed}"));
+        }
+    }
+
+    /// Two small logits one `f32` apart have the same probability, and the
+    /// first of equal classes wins. By its logits the second step repeats the
+    /// first and would be dropped; by its probabilities it is another class,
+    /// and emits. Only the margin in `pick_steps` keeps the two alike.
+    #[test]
+    fn a_near_tie_is_not_dropped_as_a_repeat() {
+        let n = 101usize;
+        for top in [0.1f32, 0.01, -0.05] {
+            let mut rows = vec![-9f32; 2 * n];
+            rows[7] = 5.0;
+            rows[n + 7] = top;
+            rows[n + 3] = top.next_down();
+            assert_eq!(crate::best::of_row(&rows[n..]).0, 7);
+            // Without this the test would say nothing.
+            let logits = Tensor::from_slice(&rows, (1, 2, n), &Device::Cpu).unwrap();
+            let (best, _) = crate::best::per_row(&softmax_rows(logits).unwrap()).unwrap();
+            assert_eq!(best, [7, 3], "{top}: the softmax no longer rounds these two together");
+            assert_eq!(decode_both_ways(&rows, n, &format!("top {top}")), "<7><3>");
+        }
+    }
+
+    /// Every decoder reads the first line of a batch and none runs on into the
+    /// second.
+    #[test]
+    fn a_batch_decodes_as_its_first_line() {
+        let charset = ["a".to_string(), "b".to_string()];
+        // Blank, a; and in the second line b, b.
+        let rows = [8f32, 0., 0., 0., 8., 0., 0., 0., 8., 0., 0., 8.];
+        let logits = Tensor::from_slice(&rows, (2, 2, 3), &Device::Cpu).unwrap();
+        let probs = softmax_rows(logits.copy().unwrap()).unwrap();
+        for (what, (text, _, emits, steps)) in [
+            ("emits", super::ctc_greedy_emits(&probs, &charset, None).unwrap()),
+            ("masked", super::ctc_greedy_emits(&probs, &charset, Some(&[true; 3])).unwrap()),
+            ("logits", super::ctc_greedy_logits(&logits, &charset, None).unwrap()),
+        ] {
+            assert_eq!((text.as_str(), steps, emits.len()), ("a", 2, 1), "{what}");
+            assert_eq!((emits[0].t0, emits[0].t1), (1, 1), "{what}");
+        }
+        assert_eq!(super::ctc_greedy(&probs, &charset).unwrap().0, "a");
+    }
+
+    /// A line's input is an error, not a panic, on a buffer shorter than the
+    /// image's size claims.
+    #[test]
+    fn a_short_buffer_is_an_error() {
+        let format = ffai_core::types::PixelFormat::Rgb8;
+        let img = ffai_core::types::ImageBuffer { width: 4, height: 4, format, data: vec![7; 12] };
+        let e = super::svtr_input(&img, 0, 0, 4, 4, &Device::Cpu).unwrap_err().to_string();
+        assert!(e.contains("needs 16 pixels"), "{e}");
+    }
+
+    /// The in-place softmax against the exact one: close element by element,
+    /// rows that sum to one, the same winner where the logits have a clear one.
+    /// Lengths on both sides of the kernel's lanes, and the head's own.
+    ///
+    /// The reference is formed in `f64` from the logits, not by candle: over
+    /// 18,385 classes candle's single `f32` running sum is itself off by up to
+    /// 2.7e-5, more than the bar.
+    #[test]
+    fn softmax_rows_matches_exact() {
+        // Sums of twelve uniform draws: logits spread like a head's, and the
+        // same ones on every run.
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut draw = || {
+            let mut sum = 0u64;
+            for _ in 0..12 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                sum += seed >> 40;
+            }
+            (sum as f32 / (1u64 << 24) as f32 - 6.0) * 6.0
+        };
+        for n in [1, 5, 8, 19, 18_385] {
+            let logits: Vec<f32> = (0..6 * n).map(|_| draw()).collect();
+            let x = Tensor::from_slice(&logits, (2, 3, n), &Device::Cpu).unwrap();
+            let got = softmax_rows(x).unwrap();
+            assert_eq!(got.dims(), [2, 3, n]);
+            let got = got.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            for (row, logits) in got.chunks(n).zip(logits.chunks(n)) {
+                let max = f64::from(logits.iter().copied().fold(f32::MIN, f32::max));
+                let exact: Vec<f64> = logits.iter().map(|&v| (f64::from(v) - max).exp()).collect();
+                let sum: f64 = exact.iter().sum();
+                for (&g, e) in row.iter().zip(&exact) {
+                    let (g, w) = (f64::from(g), e / sum);
+                    assert!((g - w).abs() <= 2e-5 * w + 1e-30, "{n} classes: {g} against {w}");
+                }
+                assert!((row.iter().sum::<f32>() - 1.0).abs() < 1e-3);
+                let top = |v: &[f32]| (0..n).max_by(|&a, &b| v[a].total_cmp(&v[b])).unwrap();
+                let (best, picked) = (top(logits), top(row));
+                assert!(logits[best] - logits[picked] < 1e-4, "{n} classes: {picked} over {best}");
+            }
+        }
+    }
+
+    /// A weight file in memory that counts how often it is read.
+    struct Weights(Arc<HashMap<String, Tensor>>, Arc<AtomicUsize>);
+
+    impl SimpleBackend for Weights {
+        fn get(
+            &self,
+            _: Shape,
+            name: &str,
+            _: candle_nn::Init,
+            dtype: DType,
+            dev: &Device,
+        ) -> Result<Tensor> {
+            self.get_unchecked(name, dtype, dev)
+        }
+
+        fn get_unchecked(&self, name: &str, _: DType, _: &Device) -> Result<Tensor> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            match self.0.get(name) {
+                Some(t) => Ok(t.clone()),
+                None => candle_core::bail!("no weight named {name}"),
+            }
+        }
+
+        fn contains_tensor(&self, name: &str) -> bool {
+            self.0.contains_key(name)
+        }
+    }
+
+    const CLASSES: usize = 7;
+
+    /// Random weights with the names and shapes of the recorded graph.
+    fn weights() -> HashMap<String, Tensor> {
+        let mut m = HashMap::new();
+        let mut put = |name: String, shape: &[usize]| {
+            // A variance is positive; everything else is centred.
+            let (mean, std) = if name.ends_with(".w_2") { (1.0f32, 0.0) } else { (0.0, 0.3) };
+            m.insert(name, Tensor::randn(mean, std, shape, &Device::Cpu).unwrap());
+        };
+        let mut c = 16;
+        let mut lab = 0;
+        for st in backbone_spec() {
+            match st {
+                Stage::Blk(Blk(name, groups, _, pad)) => {
+                    let k = 2 * pad.0 + 1;
+                    let (oc, icg) = if groups > 1 {
+                        (groups, 1)
+                    } else {
+                        let oc = match name {
+                            "conv2d_137" => 32,
+                            "conv2d_139" | "conv2d_141" => 64,
+                            "conv2d_143" | "conv2d_145" => 128,
+                            "conv2d_147" | "conv2d_149" | "conv2d_151" | "conv2d_153"
+                            | "conv2d_155" => 240,
+                            _ => 480,
+                        };
+                        (oc, c)
+                    };
+                    put(format!("{name}.w_0"), &[oc, icg, k, k]);
+                    put(format!("{name}.b_0"), &[oc]);
+                    for i in [lab, lab + 1] {
+                        put(format!("learnable_affine_block_{i}.w_0"), &[1]);
+                        put(format!("learnable_affine_block_{i}.w_1"), &[1]);
+                    }
+                    lab += 2;
+                    c = oc;
+                }
+                Stage::Se(Se(reduce, expand)) => {
+                    put(format!("{reduce}.w_0"), &[c / 4, c, 1, 1]);
+                    put(format!("{reduce}.b_0"), &[c / 4]);
+                    put(format!("{expand}.w_0"), &[c, c / 4, 1, 1]);
+                    put(format!("{expand}.b_0"), &[c]);
+                }
+            }
+        }
+        for (conv, bn, [oc, ic, kh, kw]) in [
+            (0, 0, [16, 3, 3, 3]),
+            (131, 146, [60, 480, 1, 3]),
+            (132, 147, [120, 60, 1, 1]),
+            (133, 148, [480, 120, 1, 1]),
+            (134, 149, [60, 960, 1, 3]),
+            (135, 150, [120, 60, 1, 1]),
+        ] {
+            put(format!("conv2d_{conv}.w_0"), &[oc, ic, kh, kw]);
+            for p in ["w_0", "w_1", "w_2", "b_0"] {
+                put(format!("batch_norm2d_{bn}.{p}"), &[oc]);
+            }
+        }
+        for i in 0..5 {
+            put(format!("layer_norm_{i}.w_0"), &[120]);
+            put(format!("layer_norm_{i}.b_0"), &[120]);
+        }
+        let lin = [(120, 360), (120, 120), (120, 240), (240, 120)];
+        for (i, (k, n)) in lin.iter().chain(&lin).copied().chain([(120, CLASSES)]).enumerate() {
+            put(format!("linear_{i}.w_0"), &[k, n]);
+            put(format!("linear_{i}.b_0"), &[n]);
+        }
+        m
+    }
+
+    /// The graph reads each weight once however many crops it sees, and a
+    /// second forward gives the first one's bits.
+    #[test]
+    fn weights_are_resolved_once() {
+        let (map, reads) = (Arc::new(weights()), Arc::new(AtomicUsize::new(0)));
+        let backend = Box::new(Weights(map.clone(), reads.clone()));
+        let vb = VarBuilder::from_backend(backend, DType::F32, Device::Cpu);
+        let m = Svtr::new(vb, CLASSES).unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed), 0, "nothing is read before the first crop");
+        let x = Tensor::randn(0f32, 0.5, (1, 3, 48, 64), &Device::Cpu).unwrap();
+        let first = m.forward(&x).unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed), map.len(), "every weight, once");
+        assert_eq!(first.dims(), [1, 8, CLASSES]);
+        assert!(first.flatten_all().unwrap().to_vec1::<f32>().unwrap().iter().all(|v| v.is_finite()));
+        let again = m.forward(&x).unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed), map.len(), "no more reads");
+        assert_eq!(bits(&first), bits(&again));
+    }
+
+    /// After `prepare`, crops read on several threads at once share one graph:
+    /// no thread goes back to the weights.
+    #[test]
+    fn prepared_graph_serves_parallel_crops() {
+        let (map, reads) = (Arc::new(weights()), Arc::new(AtomicUsize::new(0)));
+        let backend = Box::new(Weights(map.clone(), reads.clone()));
+        let m = Svtr::new(VarBuilder::from_backend(backend, DType::F32, Device::Cpu), CLASSES).unwrap();
+        m.prepare().unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed), map.len(), "every weight, before the first crop");
+        let x = Tensor::randn(0f32, 0.5, (1, 3, 48, 32), &Device::Cpu).unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| m.forward(&x).unwrap());
+            }
+        });
+        m.prepare().unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed), map.len(), "no more reads");
+    }
+
+    /// Block `k` takes the affine blocks `2k` and `2k + 1`, squeeze-excite
+    /// stages in between or not: every weight has the right shape for any
+    /// numbering, so only the values can tell.
+    #[test]
+    fn blocks_take_their_own_affine_blocks() {
+        let map = Arc::new(weights());
+        let backend = Box::new(Weights(map.clone(), Arc::default()));
+        let g = Graph::resolve(&VarBuilder::from_backend(backend, DType::F32, Device::Cpu)).unwrap();
+        let want = |i: usize, p: &str| {
+            map[&format!("learnable_affine_block_{i}.{p}")].to_vec1::<f32>().unwrap()
+        };
+        let mut k = 0;
+        for step in &g.backbone {
+            if let Step::Block(_, e) = step {
+                assert_eq!(e.s1, want(2 * k, "w_0"));
+                assert_eq!(e.b1, want(2 * k, "w_1"));
+                assert_eq!(e.s2, want(2 * k + 1, "w_0"));
+                assert_eq!(e.b2, want(2 * k + 1, "w_1"));
+                k += 1;
+            }
+        }
+        assert_eq!(k, 28);
+    }
 
     /// The check that `debug_assert!` could not perform.
     ///

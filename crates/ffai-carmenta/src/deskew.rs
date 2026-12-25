@@ -90,7 +90,8 @@ pub fn straighten(img: &ImageBuffer, degrees: f32) -> (ImageBuffer, Skew) {
     };
     let paper = paper_colour(img);
     let mut out = vec![0u8; nw * nh * bpp];
-    out.par_chunks_mut(nw * bpp).enumerate().for_each(|(qy, row)| {
+    // An image without a width can leave rows of no bytes, which is no chunk size.
+    out.par_chunks_mut((nw * bpp).max(1)).enumerate().for_each(|(qy, row)| {
         for qx in 0..nw {
             // Pixel centres: sample the input where this output centre lands.
             let (px, py) = skew.back((qx as f32 + 0.5, qy as f32 + 0.5));
@@ -247,5 +248,18 @@ mod tests {
         let img = ImageBuffer { width: 64, height: 32, format: PixelFormat::Rgb8, data: vec![200; 64 * 32 * 3] };
         let (s, _) = straighten(&img, 5.0);
         assert!(s.data.iter().all(|&v| v == 200), "corners must be filled with paper, not black");
+    }
+
+    /// An image without pixels has no page to turn, which is no reason to panic.
+    #[test]
+    fn an_image_without_pixels_is_straightened_to_paper() {
+        for (width, height) in [(0u32, 0u32), (9, 0), (0, 9)] {
+            for degrees in [0.0, 3.0] {
+                let img = ImageBuffer { width, height, format: PixelFormat::Rgb8, data: vec![] };
+                let (s, _) = straighten(&img, degrees);
+                assert_eq!(s.data.len(), (s.width * s.height * 3) as usize, "{width}x{height}");
+                assert!(s.data.iter().all(|&v| v == 255), "{width}x{height}");
+            }
+        }
     }
 }

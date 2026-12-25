@@ -609,6 +609,8 @@ impl CraftCrnn {
     ///
     /// A page with no detected text returns `turns: 0` and `sampled: 0`.
     pub fn detect_orientation(&self, img: &ImageBuffer) -> Result<Orientation> {
+        // Decimation and the crops index the buffer by the size it claims.
+        image::checked_pixels(img)?;
         let m = self.models()?;
         // The axis vote needs box SHAPES, not fine geometry: detect on a
         // decimated page (short side near ORIENT_DET_SHORT) and scale the
@@ -800,6 +802,9 @@ impl OcrEngine for CraftCrnn {
     }
 
     fn recognize(&self, img: &ImageBuffer, opts: &OcrOptions) -> Result<OcrOutput> {
+        // Before anything reads a pixel: rule removal, the content class and
+        // the detector input all index the buffer by the size it claims.
+        image::checked_pixels(img)?;
         // Orientation first: rule removal and everything after it assume the
         // lines run across the image. The inner call reads the upright page;
         // its boxes are mapped back so the caller's coordinates never change
@@ -952,7 +957,9 @@ impl OcrEngine for CraftCrnn {
         }
 
         // ---- detect ----
-        let content_kind = crate::content::classify(img);
+        // Only the PARSeq arm asks, to choose its word splitter.
+        let content_kind =
+            (self.rec == RecStage::Parseq).then(|| crate::content::classify(img));
         let gray = crate::profile::timed(|p| &p.det_pre, || image::to_gray_f32(img))?;
         // `scale` is carried so the crop stage can map detector coordinates
         // back to image pixels via `to_img` below; mobile-det already emits
@@ -1038,8 +1045,9 @@ impl OcrEngine for CraftCrnn {
                         // §53: word fragments on large-font pages merge back
                         // into lines BEFORE the corridor splitter, so a rare
                         // gutter-jumping merge is re-split by the guard below.
-                        // Opt-in (`FFAI_WORD_MERGE=1`); the merged crop is
-                        // what recognition then reads, as one line.
+                        // ON by default (`FFAI_WORD_MERGE=0` disables); the
+                        // merged crop is what recognition then reads, as one
+                        // line.
                         let b = boxes::merge_word_fragments(b);
                         // §8.88: split any box carrying a white corridor wide
                         // enough to be a column gutter, read from the SOURCE
@@ -1202,10 +1210,12 @@ impl OcrEngine for CraftCrnn {
                             Ok(c) => c,
                             Err(_) => return Ok(None),
                         };
-                        let probs = crate::profile::timed(|p| &p.rec_fwd, || svtr.forward(&crop))
+                        // Logits, not probabilities: the decoder takes the
+                        // softmax of the steps it keeps.
+                        let logits = crate::profile::timed(|p| &p.rec_fwd, || svtr.logits(&crop))
                             .map_err(image::candle_err)?;
                         let (mut text, conf, emits, steps) = crate::profile::timed(|p| &p.decode, || {
-                            crate::svtr::ctc_greedy_emits(&probs, charset, mask.as_deref())
+                            crate::svtr::ctc_greedy_logits(&logits, charset, mask.as_deref())
                         })
                         .map_err(image::candle_err)?;
                         // SVTR's multilingual charset can put a full-width
@@ -1259,7 +1269,7 @@ impl OcrEngine for CraftCrnn {
                             // one box per line, so there are no per-word
                             // components to iterate and the gaps are all we
                             // have to go on.
-                            (_, crate::content::ContentKind::Rendered) | (true, _) => {
+                            (_, Some(crate::content::ContentKind::Rendered)) | (true, _) => {
                                 let lb_map = boxes::line_bbox(line);
                                 let bh = (to_img(lb_map.y1) - to_img(lb_map.y0)).max(1.0);
                                 let sy0 = (to_img(lb_map.y0) - bh * 0.12).max(0.0) as usize;
@@ -1284,7 +1294,7 @@ impl OcrEngine for CraftCrnn {
                             // measured far worse than the crop win (CORD
                             // 21.70 -> 32.5 %). Tight boxes for structure,
                             // expanded boxes for reading.
-                            (false, crate::content::ContentKind::Photographic) => line
+                            (false, _) => line
                                 .iter()
                                 .map(|b| {
                                     let (bx0, by0) = (to_img(b.x0), to_img(b.y0));
@@ -1388,6 +1398,11 @@ impl OcrEngine for CraftCrnn {
         // because `crate::par` makes it serial — see the module docs.
         let serial = std::env::var("FFAI_REC_SERIAL").is_ok();
         let results: Vec<Option<OcrLine>> = if lines.len() >= 3 && !serial {
+            // On the first page every thread would otherwise resolve the
+            // recognizer's graph for itself.
+            if let Some((svtr, _)) = &m.svtr {
+                svtr.prepare().map_err(image::candle_err)?;
+            }
             // Three levels of rayon nest here — ours over lines, candle's over
             // im2col tiles, and `gemm`, which candle hands
             // `Parallelism::Rayon(num_cpus::get())` on EVERY matmul
@@ -1524,6 +1539,32 @@ fn dump_crop(gray: &[f32], w: usize, h: usize, dir: &str) {
         if let Ok(mut wr) = enc.write_header() {
             let buf: Vec<u8> = gray.iter().map(|&v| v.clamp(0.0, 255.0) as u8).collect();
             let _ = wr.write_image_data(&buf);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ffai_core::types::PixelFormat;
+
+    /// A buffer too short for the image's size, or a size without pixels, is
+    /// refused as such by every recognizer and by the orientation vote, before
+    /// a model is loaded or a pixel is read.
+    #[test]
+    fn a_short_buffer_is_an_error_for_every_engine() {
+        for (height, want) in [(4, "needs 16 pixels"), (0, "has no pixels")] {
+            let img = ImageBuffer { width: 4, height, format: PixelFormat::Rgb8, data: vec![7; 12] };
+            for rec in [RecStage::Crnn, RecStage::Svtr, RecStage::Parseq] {
+                let engine = CraftCrnn::offline(rec, DetStage::MobileDet, Path::new("no-weights-here"));
+                for remove_rules in [false, true] {
+                    let opts = OcrOptions { remove_rules, ..Default::default() };
+                    let e = engine.recognize(&img, &opts).unwrap_err().to_string();
+                    assert!(e.contains(want), "{e}");
+                }
+                let e = engine.detect_orientation(&img).unwrap_err().to_string();
+                assert!(e.contains(want), "{e}");
+            }
         }
     }
 }

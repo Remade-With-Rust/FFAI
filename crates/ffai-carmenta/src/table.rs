@@ -141,6 +141,7 @@ impl TableModel {
     /// working correctly and reporting, accurately, that it could not see a
     /// table — the input was the defect.
     fn input(&self, img: &ImageBuffer) -> Result<Tensor> {
+        crate::image::checked_pixels(img)?;
         let (w, h) = (img.width as usize, img.height as usize);
         let bpp = img.format.bytes_per_pixel();
         let scale = SIDE as f32 / w.max(h) as f32;
@@ -259,5 +260,25 @@ impl TableModel {
             }
         }
         Ok(TableStructure { tokens, cells })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A crop whose buffer is shorter than its size claims, or whose size has
+    /// no pixels, is refused before a pixel is read. The model is an empty graph: it never gets to run.
+    #[test]
+    fn a_short_buffer_is_an_error() {
+        let arch = serde_json::from_str(r#"{"name": "empty", "nodes": []}"#).unwrap();
+        let graph = crate::onnx_graph::Graph { arch, weights: HashMap::new() };
+        let model = TableModel { graph, device: Device::Cpu };
+        let format = ffai_core::types::PixelFormat::Rgb8;
+        for (height, want) in [(4, "needs 16 pixels"), (0, "has no pixels")] {
+            let img = ImageBuffer { width: 4, height, format, data: vec![7; 12] };
+            let e = model.recognize(&img).unwrap_err().to_string();
+            assert!(e.contains(want), "{e}");
+        }
     }
 }
