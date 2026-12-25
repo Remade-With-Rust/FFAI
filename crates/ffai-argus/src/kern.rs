@@ -364,8 +364,8 @@ unsafe fn strips<const STEP: usize>(
 /// Three rows need all sixteen registers, and their loop takes one input a turn
 /// for that reason. Unrolled by four, the compiler moves the loads of one input
 /// up among the products of the one before, runs out of registers and keeps one
-/// of the sums on the stack. Every input then waits for a store and a load: few
-/// more instructions, and twice the time.
+/// of the sums on the stack. Every input then waits for a store and a load: as
+/// many instructions, and about twice the time.
 ///
 /// # Safety
 /// AVX2 and FMA; `R` rows of `depth` floats every `xs` at `x`; 32 floats every

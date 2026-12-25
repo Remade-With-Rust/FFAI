@@ -449,9 +449,9 @@ pub fn resize_lanczos_u8(
     };
     let wide = dw * channels;
     let avx2 = have_avx2();
-    // At a whole-number scale some samples sit exactly on the kernel's zeros: 5
-    // taps of 18 going from 1536 to 512. Most tables have none, and their rows
-    // are not asked.
+    // Going down by an odd whole number, some samples sit exactly on the kernel's
+    // zeros: 5 taps of 18 from 1536 to 512. By an even one they fall between them,
+    // and most tables have no zero: their rows are not asked.
     #[cfg(target_arch = "x86_64")]
     let zeros = t.k.contains(&0);
     // Consumed only by the x86_64 arm below.
