@@ -74,6 +74,11 @@ pub fn letterbox_with(
     device: &Device,
 ) -> CandleResult<(Tensor, Letterbox)> {
     let (w0, h0) = (image.width as usize, image.height as usize);
+    // Every sample position below is clamped to `w0 - 1` and `h0 - 1`, and the
+    // unchecked reads of a source row rest on that clamp.
+    if w0 == 0 || h0 == 0 {
+        candle_core::bail!("letterbox: a {w0}x{h0} image has no pixels");
+    }
     let scale = (size as f32 / w0 as f32).min(size as f32 / h0 as f32);
     let nw = ((w0 as f32 * scale).round() as usize).max(1).min(size);
     let nh = ((h0 as f32 * scale).round() as usize).max(1).min(size);
@@ -399,6 +404,21 @@ mod tests {
             height: h,
             format: PixelFormat::Rgb8,
             data: vec![v; (w * h * 3) as usize],
+        }
+    }
+
+    /// An image without pixels is an error, whichever side is empty: not a read
+    /// past the end of an empty row, and not a panic.
+    #[test]
+    fn an_image_without_pixels_is_an_error() {
+        for (width, height) in [(0u32, 1000u32), (0, 100), (1000, 0), (100, 0), (0, 0)] {
+            for format in [PixelFormat::Gray8, PixelFormat::Rgb8, PixelFormat::Rgba8] {
+                let image = ImageBuffer { width, height, format, data: Vec::new() };
+                for geometry in [Geometry::Square, Geometry::Rect] {
+                    let got = letterbox_with(&image, 640, geometry, &Device::Cpu);
+                    assert!(got.is_err(), "{width}x{height} {format:?} {geometry:?}");
+                }
+            }
         }
     }
 
