@@ -292,36 +292,38 @@ impl CustomOp3 for MergedAttnOp {
         // (vein 5): no zero pass over the 2.3 MB.
         let unsplit = self.unsplit;
         let out = crate::buf::filled_f32(seq * width, |out| {
-            // Heads write disjoint COLUMN BANDS of the same rows, so the slices
-            // cannot be handed out by `par_chunks_mut`. Split by head over raw
-            // pointers instead; each head touches only `[.. + h*HD .. + h*HD+HD]`
-            // of every row, so no two threads ever write the same element.
+            // Heads write disjoint COLUMN BANDS of the same rows, so the output
+            // cannot be handed out by `par_chunks_mut`, and one `&mut` slice per
+            // head would span the bands of the others. Each head gets a raw
+            // pointer to its band instead and touches only
+            // `[.. + h*HD .. + h*HD+HD]` of every row, so no two threads ever
+            // write the same element.
             let base = out.as_mut_ptr() as usize;
             (0..heads).into_par_iter().for_each(|h| {
                 let per = seq * HD;
                 let r = h * per..(h + 1) * per;
-                // SAFETY: disjoint column bands, as argued above.
-                let slice = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        (base as *mut f32).add(h * HD),
-                        seq * width - h * HD,
-                    )
-                };
-                if unsplit {
-                    // Head h of q / v: column band h*HD.. of every row, row
-                    // stride `width`.
-                    flash_head_strided_io(
-                        &q[h * HD..],
-                        width,
-                        &kt[r],
-                        &v[h * HD..],
-                        width,
-                        slice,
-                        seq,
-                        width,
-                    );
-                } else {
-                    flash_head_strided(&q[r.clone()], &kt[r.clone()], &v[r], slice, seq, width);
+                // SAFETY: `h < heads`, so the band starts inside `out` and its
+                // last row ends at `(seq - 1) * width + (h + 1) * HD`, at most
+                // the `seq * width` elements `out` holds. Bands of different
+                // heads share no element, and `out` is not used in between.
+                unsafe {
+                    let band = (base as *mut f32).add(h * HD);
+                    if unsplit {
+                        // Head h of q / v: column band h*HD.. of every row, row
+                        // stride `width`.
+                        flash_head_strided_io(
+                            &q[h * HD..],
+                            width,
+                            &kt[r],
+                            &v[h * HD..],
+                            width,
+                            band,
+                            seq,
+                            width,
+                        );
+                    } else {
+                        flash_head_strided(&q[r.clone()], &kt[r.clone()], &v[r], band, seq, width);
+                    }
                 }
             });
         });
@@ -535,7 +537,12 @@ impl CustomOp3 for FlashAttnOp {
 
 #[cfg(target_arch = "x86_64")]
 fn flash_head(q: &[f32], kt: &[f32], v: &[f32], out: &mut [f32], seq: usize) {
-    flash_head_strided(q, kt, v, out, seq, HD);
+    assert!(out.len() >= seq * HD, "flash-attn: output too short");
+    // SAFETY: rows of `HD` at a stride of `HD` are the first `seq * HD` elements
+    // of `out`, which is exclusive here and long enough by the line above.
+    unsafe {
+        flash_head_strided(q, kt, v, out.as_mut_ptr(), seq, HD);
+    }
 }
 
 /// `out_stride` is the distance between consecutive query rows in `out`.
@@ -546,16 +553,25 @@ fn flash_head(q: &[f32], kt: &[f32], v: &[f32], out: &mut [f32], seq: usize) {
 /// `heads * HD` the head writes straight into its own column band of the
 /// merged buffer and the transpose disappears: the kernel was already storing
 /// element by element, so a different offset costs nothing.
+///
+/// `out` is a raw pointer because the bands of the heads interleave: a slice
+/// from the first to the last row of one would cover the others.
 #[cfg(target_arch = "x86_64")]
-fn flash_head_strided(
+// SAFETY: for every row below `seq`, the `HD` elements at
+// `out + row * out_stride` must be writable, and nothing else may touch them
+// during the call.
+unsafe fn flash_head_strided(
     q: &[f32],
     kt: &[f32],
     v: &[f32],
-    out: &mut [f32],
+    out: *mut f32,
     seq: usize,
     out_stride: usize,
 ) {
-    flash_head_strided_io(q, HD, kt, v, HD, out, seq, out_stride);
+    // SAFETY: the same contract, passed on.
+    unsafe {
+        flash_head_strided_io(q, HD, kt, v, HD, out, seq, out_stride);
+    }
 }
 
 /// [`flash_head_strided`] with explicit row strides on q and v as well, so a
@@ -565,13 +581,14 @@ fn flash_head_strided(
 /// the same to the bit; only the addresses change.
 #[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
-fn flash_head_strided_io(
+// SAFETY: what `flash_head_strided` asks of `out`.
+unsafe fn flash_head_strided_io(
     q: &[f32],
     q_stride: usize,
     kt: &[f32],
     v: &[f32],
     v_stride: usize,
-    out: &mut [f32],
+    out: *mut f32,
     seq: usize,
     out_stride: usize,
 ) {
@@ -618,11 +635,11 @@ fn flash_head_strided_io(
 
         for i in 0..rows {
             let inv = 1.0 / run_sum[i];
-            let base = (q0 + i) * out_stride;
-            for (o, &a) in out[base..base + HD]
-                .iter_mut()
-                .zip(&acc[i * HD..(i + 1) * HD])
-            {
+            // SAFETY: `q0 + i < seq`, so these `HD` elements are writable and
+            // this call's alone by the contract. The slice covers this row's
+            // part of the band and nothing of another head's.
+            let row = unsafe { std::slice::from_raw_parts_mut(out.add((q0 + i) * out_stride), HD) };
+            for (o, &a) in row.iter_mut().zip(&acc[i * HD..(i + 1) * HD]) {
                 *o = a * inv;
             }
         }
@@ -658,11 +675,12 @@ fn flash_head(_q: &[f32], _kt: &[f32], _v: &[f32], _out: &mut [f32], _seq: usize
 // Same contract as the stubs above - the runtime feature check that guards each
 // call site can never pass here, so no reachable code exists to be unsound.
 #[cfg(not(target_arch = "x86_64"))]
-fn flash_head_strided(
+// SAFETY: non-x86 stub, `unsafe fn` only to match the kernel it stands in for.
+unsafe fn flash_head_strided(
     _q: &[f32],
     _kt: &[f32],
     _v: &[f32],
-    _out: &mut [f32],
+    _out: *mut f32,
     _seq: usize,
     _out_stride: usize,
 ) {
@@ -676,13 +694,14 @@ fn flash_head_strided(
 // machines.
 #[cfg(not(target_arch = "x86_64"))]
 #[allow(clippy::too_many_arguments)]
-fn flash_head_strided_io(
+// SAFETY: non-x86 stub, `unsafe fn` only to match the kernel it stands in for.
+unsafe fn flash_head_strided_io(
     _q: &[f32],
     _q_stride: usize,
     _kt: &[f32],
     _v: &[f32],
     _v_stride: usize,
-    _out: &mut [f32],
+    _out: *mut f32,
     _seq: usize,
     _out_stride: usize,
 ) {
@@ -1373,6 +1392,34 @@ mod veins_tests {
         }
         for (i, (a, b)) in got.iter().zip(&want).enumerate() {
             assert_eq!(a.to_bits(), b.to_bits(), "element {i}: {a} vs {b}");
+        }
+    }
+
+    /// The claim the parallel heads rest on: a head writes every element of its
+    /// own column band and none outside it.
+    #[test]
+    fn a_head_writes_its_own_band_and_no_other() {
+        if !have_avx2() {
+            return;
+        }
+        let (heads, seq) = (3usize, 256usize);
+        let width = heads * HD;
+        let mut seed = 5u64;
+        let mut random = |n: usize| -> Vec<f32> { (0..n).map(|_| lcg(&mut seed)).collect() };
+        let (q, kt, v) = (random(seq * HD), random(HD * seq), random(seq * HD));
+        for head in 0..heads {
+            let mut out = vec![f32::NAN; seq * width];
+            // SAFETY: the band lies inside `out`, `HD` elements in each of `seq`
+            // rows of `width`, and `out` is exclusive here.
+            #[allow(unsafe_code)]
+            unsafe {
+                let band = out.as_mut_ptr().add(head * HD);
+                flash_head_strided(&q, &kt, &v, band, seq, width);
+            }
+            for (i, x) in out.iter().enumerate() {
+                let inside = i % width / HD == head;
+                assert_eq!(!x.is_nan(), inside, "head {head}, element {i}");
+            }
         }
     }
 
