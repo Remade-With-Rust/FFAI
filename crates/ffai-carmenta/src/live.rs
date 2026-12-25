@@ -306,27 +306,23 @@ fn decimated_gray(img: &ImageBuffer) -> Result<Vec<f32>> {
     let (ws, hs) = (w.div_ceil(2), h.div_ceil(2));
     // Every second row, and in it the first pixel of every pair (an odd width
     // ends on a pair of one). The format is asked once per frame and a pair's
-    // length once per pair, not both of them for every sample.
-    let mut out = vec![0f32; ws * hs];
-    let rows = out.chunks_exact_mut(ws).zip(img.data[..w * h * bpp].chunks(2 * w * bpp));
+    // length once per pair, not both of them for every sample. A row is appended
+    // whole: a buffer cleared first would cost more than the loop saves.
+    let mut out = Vec::with_capacity(ws * hs);
+    let rows = img.data[..w * h * bpp].chunks(2 * w * bpp);
     match img.format {
         ffai_core::types::PixelFormat::Gray8 => {
-            for (o, row) in rows {
-                for (o, pair) in o.iter_mut().zip(row[..w].chunks(2)) {
-                    *o = f32::from(pair[0]);
-                }
+            for row in rows {
+                out.extend(row[..w].chunks(2).map(|pair| f32::from(pair[0])));
             }
         }
         ffai_core::types::PixelFormat::Rgb8 | ffai_core::types::PixelFormat::Rgba8 => {
-            for (o, row) in rows {
-                let row = &row[..w * bpp];
-                let whole = row.chunks_exact(2 * bpp);
+            for row in rows {
+                let whole = row[..w * bpp].chunks_exact(2 * bpp);
                 let rest = whole.remainder();
-                for (o, p) in o.iter_mut().zip(whole) {
-                    *o = crate::image::luma(p[0], p[1], p[2]);
-                }
-                if let ([.., o], [r, g, b, ..]) = (o, rest) {
-                    *o = crate::image::luma(*r, *g, *b);
+                out.extend(whole.map(|p| crate::image::luma(p[0], p[1], p[2])));
+                if let [r, g, b, ..] = rest {
+                    out.push(crate::image::luma(*r, *g, *b));
                 }
             }
         }
