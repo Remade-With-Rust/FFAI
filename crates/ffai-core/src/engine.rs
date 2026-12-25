@@ -302,7 +302,8 @@ pub struct DetectOptions {
     /// Class-wise NMS `IoU`. `None` for the NMS-free one-to-one path, which
     /// is YOLO26's default and needs no suppression.
     pub iou: Option<f32>,
-    /// Restrict to these class ids; empty = every class.
+    /// Restrict to these class ids; empty = every class. Applied before
+    /// `max_detections`, so other classes never use up the limit.
     pub classes: Vec<u32>,
 }
 
