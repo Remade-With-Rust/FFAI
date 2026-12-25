@@ -63,9 +63,9 @@ pub fn bias_vec(b: &Tensor) -> Result<Vec<f32>> {
 /// image on the census). This writes into uninitialised capacity. Every other
 /// argument — strides, `alpha = 0`, `beta = 1`, the parallelism rule — is
 /// candle's, so the product is bit-identical; it falls back to candle for any
-/// shape it does not handle.
+/// shape it does not handle, and under `candle_products`.
 pub fn matmul2(a: &Tensor, b: &Tensor) -> Result<Tensor> {
-    if copying_fallback() || !a.is_contiguous() || !b.is_contiguous() || a.rank() != 2 || b.rank() != 2 {
+    if candle_products() || !a.is_contiguous() || !b.is_contiguous() || a.rank() != 2 || b.rank() != 2 {
         return a.matmul(b);
     }
     let (m, k) = a.dims2()?;
@@ -120,7 +120,7 @@ pub fn matmul2(a: &Tensor, b: &Tensor) -> Result<Tensor> {
 /// same loop over a zero-filled output (16 x Co x T floats of `memset` per
 /// Winograd convolution).
 pub fn matmul2_batched(a: &Tensor, b: &Tensor) -> Result<Tensor> {
-    if copying_fallback() || !a.is_contiguous() || !b.is_contiguous() || a.rank() != 3 || b.rank() != 3 {
+    if candle_products() || !a.is_contiguous() || !b.is_contiguous() || a.rank() != 3 || b.rank() != 3 {
         return a.matmul(b);
     }
     let (ba, m, k) = a.dims3()?;
@@ -212,11 +212,11 @@ impl Operand<'_> {
 /// candle's `matmul` over the same views makes the same `gemm` calls, one per
 /// head with the operands' own strides, but fills the output with zeros first
 /// although `read_dst = false` overwrites all of it. Bit-identical; any other
-/// shape goes to candle.
+/// shape goes to candle, and under `candle_products` every shape does.
 pub fn matmul_heads(a: Operand, b: Operand) -> Result<Tensor> {
     let (ta, tb) = (a.tensor(), b.tensor());
     let served = |t: &Tensor| t.rank() == 4 && t.dims()[0] == 1 && t.is_contiguous();
-    if copying_fallback() || !served(ta) || !served(tb) || ta.dims()[1] != tb.dims()[1] {
+    if candle_products() || !served(ta) || !served(tb) || ta.dims()[1] != tb.dims()[1] {
         return a.view()?.matmul(&b.view()?);
     }
     let heads = ta.dims()[1];
@@ -380,7 +380,8 @@ pub unsafe fn uninit_chw(c: usize, h: usize, w: usize, device: &candle_core::Dev
 /// `dst[row0..row0 + m, ..] = a (m, k) @ b (k, n)` where `dst` is a contiguous
 /// `(R, n)` (or `(1, R, h, w)` with `h*w == n`) tensor — the GEMM written
 /// straight into its slot of a concatenation buffer, no intermediate, no copy.
-/// Same `gemm` call as [`matmul2`].
+/// Same `gemm` call as [`matmul2`]. candle has no such form, so the callers
+/// take another path under `candle_products`.
 pub fn matmul2_into(dst: &Tensor, row0: usize, a: &Tensor, b: &Tensor) -> Result<()> {
     let (m, k) = a.dims2()?;
     let (k2, n) = b.dims2()?;
@@ -662,6 +663,13 @@ pub(crate) fn copying_fallback() -> bool {
     use std::sync::OnceLock;
     static OFF: OnceLock<bool> = OnceLock::new();
     *OFF.get_or_init(|| std::env::var_os("FFAI_DIANA_NO_ZEROCOPY").is_some())
+}
+
+/// Whether the matrix products are left to candle's own `matmul`: under the
+/// copying knob, and in the diagnostic `mkl` build, where candle's product is
+/// Intel's and measuring it is what the feature is for.
+pub(crate) fn candle_products() -> bool {
+    cfg!(feature = "mkl") || copying_fallback()
 }
 
 impl<F> candle_core::CustomOp1 for SliceOp<F>

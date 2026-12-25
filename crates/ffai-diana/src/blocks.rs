@@ -269,7 +269,8 @@ impl ConvAct {
             && !self.depthwise
             && !pointwise_disabled()
             && !fuse_disabled()
-            && !self.activates_apart();
+            && !self.activates_apart()
+            && !crate::cpuop::candle_products();
         if !pw {
             return Ok(None);
         }
@@ -334,7 +335,7 @@ impl ConvAct {
         kernel
             && !self.depthwise
             && !fuse_disabled()
-            && !crate::cpuop::copying_fallback()
+            && !crate::cpuop::candle_products()
             && self.bias_v.is_some()
             && crate::epilogue::fuses_residual(act)
     }
@@ -1196,6 +1197,22 @@ mod slot_tests {
                 assert!(bits(&got) == bits(&want), "{kind:?} c={c} {h}x{w}");
             }
         }
+    }
+
+    /// The convolutions that write into a slot call `gemm` themselves, so they
+    /// are taken exactly when the products are not left to candle. This is what
+    /// makes the `mkl` build measure MKL.
+    #[test]
+    fn slots_are_filled_only_with_our_own_products() {
+        let dev = Device::Cpu;
+        let vars = candle_nn::VarMap::new();
+        // Without an activation: with one, the residual form needs AVX2 too.
+        let conv = ConvAct::new(VarBuilder::from_varmap(&vars, DType::F32, &dev), 8, 8, 1, 1, 1, false).unwrap();
+        let x = Tensor::zeros((1, 8, 5, 6), DType::F32, &dev).unwrap();
+        let dst = Tensor::zeros((1, 16, 5, 6), DType::F32, &dev).unwrap();
+        let ours = !crate::cpuop::candle_products();
+        assert_eq!(conv.forward_into(&x, &dst, 8).unwrap().is_some(), ours);
+        assert_eq!(conv.residual_goes_into(), ours);
     }
 
     /// `FFAI_DIANA_NO_SILU` picks candle's activation, it does not drop one:
