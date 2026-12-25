@@ -967,7 +967,7 @@ pub fn ctc_greedy_emits(
                 .unzip()
         }
     };
-    let (text, conf, emits) = collapse(&best, &conf, charset);
+    let (text, conf, emits) = collapse(&best, &conf, t, charset);
     Ok((text, conf, emits, t))
 }
 
@@ -1007,7 +1007,7 @@ pub fn ctc_greedy_logits(
         // tensor may be shared.
         return ctc_greedy_emits(&softmax_rows(logits.copy()?)?, charset, mask);
     };
-    let (text, conf, emits) = collapse(&best, &conf, charset);
+    let (text, conf, emits) = collapse(&best, &conf, t, charset);
     Ok((text, conf, emits, t))
 }
 
@@ -1043,9 +1043,11 @@ fn pick_steps(logits: &[f32], n: usize) -> (Vec<usize>, Vec<f32>) {
 
 /// The CTC collapse: the text, its confidence and the emissions, from each
 /// step's class and its probability. `conf` is read only where a step emits.
+/// Of a batch only the first line is read, its `t` steps, as in [`ctc_greedy`].
 fn collapse(
     best: &[usize],
     conf: &[f32],
+    t: usize,
     charset: &[String],
 ) -> (String, Option<f32>, Vec<crate::words::Emit>) {
     let mut out = String::new();
@@ -1054,7 +1056,7 @@ fn collapse(
     let mut prev = usize::MAX;
     // Whether the run `prev` belongs to was pushed as an emission.
     let mut open = false;
-    for (i, (&k, &p)) in best.iter().zip(conf).enumerate() {
+    for (i, (&k, &p)) in best.iter().zip(conf).take(t).enumerate() {
         if k != 0 && k != prev {
             open = false;
             if let Some(s) = charset.get(k - 1) {
@@ -1298,6 +1300,26 @@ mod tests {
             assert_eq!(best, [7, 3], "{top}: the softmax no longer rounds these two together");
             assert_eq!(decode_both_ways(&rows, n, &format!("top {top}")), "<7><3>");
         }
+    }
+
+    /// Every decoder reads the first line of a batch and none runs on into the
+    /// second.
+    #[test]
+    fn a_batch_decodes_as_its_first_line() {
+        let charset = ["a".to_string(), "b".to_string()];
+        // Blank, a; and in the second line b, b.
+        let rows = [8f32, 0., 0., 0., 8., 0., 0., 0., 8., 0., 0., 8.];
+        let logits = Tensor::from_slice(&rows, (2, 2, 3), &Device::Cpu).unwrap();
+        let probs = softmax_rows(logits.copy().unwrap()).unwrap();
+        for (what, (text, _, emits, steps)) in [
+            ("emits", super::ctc_greedy_emits(&probs, &charset, None).unwrap()),
+            ("masked", super::ctc_greedy_emits(&probs, &charset, Some(&[true; 3])).unwrap()),
+            ("logits", super::ctc_greedy_logits(&logits, &charset, None).unwrap()),
+        ] {
+            assert_eq!((text.as_str(), steps, emits.len()), ("a", 2, 1), "{what}");
+            assert_eq!((emits[0].t0, emits[0].t1), (1, 1), "{what}");
+        }
+        assert_eq!(super::ctc_greedy(&probs, &charset).unwrap().0, "a");
     }
 
     /// A line's input is an error, not a panic, on a buffer shorter than the
