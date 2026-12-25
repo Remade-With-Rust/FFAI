@@ -248,9 +248,14 @@ fn plane_tiled<const KW: usize>(
 fn row_tiled<const KW: usize>(src: &[f32], stride: usize, taps: &[[f32; KW]], out: &mut [MaybeUninit<f32>]) {
     let n = out.len();
     assert!(n >= 8, "a row of {n} is shorter than a vector");
-    if let Some(above) = taps.len().checked_sub(1) {
-        assert!(src.len() >= above * stride + n + KW - 1, "the last tap reads past the plane");
-    }
+    // With as much padding as the kernel is high, a row can lie wholly outside
+    // the image. It has no taps, and `src` may be empty: no pointer into it may
+    // be formed, not even one that is never read.
+    let Some(above) = taps.len().checked_sub(1) else {
+        out.fill(MaybeUninit::new(0.0));
+        return;
+    };
+    assert!(src.len() >= above * stride + n + KW - 1, "the last tap reads past the plane");
     let mut x = 0;
     while x < n {
         // The tile covers `len` pixels in `len / 8` vectors, rounded up: the
@@ -528,8 +533,8 @@ mod tests {
 
     /// The register tiles against the portable loop with the same fused step,
     /// to the bit: every width over a tile and a half, so that the last vector
-    /// overlaps by every amount, both kernels, both vertical strides, and
-    /// images lower than the kernel.
+    /// overlaps by every amount, both kernels, both vertical strides, images
+    /// lower than the kernel, and rows wholly in the padding.
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn tiles_match_scalar() {
@@ -537,7 +542,7 @@ mod tests {
             return;
         }
         for w in 8..110usize {
-            for (k, pad) in [(3usize, (1usize, 1usize)), (5, (2, 2)), (3, (0, 0)), (5, (1, 2))] {
+            for (k, pad) in [(3usize, (1usize, 1usize)), (5, (2, 2)), (3, (0, 0)), (5, (1, 2)), (3, (4, 1))] {
                 for (h, sh) in [(1usize, 1usize), (2, 1), (7, 1), (6, 2)] {
                     if h + 2 * pad.0 < k || w + 2 * pad.1 < k + 7 {
                         continue;
@@ -575,6 +580,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A row without taps is zeros, and `src` may be empty. That no pointer
+    /// leaves `src` shows only when this runs under Miri.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_row_without_taps_is_zeros() {
+        if !has_fma() {
+            return;
+        }
+        // Two tiles, so the second one starts at pixel 64.
+        let mut out = [MaybeUninit::new(f32::NAN); 100];
+        // SAFETY: `has_fma` confirmed AVX2 and FMA.
+        #[allow(unsafe_code)]
+        unsafe { row_tiled::<3>(&[], 102, &[], &mut out) };
+        // SAFETY: initialised above.
+        #[allow(unsafe_code)]
+        let out = unsafe { out.assume_init_ref() };
+        assert!(out.iter().all(|v| v.to_bits() == 0));
     }
 
     #[test]
