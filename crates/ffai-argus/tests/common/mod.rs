@@ -1,9 +1,9 @@
 //! Where the oracle tests find what they compare with, and what it means when it
 //! is not there.
 //!
-//! The reference dumps and the checkpoint are not in the repository. A machine
-//! that has neither has found no defect, so a test without them says so and
-//! passes. A run that is meant to check something sets `FFAI_ARGUS_ORACLE` to the
+//! The reference dumps and the checkpoint are not in the repository. The
+//! checkpoint is downloaded where a test needs the whole engine; a machine that
+//! still lacks something has found no defect, so the test says so and passes. A run that is meant to check something sets `FFAI_ARGUS_ORACLE` to the
 //! directory of the dumps, and then everything missing is a failure.
 #![allow(dead_code)]
 
@@ -29,14 +29,26 @@ pub fn manifests() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models")
 }
 
-/// A file of the checkpoint, wherever the engine would find it without a
-/// download.
+/// A file of the checkpoint. The first call downloads what this machine lacks,
+/// as in CI, where these tests are the only ones that run the whole model. `None`
+/// means that it is not here and the download failed.
 pub fn file(name: &str) -> Option<PathBuf> {
-    ffai_models::load_dir(&manifests())
-        .ok()?
-        .into_iter()
-        .find(|m| m.name == ffai_argus::engine::MODEL)?
-        .local_path(name)
+    static MODEL: std::sync::OnceLock<Option<ffai_models::ModelManifest>> = std::sync::OnceLock::new();
+    let model = MODEL.get_or_init(|| {
+        let model = ffai_models::load_dir(&manifests())
+            .expect("the manifests")
+            .into_iter()
+            .find(|m| m.name == ffai_argus::engine::MODEL)
+            .expect("the engine's manifest");
+        if !model.is_cached() {
+            if let Err(e) = model.fetch() {
+                eprintln!("no checkpoint on this machine, and no download: {e}");
+                return None;
+            }
+        }
+        Some(model)
+    });
+    model.as_ref()?.local_path(name)
 }
 
 /// The weights and the text of `config.json`.
@@ -46,8 +58,7 @@ pub fn checkpoint() -> Option<(PathBuf, String)> {
 }
 
 /// An engine with its checkpoint loaded, or `None` after [`skip`] when there is
-/// none on this machine. A checkpoint that is there and does not load is a
-/// failure.
+/// none to be had. A checkpoint that is there and does not load is a failure.
 pub fn engine() -> Option<ffai_argus::SmolVlm> {
     if checkpoint().is_none() || file("tokenizer.json").is_none() {
         skip("no checkpoint on this machine");
