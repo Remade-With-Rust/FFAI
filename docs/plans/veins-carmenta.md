@@ -34,14 +34,14 @@ difference reaches zero; other rises beside a win are explained in the notes. Th
 | v08b | V08 | 09bc871 both activation passes run in eight lanes | `rec` −75,522,907 (−3.44 %) | none above 0.02 % | win |
 | v05d | V05 | 35a4d29 a grey page is resized once, not once per channel | `pre` −115,801,821 (−42.68 %) | none above 0.02 % | win |
 | v05a | V05 | 2dcede9 a step's class and its probability come from one walk | `rec` −29,619,027 (−1.40 %) | none above 0.02 % | win |
-| v14c | V14 | e1ab4d7 a depthwise row stays in registers over all its taps | `rec` −503,038,541 (−24.04 %) | `post` +34,572 (+0.04 %) | gain on one mode, loss on another |
+| v14c | V14 | e1ab4d7 a depthwise row stays in registers over all its taps | `rec` −503,038,541 (−24.04 %) | none above 0.02 % | win |
 | v09b | V09 | f68eb06 the mean over the height adds whole rows | `rec` −56,344,854 (−3.54 %) | none above 0.02 % | win |
 | v06b | V06 | ad42bf8 a colour page is made grey by whole pixels | `rec` −213,692 (−0.01 %) | `pre` +497,416 (+0.32 %) | no gain, some modes worse |
 | v11b | V06 | cd49272 the change gate reads its samples row by row | `rec` −98,357 (−0.01 %) | `live` +17,513,084 (+0.09 %) | no gain, some modes worse |
 | v15b | V15 | 068cdb4 a crop's percentiles are selected, not sorted out | `rec` −3,998,729 (−0.26 %) | none above 0.02 % | win |
 | v01b | V01 | d4c2f6a both convolution kernels write each output once | `det` −181,811,800 (−3.19 %) | none above 0.02 % | win |
 | v07c | V06 | c7f2a84 the 3x3 tile knows its channel count when compiled | `live` −4,517,901,026 (−22.71 %) | none above 0.02 % | win |
-| v02d | V02 | e012893 a 3x3 tile inside one row is stored, not copied out | `live` −1,115,033,725 (−7.25 %) | `post` +28,536 (+0.03 %) | gain on one mode, loss on another |
+| v02d | V02 | e012893 a 3x3 tile inside one row is stored, not copied out | `live` −1,115,033,725 (−7.25 %) | none above 0.02 % | win |
 | v04c | V04 | 4fe38d5 a bicubic column's taps and weights are worked out once | `live` −78,355,537 (−0.55 %) | none above 0.02 % | win |
 | v03b | V03 | bed2c22 the CRNN's LSTM steps on slices, not on tensors | `live` −318,560,473 (−2.25 %) | none above 0.02 % | win |
 | v12c | V13 | e5c70ac no softmax for the steps a line drops | `ocr` −8,022,547 (−0.08 %) | `rec` +933,011 (+0.06 %) | no gain, some modes worse |
@@ -75,7 +75,7 @@ With at most two wins a vein, 25 count towards 30.
 | `pre` | prepare a page: classify, grey, detector tensor | 1700x2200 grey page and the receipt | 0.35 G |
 | `post` | map to ordered lines | dense page, 1675x2117, 153 lines | 0.13 to 0.2 G |
 | `craft` | OCR a small capture, `craft-crnn` (the registry default) | 144x48 crop | 2 to 3 G |
-| `live` | three frames of a live session, two gated and one read | caption video | to be counted |
+| `live` | three frames of a live session, two gated and one read | caption video | 23.0 G, counted |
 
 Two properties of the instrument matter when reading a verdict:
 

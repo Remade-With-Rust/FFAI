@@ -376,7 +376,7 @@ All seven findings hold. This was written before the counts and the timing runs.
 | v01a, also v08c, v14c, v07c | under `cfg(test)` memory from `uninit_f32` starts as NaN, so an element that a kernel forgets shows; the max-pool uses the same function | every bit-exact test of those kernels |
 
 The two faults of the solver had one cause, so they are one repair. The solver gives a forbidden pair the weight `2 k c` (`k` pairs in a matching, `c` the largest ordinary
-cost in size) instead of a fixed number. That is one more walk over the costs per solve, queued as `fixforbid-fix` to show its price; it is not a win and is not
+cost in size) instead of a fixed number. That is one more walk over the costs per solve, counted as `fixforbid-fix` (+5.70 % on `track04`; `fixforbid-fix2` took 3.57 % off again); it is not a win and is not
 set against one. A replica of the solver in Python gave the best matching in 6,000 of 6,000 small problems with several classes, costs that are not finite and
 six cost ranges, and the same pairs as the `2^20` form in 1,500 of 1,500 problems like the tracker's, so the anchors of `track` and `track04` should be those of
 `fixforbid`. The old solver's wrong answers were also seen in a replica only, not in a failing Rust run.

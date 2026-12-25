@@ -63,6 +63,8 @@ Counted as one idea: v07a and v07b; v01e and v01c.
 With at most two wins a vein, 23 count towards 30.
 <!-- /results -->
 
+Added after the counts, in #106 and outside the total: the synthesis loop keeps its sums in registers, `tts` −249,543,898 (−8.92 %, three repeats).
+
 ## Instrument
 
 `examples/ir_mercury.rs`, one public operation per mode, anchors printed with
@@ -508,7 +510,7 @@ never add v14b against the first baseline to the other two.
 Fixed after the wins, with a test that fails without it: a typographic apostrophe
 split the word, so the voice read `don’t` as "don" and the letter t; and a sentence
 opening with a typographic quote was not cut from the one before. The three
-tests are queued on a branch with the fix taken back, where they must fail. The fix
+tests were run with the fix taken back, and fail there as they must. The fix
 itself had two faults, repaired below.
 
 Not built, next in order: v13a, and a second change each for V01, V07 and V11, which
@@ -543,8 +545,8 @@ To look at when the results are in:
 - `phon` and `tts` must keep their anchors through both apostrophe repairs: the 200
   sentences have no digit, and all three of their possessives are listed.
 - The `lex` line has a new field, so it cannot equal an older one as a whole. The old
-  loader under the new instrument is queued as `lex-old`, the tip as `lex-new`: these
-  two lines must be the same.
+  loader was run under the new instrument beside the tip: the two agree over all
+  126,052 words.
 - The branch `red3-r3` takes the first tap, the digit rule and the stem back; the four
   new tests must fail there, and with them the comparison of the upsamplers with the
   framework.
