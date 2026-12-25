@@ -349,31 +349,10 @@ impl LiveSession {
             self.bands.clear();
             self.sweep_outdated = true;
         }
-        let ws = w.div_ceil(2);
-        let (mut global_changed, mut outside_changed) = (0usize, 0usize);
-        let mut band_changed = vec![0usize; self.bands.len()];
-        if let Some(prev) = &self.prev_gray {
-            let delta = self.cfg.pixel_delta;
-            for (i, (a, b)) in prev.iter().zip(&gray).enumerate() {
-                if (a - b).abs() > delta {
-                    global_changed += 1;
-                    let y = (i / ws) * 2; // decimated row -> frame row
-                    match self.bands.iter().position(|bd| y >= bd.y0 && y < bd.y1) {
-                        Some(k) => band_changed[k] += 1,
-                        None => outside_changed += 1,
-                    }
-                }
-            }
-        } else {
-            global_changed = usize::MAX; // first frame of its size: always process
-        }
-        let frac = f64::from(self.cfg.change_fraction);
-        if (global_changed as f64) < gray.len() as f64 * frac {
-            self.stats.gated += 1;
-            return Ok(&self.prev_out);
-        }
 
         // Harvest a finished background sweep: refresh band geometry.
+        // Before the diff, which counts the changed pixels per band: the counts
+        // must be about the bands that are read below.
         if self.pending_sweep.as_ref().is_some_and(std::thread::JoinHandle::is_finished)
             && let Some(handle) = self.pending_sweep.take()
                 && let Ok(Ok(full)) = handle.join()
@@ -400,6 +379,30 @@ impl LiveSession {
                     self.bands = new_bands;
                     self.stats.sweeps_landed += 1;
                 }
+
+        let ws = w.div_ceil(2);
+        let (mut global_changed, mut outside_changed) = (0usize, 0usize);
+        let mut band_changed = vec![0usize; self.bands.len()];
+        if let Some(prev) = &self.prev_gray {
+            let delta = self.cfg.pixel_delta;
+            for (i, (a, b)) in prev.iter().zip(&gray).enumerate() {
+                if (a - b).abs() > delta {
+                    global_changed += 1;
+                    let y = (i / ws) * 2; // decimated row -> frame row
+                    match self.bands.iter().position(|bd| y >= bd.y0 && y < bd.y1) {
+                        Some(k) => band_changed[k] += 1,
+                        None => outside_changed += 1,
+                    }
+                }
+            }
+        } else {
+            global_changed = usize::MAX; // first frame of its size: always process
+        }
+        let frac = f64::from(self.cfg.change_fraction);
+        if (global_changed as f64) < gray.len() as f64 * frac {
+            self.stats.gated += 1;
+            return Ok(&self.prev_out);
+        }
 
         let bands_ready = self.cfg.auto_roi
             && !self.bands.is_empty()
@@ -763,6 +766,31 @@ mod tests {
         wait_for_sweep(&s);
         assert_eq!(s.push_frame(&striped((32, 32), 0..16, 100), 2.0).unwrap().text(), "new");
         assert_eq!(s.stats.sweeps_landed, 0);
+    }
+
+    /// The frame on which a sweep lands is counted against the bands the sweep
+    /// leaves, whether it found one more or one fewer than there were.
+    #[test]
+    fn a_landing_sweep_does_not_shift_the_changed_bands() {
+        const SIZE: (u32, u32) = (64, 64);
+        let run = |first, swept, rows: std::ops::Range<usize>| {
+            let mut s = scripted(&[(SIZE, first), (SIZE, swept)], 2);
+            s.push_frame(&striped(SIZE, rows.clone(), 0), 0.0).unwrap();
+            s.push_frame(&striped(SIZE, rows.clone(), 100), 1.0).unwrap();
+            wait_for_sweep(&s);
+            let text = s.push_frame(&striped(SIZE, rows, 200), 2.0).unwrap().text();
+            assert_eq!(s.stats.sweeps_landed, 1);
+            text
+        };
+        assert_eq!(run(&[(0.0, 16.0, "a")], &[(0.0, 16.0, "a"), (40.0, 16.0, "b")], 0..16), "200\n\nb");
+        assert_eq!(
+            run(
+                &[(0.0, 8.0, "a"), (24.0, 8.0, "b"), (48.0, 8.0, "c")],
+                &[(24.0, 8.0, "b"), (48.0, 8.0, "c")],
+                48..56,
+            ),
+            "b\n\n200"
+        );
     }
 
     #[test]
