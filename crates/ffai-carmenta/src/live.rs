@@ -245,6 +245,42 @@ fn calibrate_bands(full: &OcrOutput, frame_h: usize) -> Vec<Band> {
         .collect()
 }
 
+/// The `known` bands brought up to date with the geometry of a sweep, whose
+/// bands are disjoint as theirs are. Every known band is in the result once at
+/// most, and so is its text:
+///
+/// - a swept band over no known one is new;
+/// - a swept band over one known band widens it, and a second one over the same
+///   band does too, so a band seen as two lines stays one;
+/// - a swept band over several leaves them as they are, each with its own text;
+/// - a known band the sweep saw nothing of is gone.
+///
+/// The result is disjoint again: a band is only widened by rows that no other
+/// one has.
+fn merge_sweep(known: Vec<Band>, swept: Vec<Band>) -> Vec<Band> {
+    let mut known: Vec<(Band, bool)> = known.into_iter().map(|band| (band, false)).collect();
+    let mut bands = Vec::with_capacity(swept.len());
+    for s in swept {
+        let mut over = known.iter_mut().filter(|(k, _)| s.y0 < k.y1 && s.y1 > k.y0);
+        match (over.next(), over.next()) {
+            (None, _) => bands.push(s),
+            (Some((k, seen)), None) => {
+                k.y0 = k.y0.min(s.y0);
+                k.y1 = k.y1.max(s.y1);
+                *seen = true;
+            }
+            (Some((_, first)), Some((_, second))) => {
+                *first = true;
+                *second = true;
+                over.for_each(|(_, seen)| *seen = true);
+            }
+        }
+    }
+    bands.extend(known.into_iter().filter_map(|(band, seen)| seen.then_some(band)));
+    bands.sort_by_key(|band| band.y0);
+    bands
+}
+
 /// 2x2-decimated grayscale plane for the change gate (see `push_frame`). The
 /// first thing done with a frame, so it is what refuses one without pixels or
 /// whose buffer is shorter than its size claims.
@@ -361,22 +397,11 @@ impl LiveSession {
                     // TEXT is stale by construction — caching it clobbered
                     // fresh dirty-band re-reads and resurrected old text
                     // (measured: CER 8.74% vs 1.85%, a swallowed segment).
-                    // Overlapping bands inherit their current (fresher)
+                    // Overlapping bands keep their current (fresher)
                     // caches; only genuinely new bands take the sweep's
                     // lines, and they'll re-read on their first dirty frame.
-                    let mut new_bands = calibrate_bands(&full, img.height as usize);
-                    for nb in &mut new_bands {
-                        if let Some(ob) = self
-                            .bands
-                            .iter()
-                            .find(|ob| nb.y0 < ob.y1 && nb.y1 > ob.y0)
-                        {
-                            nb.cached = ob.cached.clone();
-                            nb.y0 = nb.y0.min(ob.y0);
-                            nb.y1 = nb.y1.max(ob.y1);
-                        }
-                    }
-                    self.bands = new_bands;
+                    let swept = calibrate_bands(&full, img.height as usize);
+                    self.bands = merge_sweep(std::mem::take(&mut self.bands), swept);
                     self.stats.sweeps_landed += 1;
                 }
 
@@ -791,6 +816,34 @@ mod tests {
             ),
             "b\n\n200"
         );
+    }
+
+    /// A sweep that sees the lines grouped in another way, or a row higher or
+    /// lower, neither doubles the text of a band nor loses it.
+    #[test]
+    fn a_regrouping_sweep_keeps_every_text_once() {
+        const SIZE: (u32, u32) = (64, 64);
+        let cases: [(Page, Page, &str); 3] = [
+            // One band is seen as two lines.
+            ((SIZE, &[(0.0, 40.0, "ab")]), (SIZE, &[(0.0, 16.0, "a"), (24.0, 16.0, "b")]), "200"),
+            // Two bands are seen as one line.
+            ((SIZE, &[(0.0, 8.0, "a"), (24.0, 8.0, "b")]), (SIZE, &[(0.0, 32.0, "ab")]), "200\n\nb"),
+            // The second of two touching bands is seen to reach into the first.
+            (
+                (SIZE, &[(0.0, 8.0, "a"), (24.0, 8.0, "b")]),
+                (SIZE, &[(0.0, 8.0, "a"), (22.0, 10.0, "b")]),
+                "200\n\nb",
+            ),
+        ];
+        for (first, swept, want) in cases {
+            let mut s = scripted(&[first, swept], 2);
+            s.push_frame(&striped(SIZE, 0..8, 0), 0.0).unwrap();
+            s.push_frame(&striped(SIZE, 0..8, 100), 1.0).unwrap();
+            wait_for_sweep(&s);
+            assert_eq!(s.push_frame(&striped(SIZE, 0..8, 200), 2.0).unwrap().text(), want);
+            assert_eq!(s.stats.sweeps_landed, 1);
+            assert!(s.bands.is_sorted_by(|a, b| a.y1 <= b.y0), "disjoint and in order");
+        }
     }
 
     #[test]
