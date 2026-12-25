@@ -392,16 +392,18 @@ impl ByteTrack {
             let dc = hi.iter().map(|&i| classes[i]).collect();
             (tc, dc)
         });
+        let forbid = |cost: &mut assign::CostMat| {
+            if let Some((tc, dc)) = &classes_of {
+                assign::forbid_cross_class_flat(cost, tc, dc);
+            }
+        };
         // The cost with the detection scores folded in, cross-class pairs
         // forbidden.
         let fused = || {
             let d_scores: Vec<f32> = hi.iter().map(|&i| scores[i]).collect();
-            match &classes_of {
-                Some((tc, dc)) => {
-                    assign::cost_matrix_by_class((&t_boxes, tc), (&d_boxes, dc), |iou, j| 1.0 - iou * d_scores[j])
-                }
-                None => assign::cost_matrix_fused_flat(&t_boxes, &d_boxes, &d_scores),
-            }
+            let mut cost = assign::cost_matrix_fused_flat(&t_boxes, &d_boxes, &d_scores);
+            forbid(&mut cost);
+            cost
         };
         let pairs = match self.cfg.fuse_mode {
             // Rank by confidence-weighted overlap, ADMIT by overlap.
@@ -419,12 +421,8 @@ impl ByteTrack {
             // threshold and worse at a low one, which is why both exist.
             2 => assign::assign_flat(&fused(), self.cfg.match_thresh),
             _ => {
-                let cost = match &classes_of {
-                    Some((tc, dc)) => {
-                        assign::cost_matrix_by_class((&t_boxes, tc), (&d_boxes, dc), |iou, _| 1.0 - iou)
-                    }
-                    None => assign::cost_matrix_flat(&t_boxes, &d_boxes),
-                };
+                let mut cost = assign::cost_matrix_flat(&t_boxes, &d_boxes);
+                forbid(&mut cost);
                 assign::assign_flat(&cost, self.cfg.match_thresh)
             }
         };
@@ -458,13 +456,12 @@ impl ByteTrack {
             // A LOOSER gate on the second pass: these boxes are already known to
             // be poor, and demanding the same IoU as a confident one would
             // discard exactly the occlusions this pass exists to recover.
-            let c2 = if self.cfg.class_aware {
+            let mut c2 = assign::cost_matrix_flat(&t_boxes, &d_boxes);
+            if self.cfg.class_aware {
                 let tc: Vec<u32> = pass2.iter().map(|&i| self.tracks[i].class_id).collect();
                 let dc: Vec<u32> = lo.iter().map(|&i| classes[i]).collect();
-                assign::cost_matrix_by_class((&t_boxes, &tc), (&d_boxes, &dc), |iou, _| 1.0 - iou)
-            } else {
-                assign::cost_matrix_flat(&t_boxes, &d_boxes)
-            };
+                assign::forbid_cross_class_flat(&mut c2, &tc, &dc);
+            }
             let pairs = assign::assign_flat(&c2, 0.5);
             for (ti, di) in &pairs {
                 let track_idx = pass2[*ti];
