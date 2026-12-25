@@ -30,7 +30,7 @@ hound = { workspace = true }
 # The registry seam (`rff_codec::CodecRegistry`) is still the right home for
 # DEMUXERS and video codecs, where rff provides something nothing else does.
 # For a still-image decoder it bought an indirection and cost publication.
-rusty_png = "0.3.2"
+rusty_png = "0.3.3"
 rusty_jpeg = "0.5.2"
 # VIDEO INGEST, from crates.io rather than the git workspace.
 #
@@ -40,24 +40,25 @@ rusty_jpeg = "0.5.2"
 # the RELEASED crates keeps every FFai crate downstream publishable, which the
 # git dependency in the workspace root does not — that constraint cost this
 # project a publication chain once already.
-rff-core = "0.9.4"
-rff-format = "0.9.4"
-rff-format-mp4 = "0.9.4"
-rff-format-mkv = "0.9.4"
-rff-format-avi = "0.9.4"
-rff-format-ts = "0.9.4"
-rff-codec = "0.9.4"
-# `default-features = false` is LOAD-BEARING, not tidying. rusty_h264 0.16
-# added a `global-alloc` feature, ON BY DEFAULT, which installs rusty_alloc as
-# `#[global_allocator]` from inside a LIBRARY. There is exactly one global
-# allocator per process, so it collides with the one `ffai-cli` installs and
-# the workspace stops building outright:
+rff-core = "0.9.15"
+rff-format = "0.9.15"
+rff-format-mp4 = "0.9.15"
+rff-format-mkv = "0.9.15"
+rff-format-avi = "0.9.15"
+rff-format-ts = "0.9.15"
+rff-codec = "0.9.15"
+# `default-features = false` stays, with `std` and `asm` named. rusty_h264
+# 0.16 to 0.17 had a `global-alloc` feature ON BY DEFAULT, which installs
+# rusty_alloc as `#[global_allocator]` from inside a LIBRARY. There is exactly
+# one global allocator per process, so it collided with the one `ffai-cli`
+# installs and the workspace stopped building outright (1.0 made the feature
+# opt-in; naming our features keeps a later default from doing it again):
 #   error: the `#[global_allocator]` in this crate conflicts with global
 #          allocator in: rusty_h264_common
 # Choosing the allocator is the deliverable's call, never a library's - the
 # house rule, and the reason `ffai-cli` owns that decision. `std` and `asm`
 # are the two default features worth keeping, so they come back by name.
-rusty_h264 = { version = "0.17.4", default-features = false, features = ["std", "asm"] }
+rusty_h264 = { version = "1.0.0", default-features = false, features = ["std", "asm"] }
 # PDF pages for OCR (`pdf` feature; docs/plans/commercial-gaps.md gaps 1, 2,
 # 11): the house reader. It parses, decrypts and decodes every image filter
 # (DCT, CCITT, JBIG2, JPEG 2000 through the house decoders), bounded.
