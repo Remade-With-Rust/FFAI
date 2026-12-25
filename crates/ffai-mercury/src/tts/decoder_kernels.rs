@@ -1139,32 +1139,45 @@ impl FlatFlow {
         geom: &dyn Fn(&str) -> (usize, usize, usize),
         hidden: usize,
     ) -> Result<Self> {
-        let as_mm = |name: &str| -> Result<(Tensor, Option<Vec<f32>>, usize)> {
+        // The shapes come from the voice file, so the output channels are
+        // checked here, once: `run` fills its unzeroed `acts` from the tanh and
+        // the sigmoid half of an in-layer's product, and with fewer rows than
+        // both halves need a part of it would never be written.
+        let as_mm = |name: &str, rows: usize| -> Result<(Tensor, Option<Vec<f32>>, usize)> {
             let (w, dims) = get(&format!("{name}.weight"))?;
             let b = get(&format!("{name}.bias")).ok().map(|(v, _)| v);
-            let t = e(Tensor::from_slice(
-                &w,
-                (dims[0], dims[1] * dims[2]),
-                &Device::Cpu,
-            ))?;
-            Ok((t, b, dims[2]))
+            let [c_out, c_in, k] = dims[..] else {
+                return Err(Error::Model(format!(
+                    "{name}: weight of shape {dims:?}, expected three dimensions"
+                )));
+            };
+            if c_out != rows || b.as_ref().is_some_and(|b| b.len() != rows) {
+                return Err(Error::Model(format!(
+                    "{name}: {c_out} output channels and {:?} biases, expected {rows}",
+                    b.map(|b| b.len())
+                )));
+            }
+            let t = e(Tensor::from_slice(&w, (c_out, c_in * k), &Device::Cpu))?;
+            Ok((t, b, k))
         };
         let mut couplings = Vec::new();
         for flow in [6usize, 4, 2, 0] {
             let base = format!("flow.flows.{flow}");
-            let (pre_t, pre_b, _) = as_mm(&format!("{base}.pre"))?;
-            let (post_t, post_b, _) = as_mm(&format!("{base}.post"))?;
+            let (pre_t, pre_b, _) = as_mm(&format!("{base}.pre"), hidden)?;
+            let (post_t, post_b, _) = as_mm(&format!("{base}.post"), hidden / 2)?;
             let mut in_t = Vec::new();
             let mut in_b = Vec::new();
             let mut rs_t = Vec::new();
             let mut rs_b = Vec::new();
             let mut k = 5;
             for i in 0..4 {
-                let (t, b, kk) = as_mm(&format!("{base}.enc.in_layers.{i}"))?;
+                let (t, b, kk) = as_mm(&format!("{base}.enc.in_layers.{i}"), 2 * hidden)?;
                 k = kk;
                 in_t.push(t);
                 in_b.push(b);
-                let (t, b, _) = as_mm(&format!("{base}.enc.res_skip_layers.{i}"))?;
+                // The last layer has no residual half, only the skip.
+                let rows = if i < 3 { 2 * hidden } else { hidden };
+                let (t, b, _) = as_mm(&format!("{base}.enc.res_skip_layers.{i}"), rows)?;
                 rs_t.push(t);
                 rs_b.push(b);
             }
@@ -1541,6 +1554,36 @@ mod tests {
         let conv = |t: bool| FlatConv::new(w.clone(), None, c_in, c_in, k, 3, 1, 1, t);
         assert!(conv(false).wp.is_some());
         assert_eq!(conv(false).conv(&x, len), conv(true).conv(&x, len));
+    }
+
+    /// A flow of 4 channels with every weight zero and no biases, whose
+    /// in-layers have `in_rows` output channels.
+    fn tiny_flow(in_rows: usize) -> Result<FlatFlow> {
+        let get = |name: &str| -> Result<(Vec<f32>, Vec<usize>)> {
+            let dims = if name.ends_with(".bias") {
+                return Err(Error::Model("no bias".into()));
+            } else if name.contains("in_layers") {
+                vec![in_rows, 4, 5]
+            } else if name.contains("res_skip_layers.3") {
+                vec![4, 4, 1]
+            } else if name.contains("res_skip_layers") {
+                vec![8, 4, 1]
+            } else if name.contains(".pre") {
+                vec![4, 2, 1]
+            } else {
+                vec![2, 4, 1]
+            };
+            Ok((vec![0f32; dims.iter().product()], dims))
+        };
+        FlatFlow::from_weights(&get, &|_| (2, 1, 1), 4)
+    }
+
+    #[test]
+    fn a_flow_without_both_gate_halves_is_refused() {
+        assert!(tiny_flow(8).is_ok());
+        for rows in [4usize, 5, 7, 9] {
+            assert!(tiny_flow(rows).is_err(), "{rows} rows were accepted");
+        }
     }
 
     #[test]

@@ -154,8 +154,10 @@ written another way: `rows_avx2` in `asr/layer_norm.rs`, `project_rows` in `asr/
 (`im2col_k3_writes_every_element`) in `tts/decoder_kernels.rs`. The two buffers of
 `FlatFlow` in that file have no unit test of their own: the loops there store every row,
 and the check is the `dec_in` stage of `examples/vits_oracle.rs`, which needs the voice and
-its fixtures. `refill_f32` hands out a buffer that is initialized
-already, or one from `filled_f32`; it holds no `unsafe` itself.
+its fixtures. For `acts` that holds only if an in-layer gives `2 * hidden` rows, which
+`FlatFlow::from_weights` checks (`a_flow_without_both_gate_halves_is_refused`).
+`refill_f32` hands out a buffer that is initialized already, or one from `filled_f32`; it
+holds no `unsafe` itself.
 
 ## Rules for changing anything here
 
