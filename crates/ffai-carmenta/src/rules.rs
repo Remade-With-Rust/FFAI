@@ -56,13 +56,16 @@ pub struct RuleStats {
     pub rows: usize,
 }
 
+/// One value a pixel. Bytes behind the last pixel are not in it: a buffer may
+/// be longer than the image, and [`otsu`] would count them.
 pub(crate) fn luma(img: &ImageBuffer) -> Vec<u8> {
+    let bpp = img.format.bytes_per_pixel();
+    let len = img.width as usize * img.height as usize * bpp;
+    let data = &img.data[..len.min(img.data.len())];
     match img.format {
-        PixelFormat::Gray8 => img.data.clone(),
+        PixelFormat::Gray8 => data.to_vec(),
         PixelFormat::Rgb8 | PixelFormat::Rgba8 => {
-            let bpp = img.format.bytes_per_pixel();
-            img.data
-                .chunks_exact(bpp)
+            data.chunks_exact(bpp)
                 .map(|p| {
                     ((77 * u32::from(p[0]) + 150 * u32::from(p[1]) + 29 * u32::from(p[2])) >> 8)
                         as u8
@@ -246,6 +249,23 @@ mod tests {
         fill(&mut d, w, 20, 10, 60, 13); // a 40 px bar: a 'T' top, not a rule
         let (_, stats) = remove_horizontal_rules(&gray(d, w, h), P);
         assert_eq!(stats.erased, 0);
+    }
+
+    /// A light grey rule on white. As many black bytes again behind the image
+    /// would put the threshold between black and grey, and the rule would stay.
+    #[test]
+    fn spare_bytes_do_not_move_the_threshold() {
+        let (w, h) = (200, 30);
+        let mut lum = page(w, h);
+        lum[20 * w + 10..20 * w + 190].fill(160);
+        for (format, bpp) in [(PixelFormat::Gray8, 1), (PixelFormat::Rgb8, 3), (PixelFormat::Rgba8, 4)] {
+            let mut data: Vec<u8> = lum.iter().flat_map(|&p| std::iter::repeat_n(p, bpp)).collect();
+            data.resize(2 * data.len(), 0);
+            let img = ImageBuffer { width: w as u32, height: h as u32, format, data };
+            let (out, stats) = remove_horizontal_rules(&img, P);
+            assert_eq!(stats, RuleStats { erased: 180, rows: 1 }, "{format:?}");
+            assert_eq!(out.data.len(), img.data.len(), "{format:?}");
+        }
     }
 
     #[test]
