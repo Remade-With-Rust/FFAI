@@ -101,11 +101,10 @@ unsafe fn attend_block(
     );
     let at = scores.as_mut_ptr().cast::<f32>();
     let o_at = dst.as_mut_ptr().cast::<f32>();
-    // The panels the first row looks into go under all the rows. Each one after
-    // that starts at the register tile of the first row that looks into it.
-    let all = seen.first.next_multiple_of(WIDE);
-    for from in std::iter::once(0).chain((all..wide).step_by(WIDE)) {
-        let (top, outs) = if from == 0 { (0, all) } else { ((from + 1 - seen.first) / TILE * TILE, WIDE) };
+    // Do some rows see less than others? A decode step's and a picture's do not,
+    // and are done after one product each way.
+    let masked = seen.first < keys;
+    let score = |top: usize, from: usize, outs: usize| {
         // SAFETY: rows `[top, m)` of `hd` at `q`, whole panels of `hd * 32` for
         // keys `[from, from + outs)`, and rows of `wide` floats at `scores`
         // (asserted).
@@ -113,6 +112,15 @@ unsafe fn attend_block(
             let b = Block { panel: WIDE * hd, ins: hd, outs, depth: hd };
             let (q, k) = (q.as_ptr().add(top * hd), head.keys.as_ptr().add(from * hd));
             product::<WIDE>(&b, m - top, q, hd, k, at.add(top * wide + from), wide, false);
+        }
+    };
+    // The panels the first row looks into go under all the rows. Each one after
+    // that starts at the register tile of the first row that looks into it.
+    let all = seen.first.next_multiple_of(WIDE);
+    score(0, 0, all);
+    if masked {
+        for from in (all..wide).step_by(WIDE) {
+            score((from + 1 - seen.first) / TILE * TILE, from, WIDE);
         }
     }
     let exp = Exp::new();
@@ -122,11 +130,14 @@ unsafe fn attend_block(
         // whose scores for this row were written just above.
         let row = unsafe { std::slice::from_raw_parts_mut(at.add(r * wide), seen.by(r).next_multiple_of(8)) };
         *sum = exp.softmax_row(row, seen.by(r));
-        // The rows of a register tile are multiplied as far as its last one sees.
-        for past in seen.by(r)..seen.by((r / TILE * TILE + TILE).min(m) - 1) {
-            // SAFETY: below `keys`, inside row `r`.
-            unsafe {
-                at.add(r * wide + past).write(0.0);
+        if masked {
+            // The rows of a register tile are multiplied as far as its last one
+            // sees.
+            for past in seen.by(r)..seen.by((r / TILE * TILE + TILE).min(m) - 1) {
+                // SAFETY: below `keys`, inside row `r`.
+                unsafe {
+                    at.add(r * wide + past).write(0.0);
+                }
             }
         }
     }
@@ -134,32 +145,34 @@ unsafe fn attend_block(
     // under all the rows; the rest go under a tile at a time, up to its diagonal.
     // The cuts fall where they would with no such split.
     let cut = depth(rows, keys);
-    let common = if seen.first == keys { keys } else { seen.first / cut * cut };
-    let values = |top: usize, m: usize, from: usize, to: usize| {
-        let b = Block { panel: WIDE, ins: to - from, outs: hd, depth: cut };
-        // SAFETY: rows `[top, top + m)` of probabilities, every `wide`, for keys
-        // `[from, to)`, which the loop above wrote; those keys' rows of `hd`
-        // values; and as many rows of `hd` floats every `ds` (asserted). A row of
-        // values is `hd / 32` panels side by side.
-        unsafe {
-            let (p, v) = (at.add(top * wide + from), head.values.as_ptr().add(from * hd));
-            let o = o_at.add(top * ds);
-            if hd == 64 {
-                product::<64>(&b, m, p, wide, v, o, ds, from > 0);
-            } else {
-                product::<32>(&b, m, p, wide, v, o, ds, from > 0);
+    let common = if masked { seen.first / cut * cut } else { keys };
+    // Rows `[top, top + n)` under keys `[from, to)`. One loop for both kinds, so
+    // that the product is written, and built in, once.
+    let (mut top, mut n, mut from, mut to) = (0, m, 0, common);
+    let mut next = 0;
+    loop {
+        if to > from {
+            let b = Block { panel: WIDE, ins: to - from, outs: hd, depth: cut };
+            // SAFETY: rows `[top, top + n)` of probabilities, every `wide`, for
+            // keys `[from, to)`, which the loop above wrote; those keys' rows of
+            // `hd` values; and as many rows of `hd` floats every `ds` (asserted).
+            // A row of values is `hd / 32` panels side by side.
+            unsafe {
+                let (p, v) = (at.add(top * wide + from), head.values.as_ptr().add(from * hd));
+                let o = o_at.add(top * ds);
+                if hd == 64 {
+                    product::<64>(&b, n, p, wide, v, o, ds, from > 0);
+                } else {
+                    product::<32>(&b, n, p, wide, v, o, ds, from > 0);
+                }
             }
         }
-    };
-    if common > 0 {
-        values(0, m, 0, common);
-    }
-    for top in (0..m).step_by(TILE) {
-        let n = TILE.min(m - top);
-        let to = seen.by(top + n - 1);
-        if to > common {
-            values(top, n, common, to);
+        if !masked || next >= m {
+            break;
         }
+        (top, n, from) = (next, TILE.min(m - next), common);
+        to = seen.by(top + n - 1);
+        next += TILE;
     }
     for (o, sum) in dst.chunks_mut(ds).zip(&sums[..m]) {
         // A row's largest score adds exp(0), so its sum is at least 1.
