@@ -4079,7 +4079,7 @@ checksum = "4a89ad89308b0e075133a305e10aedacb5c4c78cdf0b1e542996c9a8799afb23"
 [[package]]
 name = "rusty_json_turbo"
 version = "0.3.3"
-source = "git+https://github.com/Remade-With-Rust/rusty_json_turbo?branch=master#12c7db3f5c165d9499e791dcebaa3d2495749663"
+source = "git+https://github.com/Remade-With-Rust/rusty_json_turbo?tag=rusty_json_turbo-v0.3.3#e70de91736aedc232e4f2af5e0b943cfeb69d702"
 dependencies = [
  "itoa",
  "memchr",
@@ -4092,7 +4092,7 @@ dependencies = [
 [[package]]
 name = "rusty_json_turbo-accel"
 version = "0.3.3"
-source = "git+https://github.com/Remade-With-Rust/rusty_json_turbo?branch=master#12c7db3f5c165d9499e791dcebaa3d2495749663"
+source = "git+https://github.com/Remade-With-Rust/rusty_json_turbo?tag=rusty_json_turbo-v0.3.3#e70de91736aedc232e4f2af5e0b943cfeb69d702"
 
 [[package]]
 name = "rusty_pdf_core"
@@ -4281,7 +4281,7 @@ dependencies = [
 [[package]]
 name = "serde_json"
 version = "1.0.151"
-source = "git+https://github.com/Remade-With-Rust/rusty_json_turbo?branch=master#12c7db3f5c165d9499e791dcebaa3d2495749663"
+source = "git+https://github.com/Remade-With-Rust/rusty_json_turbo?tag=rusty_json_turbo-v0.3.3#e70de91736aedc232e4f2af5e0b943cfeb69d702"
 dependencies = [
  "rusty_json_turbo",
 ]
