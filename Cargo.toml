@@ -54,7 +54,7 @@ toml = "0.8"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 hound = "3"
-sha2 = "0.10"
+sha2 = "0.11"
 serde_json = "1"
 regex = "1"
 rayon = "1"
