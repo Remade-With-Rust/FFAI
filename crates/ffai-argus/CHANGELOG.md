@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/Remade-With-Rust/FFAI/compare/ffai-argus-v0.10.2...ffai-argus-v0.11.0) - 2026-12-25
+
+### Other
+
+- the READMEs show what the new releases made faster ([#108](https://github.com/Remade-With-Rust/FFAI/pull/108))
+- *(mercury)* speech synthesis in 13 to 27 % less time on one core ([#106](https://github.com/Remade-With-Rust/FFAI/pull/106))
+- *(argus)* a short caption in 15 to 22 % less time, 44 to 46 % less on several cores ([#102](https://github.com/Remade-With-Rust/FFAI/pull/102))
+- *(deps)* house crates at their latest releases ([#97](https://github.com/Remade-With-Rust/FFAI/pull/97))
+
 ## [0.10.2](https://github.com/Remade-With-Rust/FFAI/compare/ffai-argus-v0.10.1...ffai-argus-v0.10.2) - 2026-11-28
 
 ### Other

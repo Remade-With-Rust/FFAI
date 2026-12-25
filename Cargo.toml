@@ -24,14 +24,14 @@ authors = ["Remade With Rust"]
 
 [workspace.dependencies]
 # ---- internal crates ----
-ffai-core = { path = "crates/ffai-core", version = "0.9.2" }
-ffai-media = { path = "crates/ffai-media", version = "0.7.4" }
-ffai-models = { path = "crates/ffai-models", version = "0.7.1" }
-ffai-mercury = { path = "crates/ffai-mercury", version = "1.2.2" }
-ffai-carmenta = { path = "crates/ffai-carmenta", version = "0.14.1" }
-ffai-diana = { path = "crates/ffai-diana", version = "0.11.2" }
-ffai-argus = { path = "crates/ffai-argus", version = "0.10.2" }
-ffai-bench = { path = "crates/ffai-bench", version = "0.8.4" }
+ffai-core = { path = "crates/ffai-core", version = "0.9.3" }
+ffai-media = { path = "crates/ffai-media", version = "0.7.5" }
+ffai-models = { path = "crates/ffai-models", version = "0.7.2" }
+ffai-mercury = { path = "crates/ffai-mercury", version = "1.2.3" }
+ffai-carmenta = { path = "crates/ffai-carmenta", version = "0.14.2" }
+ffai-diana = { path = "crates/ffai-diana", version = "0.11.3" }
+ffai-argus = { path = "crates/ffai-argus", version = "0.11.0" }
+ffai-bench = { path = "crates/ffai-bench", version = "0.8.5" }
 
 # ---- tensor spine ----
 # Candle is FFai's PyTorch: every engine shares its Tensor/Device types so

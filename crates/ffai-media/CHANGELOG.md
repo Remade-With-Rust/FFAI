@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.5](https://github.com/Remade-With-Rust/FFAI/compare/ffai-media-v0.7.4...ffai-media-v0.7.5) - 2026-12-25
+
+### Other
+
+- *(deps)* house crates at their latest releases ([#97](https://github.com/Remade-With-Rust/FFAI/pull/97))
+
 ## [0.7.4](https://github.com/Remade-With-Rust/FFAI/compare/ffai-media-v0.7.3...ffai-media-v0.7.4) - 2026-11-29
 
 ### Other

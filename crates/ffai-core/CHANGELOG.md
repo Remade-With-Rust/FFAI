@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.3](https://github.com/Remade-With-Rust/FFAI/compare/ffai-core-v0.9.2...ffai-core-v0.9.3) - 2026-12-25
+
+### Fixed
+
+- *(diana)* a class filter no longer loses detections to other classes ([#98](https://github.com/Remade-With-Rust/FFAI/pull/98))
+
+### Other
+
+- *(mercury)* speech recognition in 8 to 12 % less time, synthesis 13 %, speaker turns 21 to 75 % ([#99](https://github.com/Remade-With-Rust/FFAI/pull/99))
+
 ## [0.9.2](https://github.com/Remade-With-Rust/FFAI/compare/ffai-core-v0.9.1...ffai-core-v0.9.2) - 2026-11-28
 
 ### Other

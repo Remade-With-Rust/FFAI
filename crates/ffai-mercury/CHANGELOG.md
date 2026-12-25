@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.3](https://github.com/Remade-With-Rust/FFAI/compare/ffai-mercury-v1.2.2...ffai-mercury-v1.2.3) - 2026-12-25
+
+### Other
+
+- the READMEs show what the new releases made faster ([#108](https://github.com/Remade-With-Rust/FFAI/pull/108))
+- *(mercury)* speech synthesis in 13 to 27 % less time on one core ([#106](https://github.com/Remade-With-Rust/FFAI/pull/106))
+- *(mercury)* speech recognition in 8 to 12 % less time, synthesis 13 %, speaker turns 21 to 75 % ([#99](https://github.com/Remade-With-Rust/FFAI/pull/99))
+
 ## [1.2.2](https://github.com/Remade-With-Rust/FFAI/compare/ffai-mercury-v1.2.1...ffai-mercury-v1.2.2) - 2026-11-28
 
 ### Other
