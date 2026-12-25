@@ -449,6 +449,11 @@ pub fn resize_lanczos_u8(
     };
     let wide = dw * channels;
     let avx2 = have_avx2();
+    // At a whole-number scale some samples sit exactly on the kernel's zeros: 5
+    // taps of 18 going from 1536 to 512. Most tables have none, and their rows
+    // are not asked.
+    #[cfg(target_arch = "x86_64")]
+    let zeros = t.k.contains(&0);
     // Consumed only by the x86_64 arm below.
     #[cfg(not(target_arch = "x86_64"))]
     let _ = avx2;
@@ -473,7 +478,7 @@ pub fn resize_lanczos_u8(
                     // SAFETY: `avx2` was probed by `have_avx2()` above.
                     #[allow(unsafe_code)]
                     unsafe {
-                        vertical_row_avx2(rows, orow, &mid, start, row, wide);
+                        vertical_row_avx2(rows, orow, &mid, start, row, zeros, wide);
                     }
                     return;
                 }
@@ -489,8 +494,7 @@ pub fn resize_lanczos_u8(
 #[inline(always)]
 fn vertical_row(acc: &mut [i32], orow: &mut [u8], mid: &[u8], start: usize, taps: &[i32], wide: usize) {
     let seed = 1 << (PRECISION_BITS - 1);
-    // At a whole-number scale some samples sit exactly on the kernel's zeros:
-    // 5 taps of 18 going from 1536 to 512. Their rows add nothing.
+    // A tap that weighs nothing adds nothing.
     let mut taps = taps.iter().enumerate().filter(|&(_, &w)| w != 0);
     // The first tap starts the sum, so the accumulator is never filled first.
     if let Some((kk, &w)) = taps.next() {
@@ -564,7 +568,8 @@ fn horizontal_row(orow: &mut [u8], srow: &[u8], t: &FixedTaps, channels: usize) 
 /// 64 samples of the output row sit in eight registers while every tap is added
 /// to them, and leave as 64 bytes: no sum is ever stored. The shift and the two
 /// saturating packs are [`clip8`] for every `i32`. `rows` is
-/// scratch: where each tap's source row begins, and its weight.
+/// scratch: where each tap's source row begins, and its weight. With `zeros`,
+/// taps that weigh nothing are looked for and left out.
 ///
 /// aarch64 and wasm32 run [`vertical_row`], whose loop their baseline vectors
 /// already widen.
@@ -580,6 +585,7 @@ unsafe fn vertical_row_avx2(
     mid: &[u8],
     start: usize,
     taps: &[i32],
+    zeros: bool,
     wide: usize,
 ) {
     use std::arch::x86_64::{
@@ -589,8 +595,12 @@ unsafe fn vertical_row_avx2(
         _mm256_storeu_si256,
     };
     rows.clear();
-    let taps = taps.iter().enumerate().filter(|&(_, &w)| w != 0);
-    rows.extend(taps.map(|(kk, &w)| ((start + kk) * wide, w)));
+    let taps = taps.iter().enumerate().map(|(kk, &w)| ((start + kk) * wide, w));
+    if zeros {
+        rows.extend(taps.filter(|&(_, w)| w != 0));
+    } else {
+        rows.extend(taps);
+    }
     assert!(
         orow.len() == wide && rows.iter().all(|&(at, _)| at + wide <= mid.len()),
         "a tap outside the image"
@@ -1446,12 +1456,16 @@ mod tests {
                     let (mut acc, mut want, mut got) =
                         (vec![7; wide], vec![0; wide], vec![0; wide]);
                     vertical_row(&mut acc, &mut want, &mid, start, &taps[..n], wide);
-                    // SAFETY: AVX2 was probed above.
-                    #[allow(unsafe_code)]
-                    unsafe {
-                        vertical_row_avx2(&mut rows, &mut got, &mid, start, &taps[..n], wide);
+                    // The zeros among the taps make no difference, found or not.
+                    for zeros in [true, false] {
+                        got.fill(0);
+                        // SAFETY: AVX2 was probed above.
+                        #[allow(unsafe_code)]
+                        unsafe {
+                            vertical_row_avx2(&mut rows, &mut got, &mid, start, &taps[..n], zeros, wide);
+                        }
+                        assert_eq!(got, want, "{wide} samples, {n} taps from row {start}, zeros {zeros}");
                     }
-                    assert_eq!(got, want, "{wide} samples, {n} taps from row {start}");
                 }
             }
         }
