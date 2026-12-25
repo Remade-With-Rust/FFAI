@@ -1,9 +1,66 @@
 # Carmenta: the 15 veins, mapped
 
 Instruction-count campaign on `ffai-carmenta`. The verdict is callgrind Ir, one thread, collected only inside the
-instrument's region functions. **Every number on this page is an estimate from reading the source; none is counted.**
-The baseline was queued when this was written. Before building a candidate, check its line against the baseline census:
-the per-element costs of candle's loops and the totals of the modes are the two things most likely to be off.
+instrument's region functions. **Every number outside "Results" is an estimate from reading the source**,
+made before the baseline was counted. What came of each candidate is in "Results".
+
+<!-- results -->
+## Results
+
+Instructions counted with callgrind on GitHub's runners, one thread, each commit against the counted commit before it on
+the same machine. A win saves at least 0.1 % and 20,000 instructions on one public operation, makes no other more than 0.02 % worse and
+leaves the printed results as they were. A larger rise marked "noise" was counted repeatedly on both sides, and the 95 % interval of the
+difference reaches zero; other rises beside a win are explained in the notes. The commits are those of the branch before it was merged as one. These are instruction counts, not times.
+
+| id | vein | commit | largest saving | largest loss | verdict |
+|---|---|---|---|---|---|
+| v08a | V08 | 41c4cfa stride-2 depthwise rows reach the vector kernel | `det` −498,875,918 (−6.24 %) | none above 0.02 % | win |
+| v02a | V02 | 1ab518a the detector's upsampling interleave is written directly | `det` −343,923,979 (−4.59 %) | none above 0.02 % | win |
+| v15a | V15 | e886a43 a text blob's hull is built from its row ends | `post` −181,272,714 (−39.10 %) | none above 0.02 % | win |
+| v04a | V04 | 85e455d a bilinear resize finds each column's samples once | `pre` −495,752,349 (−39.61 %) | none above 0.02 % | win |
+| v02f | V02 | 20b412c the copies around CRAFT's convolutions go by row | `craft` −6,955,682,098 (−29.43 %) | none above 0.02 % | win |
+| v09e | V09 | 67106f5 max pooling compares whole rows | `live` −1,015,704,867 (−4.62 %) | none above 0.02 % | win |
+| v14a | V14 | be9b0fe the white-corridor test reads its box by row | `post` −39,032,887 (−13.83 %) | none above 0.02 % | win |
+| v06a | V06 | 42c5331 the flood fill needs no range tests | `post` −125,622,442 (−51.63 %) | none above 0.02 % | win |
+| v05c | V05 | 8ff593f the neck's top-down step upsamples and adds in one pass | `det` −239,285,002 (−3.41 %) | none above 0.02 % | win |
+| v13a | V13 | c944deb nobody reads the median width of a cut's lines | `post` −698,910 (−0.59 %) | none above 0.02 % | win |
+| v12a | V12 | 96fac1e the search for the next text blob skips blank paper | `post` −23,506,368 (−20.10 %) | none above 0.02 % | win |
+| v01a | V01 | 301ad1c the activation passes stop clearing their outputs | `rec` −94,162,609 (−3.90 %) | none above 0.02 % | win |
+| v11a | V11 | 242db83 a resize converts each source sample once, in lanes | `pre` −466,759,589 (−61.76 %) | none above 0.02 % | win |
+| v07a | V07 | 8204e41 the bounding box of a one-box line is the box | `post` −46,824 (−0.05 %) | none above 0.02 % | below the floor |
+| v03a | V03 | c9afecf the SVTR graph is resolved once, not once per crop | `det` −20,330,486 (−0.32 %) | none above 0.02 % | win |
+| v10a | V10 | 6ec12fd the SVTR head's softmax is one pass per row, in place | `rec` −119,775,447 (−5.17 %) | none above 0.02 % | win |
+| r1-tip |  | 3f69a6e a named fixture directory without the fixtures fails the oracles | `pre` −17,666,708 (−6.11 %) | `det` +20,320,422 (+0.32 %) | not a candidate |
+| v08b | V08 | 09bc871 both activation passes run in eight lanes | `rec` −75,522,907 (−3.44 %) | none above 0.02 % | win |
+| v05d | V05 | 35a4d29 a grey page is resized once, not once per channel | `pre` −115,801,821 (−42.68 %) | none above 0.02 % | win |
+| v05a | V05 | 2dcede9 a step's class and its probability come from one walk | `rec` −29,619,027 (−1.40 %) | none above 0.02 % | win |
+| v14c | V14 | e1ab4d7 a depthwise row stays in registers over all its taps | `rec` −503,038,541 (−24.04 %) | `post` +34,572 (+0.04 %) | gain on one mode, loss on another |
+| v09b | V09 | f68eb06 the mean over the height adds whole rows | `rec` −56,344,854 (−3.54 %) | none above 0.02 % | win |
+| v06b | V06 | ad42bf8 a colour page is made grey by whole pixels | `rec` −213,692 (−0.01 %) | `pre` +497,416 (+0.32 %) | no gain, some modes worse |
+| v11b | V06 | cd49272 the change gate reads its samples row by row | `rec` −98,357 (−0.01 %) | `live` +17,513,084 (+0.09 %) | no gain, some modes worse |
+| v15b | V15 | 068cdb4 a crop's percentiles are selected, not sorted out | `rec` −3,998,729 (−0.26 %) | none above 0.02 % | win |
+| v01b | V01 | d4c2f6a both convolution kernels write each output once | `det` −181,811,800 (−3.19 %) | none above 0.02 % | win |
+| v07c | V06 | c7f2a84 the 3x3 tile knows its channel count when compiled | `live` −4,517,901,026 (−22.71 %) | none above 0.02 % | win |
+| v02d | V02 | e012893 a 3x3 tile inside one row is stored, not copied out | `live` −1,115,033,725 (−7.25 %) | `post` +28,536 (+0.03 %) | gain on one mode, loss on another |
+| v04c | V04 | 4fe38d5 a bicubic column's taps and weights are worked out once | `live` −78,355,537 (−0.55 %) | none above 0.02 % | win |
+| v03b | V03 | bed2c22 the CRNN's LSTM steps on slices, not on tensors | `live` −318,560,473 (−2.25 %) | none above 0.02 % | win |
+| v12c | V13 | e5c70ac no softmax for the steps a line drops | `ocr` −8,022,547 (−0.08 %) | `rec` +933,011 (+0.06 %) | no gain, some modes worse |
+| v12e | V12 | 6cbc0be the 3x3 tile skips input rows that are all zero | `post` −25,396 (−0.03 %) | `live` +366,857,290 (+2.65 %) | no gain, some modes worse |
+| v14e | V14 | 3cd33af a 3x3 filter is turned by 8x8 blocks, not weight by weight | `craft` −228,109,572 (−1.52 %) | none above 0.02 % | win |
+| v10b | V10 | d854d7b the text map's sigmoid runs in lanes | `det` −43,280,396 (−0.96 %) | none above 0.02 % | win |
+| v11b-fix |  | 40988c4 v11b the change gate appends its rows, nothing is cleared | `pre` −1,983,257 (−1.26 %) | `live` +4,355,454 (+0.03 %) | not a candidate |
+| v06b-back |  | e1a48bf v06b a colour page is made grey by index again | `post` −40,417 (−0.04 %) | `pre` +1,485,823 (+0.95 %) | not a candidate |
+
+Notes:
+
+- **v10a**: Float-close: at the final head the line reader's output is within 3.7e-6 of the reference's (1e-4 allowed) and picks the same character at every step.
+- **v12e**: Taken out: fewer instructions when reading a line, but on an AMD EPYC 9V45 that step took 40 % longer, and CRAFT ran 0.8 % more instructions.
+- **v10b**: Float-close: at the final head the text detector's map is within 7.5e-5 of the reference's (5e-3 allowed), no pixel changes side at the threshold, and the four boxes agree.
+
+Counted as one idea: v06b and v11b.
+
+With at most two wins a vein, 25 count towards 30.
+<!-- /results -->
 
 ## The instrument
 
@@ -230,30 +287,29 @@ Thin otherwise: the model code is a handful of large functions called tens of ti
 - Citations of files that do not exist: `mobiledet.rs:40`, `craft.rs:18` and the head of `crnn.rs` name oracle tests now
   in `tests/oracles.rs`; `conv3x3.rs:211` and `:410` cite the wasm plan under `docs/plans`, now in `docs/finished`.
 
-## Round 1: built, queued, not counted
+## Round 1: built
 
 One commit each, in this order, on top of the instrument. Every row type-checks (library, tests and examples on
-x86-64; the library up to v11a on aarch64). **Nothing here has been counted, and none of the new tests had been run
-when this was written.**
+x86-64; the library up to v11a on aarch64). The counts are in "Results".
 
 | vein | label | what | status |
 |---|---|---|---|
-| V08 | v08a | stride-2 depthwise rows take a vector kernel (de-interleaving loads) | queued, not counted |
-| V02 | v02a | the transposed convolutions' weight matrix laid out at load, and the interleave of their output written directly (v04d folded in) | queued, not counted |
-| V15 | v15a | a blob's hull is built from its row ends instead of every pixel; the skew estimate shares them | queued, not counted |
-| V04 | v04a | the `u8` bilinear resize finds each column's samples once | queued, not counted |
-| V02 | v02f | im2col and output copies by row for CRAFT's odd-shaped convolutions and the CRNN's last (`FFAI_IM2COL=0` restores candle) | queued, not counted |
-| V09 | v09e | max pooling by whole rows, in CRAFT and the CRNN | queued, not counted |
-| V14 | v14a | the white-corridor test reads its box by row, not by column | queued, not counted |
-| V06 | v06a | a framed mask, so the flood fill needs no range tests, and neighbours are read a word at a time | queued, not counted |
-| V05 | v05c | the neck's upsample and add in one pass | queued, not counted |
-| V13 | v13a | the unused median width is no longer sorted for | queued, not counted |
-| V12 | v12a | the search for the next blob skips 32 blank cells at a time | queued, not counted |
-| V01 | v01a | both epilogues write into uninitialised buffers | queued, not counted |
-| V11 | v11a | a resize widens each source row once, in lanes, and keeps the row it will need again | queued, not counted |
-| V07 | v07a | the bounding box of a one-box line is the box | queued, not counted |
-| V03 | v03a | the SVTR graph is resolved once per model, not once per crop | queued, not counted |
-| V10 | v10a | the SVTR head's softmax is one in-place pass per row. **Float-close**: `examples/svtr_oracle.rs`, 8.857e-5 of a 1e-4 bar when last recorded, must be run on this commit. Last in the chain because it is the only one that moves bits | queued, not counted |
+| V08 | v08a | stride-2 depthwise rows take a vector kernel (de-interleaving loads) | counted |
+| V02 | v02a | the transposed convolutions' weight matrix laid out at load, and the interleave of their output written directly (v04d folded in) | counted |
+| V15 | v15a | a blob's hull is built from its row ends instead of every pixel; the skew estimate shares them | counted |
+| V04 | v04a | the `u8` bilinear resize finds each column's samples once | counted |
+| V02 | v02f | im2col and output copies by row for CRAFT's odd-shaped convolutions and the CRNN's last (`FFAI_IM2COL=0` restores candle) | counted |
+| V09 | v09e | max pooling by whole rows, in CRAFT and the CRNN | counted |
+| V14 | v14a | the white-corridor test reads its box by row, not by column | counted |
+| V06 | v06a | a framed mask, so the flood fill needs no range tests, and neighbours are read a word at a time | counted |
+| V05 | v05c | the neck's upsample and add in one pass | counted |
+| V13 | v13a | the unused median width is no longer sorted for | counted |
+| V12 | v12a | the search for the next blob skips 32 blank cells at a time | counted |
+| V01 | v01a | both epilogues write into uninitialised buffers | counted |
+| V11 | v11a | a resize widens each source row once, in lanes, and keeps the row it will need again | counted |
+| V07 | v07a | the bounding box of a one-box line is the box | counted |
+| V03 | v03a | the SVTR graph is resolved once per model, not once per crop | counted |
+| V10 | v10a | the SVTR head's softmax is one in-place pass per row. **Float-close**: `examples/svtr_oracle.rs`, 8.857e-5 of a 1e-4 bar when last recorded, must be run on this commit. Last in the chain because it is the only one that moves bits | counted |
 
 Every vein has one candidate in this round, V02 has two.
 
@@ -265,10 +321,9 @@ than the size claims; the content class is measured only for the PARSeq arm; the
 above. Still open: `conv3x3`'s scalar tail multiplies then adds while its tiles fuse. Fixing it moves output bits, so
 it belongs with v14d and its oracles.
 
-## Round 2: queued, not counted
+## Round 2: built
 
-On top of round 1's tip, one commit each, in this order. **Nothing in this table has been counted, and none of the new
-tests had been run when this was written.** Round 1 had not been counted either, so candidates were chosen from the
+On top of round 1's tip, one commit each, in this order. The counts are in "Results". Round 1 had not been counted when these were chosen, so they were chosen from the
 source and not from a census. Every estimate above that a commit below rests on is still an estimate.
 
 Repairs after review, before the wins:
@@ -343,8 +398,7 @@ kernels fall back to a portable loop on both, except `conv3x3`, which has its ow
 
 ### Review of round 2: rulings
 
-An independent reviewer read every commit of round 2. **Still nothing is counted and none of its tests had been run**;
-"sound" below means by reading and by emulation. The commits keep the vein they were built under in their messages;
+An independent reviewer read every commit of round 2. It was written before the counts; "sound" below means by reading and by emulation. The commits keep the vein they were built under in their messages;
 this page decides what they count for.
 
 - **v11b is not a V11 win.** The frames `live` measures are 8-bit grey, and each sample still gets its one scalar

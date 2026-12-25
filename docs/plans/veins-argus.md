@@ -8,6 +8,81 @@ worth trying in each vein, and what is not.
 least 0.1 % of a mode and 20,000 Ir, anchors identical (or `float-close`, with the oracle and its margin
 named), no other mode worse by more than 0.02 %.
 
+<!-- results -->
+## Results
+
+Instructions counted with callgrind on GitHub's runners, one thread, each commit against the counted commit before it on
+the same machine. A win saves at least 0.1 % and 20,000 instructions on one public operation, makes no other more than 0.02 % worse and
+leaves the printed results as they were. A larger rise marked "noise" was counted repeatedly on both sides, and the 95 % interval of the
+difference reaches zero; other rises beside a win are explained in the notes. The commits are those of the branch before it was merged as one. These are instruction counts, not times.
+
+| id | vein | commit | largest saving | largest loss | verdict |
+|---|---|---|---|---|---|
+| base1 |  | 322f88e count the channel conversion, with one RGBA frame | `caption_lite` −143,702 (−0.00 %) | `frame` +3,380,536 (+0.40 %) | not a candidate |
+| v15a | V15 | cf871d5 ask for the thread count once, not once a product | `decode160` −1,156,753 (−0.25 %) | none above 0.02 % | win |
+| v02a | V02 | 4bcb55d merge the prompt from the tower's own blocks | `assemble` −30,400,232 (−77.12 %) | none above 0.02 % | win |
+| v02d | V02 | 55b4f86 copy each text vector from the table into the prompt | `assemble` −2,141,570 (−23.74 %) | none above 0.02 % | win |
+| v05b | V05 | 3038fd9 carry the runs of image tokens, not 1,088 ids | `assemble` −149,769 (−2.18 %) | `text` +32,680 (+0.17 %) | win |
+| v13d | V13 | f23f8d6 tokenise for the ids, without the offsets | `text` −328,175 (−1.69 %) | none above 0.02 % | win |
+| v04b | V04 | ee30f49 the chat template is tokenised once, at load | `text` −3,769,702 (−19.78 %) | none above 0.02 % | win |
+| v13b | V13 | aabacab no pass for the token after the last | `generate` −55,914,365 (−1.47 %) | none above 0.02 % | win |
+| v03c | V03 | 8761c67 one scratch row for the resampler's weights | `frame` −4,699,382 (−0.55 %) | none above 0.02 % | win |
+| v04a | V04 | ded68f0 one weight table for both axes of a square image | `pre` −6,550,169 (−1.19 %) | none above 0.02 % | win |
+| v06a | V06 | d0a6cfc the resampler's windows are checked once a table | `frame` −71,208,308 (−8.45 %) | none above 0.02 % | win |
+| v04d | V04 | f816508 a repeating row of weights is computed once | `frame` −20,966,294 (−2.72 %) | none above 0.02 % | win |
+| v01a | V14 | 013c154 the vertical pass starts its sum with the first tap | `frame` −4,179,052 (−0.56 %) | `text` +4,028 (+0.03 %), noise | win |
+| v12b | V12 | d2bb975 vertical taps that weigh nothing are passed over | `frame` −4,336,474 (−0.58 %) | `pre` +269,304 (+0.05 %) | win |
+| v14c | V14 | 61ab3d7 the vertical pass keeps 64 sums in registers | `pre` −7,194,605 (−1.45 %) | none above 0.02 % | win |
+| v11b | V11 | 74a378b the vertical pass stores bytes, not sums | `frame` −44,029,983 (−6.01 %) | none above 0.02 % | win |
+| v08c | V08 | 7921462 an AVX2 kernel for the horizontal RGB pass | `frame` −452,617,239 (−65.75 %) | none above 0.02 % | win |
+| v13b-fix |  | 698e46a v13b the trace counts the passes that ran | `caption_lite` −5,752 (−0.00 %) | none above 0.02 % | not a candidate |
+| v11a | V11 | 19c62d5 a tile's pixels to planes, eight at a time | `pre` −33,037,497 (−17.94 %) | none above 0.02 % | win |
+| v08a | V08 | 9d30818 the vision tower's linear layers on panels packed once | `tile2` −980,134,197 (−16.61 %) | `text` +4,234 (+0.03 %), noise | gain, output check open |
+| v11c | V11 | 5fa9cf4 the alpha channel dropped eight pixels at a time | `frame` −2,169,419 (−0.94 %) | none above 0.02 % | win |
+| v05c | V05 | 78d3aac the gated MLP's activation in one walk | `decode160` −241,712 (−0.05 %) | none above 0.02 % | below the floor |
+| v08b | V08 | 0dbb028 the text tower's linear layers on panels | `decode160` −242,932,192 (−52.48 %) | none above 0.02 % | win |
+| v14d | V14 | e0db842 text attention a block of rows at a time | `decode1142` −40,422,305 (−33.83 %) | none above 0.02 % | win |
+| v01d | V01 | c83bd95 attention's output is not zeroed before it is written | `decode160` −606,720 (−0.33 %) | none above 0.02 % | win |
+| v12c | V12 | 9a5b1c9 the prompt's masked half is not computed | `prefill160` −24,265,980 (−0.55 %) | `decode160` +165,600 (+0.09 %) | win |
+| v14f | V14 | 425a135 vision attention a block of rows at a time | `tile2` −218,032,054 (−4.43 %) | none above 0.02 % | gain, not timed alone |
+| v07c | V07 | ffcd42c the softmax row inside the block, its constants loaded once | `generate` −692,940 (−0.03 %) | `decode1142` +86,184 (+0.11 %) | no gain, some modes worse |
+| v10a | V10 | c230f8c a shorter exp for the softmax row | `decode1142` −534,942 (−0.68 %) | none above 0.02 % | win |
+| v09b | V09 | 13fefe6 the row maximum on four vectors | `text` −14,493 (−0.09 %) | `generate` +555,390 (+0.02 %) | no gain, some modes worse |
+| v06d | V06 | ba54d54 the rotary turn of a row vectorises | `generate` −3,686,793 (−0.14 %) | `text` +12,499 (+0.08 %) | win |
+| v09a | V09 | f144330 RMS norm's sums on four vectors | `decode160` −572,456 (−0.31 %) | none above 0.02 % | win |
+| v10b | V10 | a77c386 SiLU and GELU on the shorter exp | `tile2` −8,665,106 (−0.19 %) | none above 0.02 % | win |
+| v13a | V13 | fe67ff6 the last layer answers for the last token only | `prefill160` −133,977,123 (−3.10 %) | `decode160` +92,030 (+0.05 %) | gain on one mode, loss on another |
+| v15e | V15 | 7a94c7e token ids to text by table | `text` −2,371,654 (−15.52 %) | none above 0.02 % | win |
+| v03b | V03 | 7e259ab a decode step on slices | `decode160` −5,372,554 (−2.93 %) | none above 0.02 % | win |
+| v10b-fix |  | bfb63ed v10b a constant with no digits an f32 cannot hold | `text` −5,908 (−0.05 %) | none above 0.02 % | not a candidate |
+| v14d-fix |  | 60ae83b v14d heads that cannot share a cache keep the tensor path | `caption_lite` −3,258 (−0.00 %) | none above 0.02 % | not a candidate |
+| v08a-fix |  | 2709c0e v08a the weight pointer may end outside its allocation | none | none above 0.02 % | not a candidate |
+| v03b-fix |  | 41a17a7 v03b as_room is an unsafe function | none | none above 0.02 % | not a candidate |
+| v14f-fix |  | 301c98c v14f vision attention shares its blocks out in the tile loop too | `caption_lite` −6,570 (−0.00 %) | none above 0.02 % | not a candidate |
+| v05b-fix |  | 025cf36 v05b the list of runs is small and counted once | `text` −40,726 (−0.32 %) | none above 0.02 % | not a candidate |
+| v08-tile3 |  | 360fe8c v08 the three-row tile no longer keeps a sum on the stack | `tile2` −12,449,155 (−0.27 %) | `assemble` +2,531 (+0.04 %) | not a candidate |
+| v12b-fix |  | ef28a75 v12b a table is asked once whether it has zero weights | `pre` −618,488 (−0.41 %) | `text` +10,972 (+0.09 %), noise | not a candidate |
+| v12c-fix |  | ad5623d v12c a row that sees every key does not look for a masked half | `decode160` −134,640 (−0.08 %) | none above 0.02 % | not a candidate |
+
+Notes:
+
+- **v05b**: Judged with its repair, each counted against its own parent: building a prompt falls by 161,063 instructions over the two, and the rise in tokenizing (+32,680) is more than taken back by the repair (-40,726).
+- **v13b**: The rise in the text mode is noise: over 16 counts of each build the medians differ by 0.009%.
+- **v12b**: Judged with its repair, each counted against its own parent: photo preparation falls by 349,184 instructions over the two and a video frame by 0.58 %. The rise in the text mode is noise: over 20 counts of each build the 95 % interval spans zero.
+- **v08b**: Float-close: With the branch as a whole, the reference caption is reproduced word for word, and the unit test holds the logits within 1e-4 of their size.
+- **v14d**: Float-close: With the branch as a whole, the reference caption is reproduced word for word, and the unit test bounds the difference from the scalar softmax.
+- **v12c**: Judged with its repair, each counted against its own parent: what is left on a decode step is +0.017 % and +0.006 %, under the limit of 0.02 %.
+- **v14f**: Its split across cores cannot be seen in a one-thread count, and it was timed only with the branch as a whole: two layers of the image encoder take 30 to 36 % less time on four cores. One idea with v14d, so it earns nothing of its own. Float-close: with the branch as a whole, the reference caption is reproduced word for word, and the image encoder agrees with the reference one (SNR above 70 dB).
+- **v10a**: Float-close: With the branch as a whole, the reference caption is reproduced word for word, and the unit test bounds the difference from the scalar softmax.
+- **v06d**: Its two parts were counted apart, as asked beforehand: the slices cut to one length save 0.101 % (186,880) of a decode run by themselves, just above the bar, and the vector form adds the rest (0.139 % when generating). The rise in the tokenizer is noise: over 16 counts of each build it is -0.01 % against the commit two before, and neither commit touches the tokenizer.
+- **v09a**: Float-close: With the branch as a whole, the reference caption is reproduced word for word, and the unit test bounds the difference from the scalar softmax.
+- **v10b**: Float-close: with the branch as a whole, the reference caption is reproduced word for word, the image encoder agrees with the reference one (SNR above 70 dB), and the unit test bounds the error at 8e-6.
+
+Counted as one idea: v08a and v08b; v14d and v14f; v10a and v10b; v01a and v14c.
+
+With at most two wins a vein, 24 count towards 30.
+<!-- /results -->
+
 ## The instrument
 
 `examples/ir_argus.rs`. Every mode is one region, minutes to count.
@@ -270,11 +345,11 @@ fused q\|k\|v at decode (+2 M); per-head and blocked vision attention (wall cloc
 | `tests/video_oracle.rs` | prints SKIP and passes when the model is missing |
 | comments | `Block::qkv` and "Three matmuls, deliberately" describe the unfused form; `DecodeArm::Direct` is called the default (`Gemm` is); `describe_image_traced`'s doc sits on `describe_image_unsplit` |
 
-## Batch 1: built, queued, NOT counted
+## Batch 1: built
 
 One change a commit, one behind the other, on `base1` (the instrument, with the channel conversion now inside `pre` and `frame`).
-Each is measured against the commit before it. All are meant to be bit-identical. They type-check, on x86-64 and aarch64; no test has
-run yet and there is no number here until the counts are in.
+Each is measured against the commit before it. All are meant to be bit-identical. They type-check, on x86-64 and aarch64. The counts are
+in "Results".
 
 | label | vein | what | where it should show |
 |---|---|---|---|
@@ -316,10 +391,10 @@ Dropped before building: v01c, v04c (part of v04b), v06b, v07a, v10c, v13c, v15b
 Open at the end of batch 1 and fixed in round 2: the process-global switch in `run_tower`; the dropped load error in `load_vb`;
 `tests/video_oracle.rs` passing without a model; a caption that reaches the last position of the text tower.
 
-## Round 2: queued, not counted
+## Round 2: built
 
 Batch 1's chain goes on. Each change is one commit, measured against the commit before it. Everything type-checks on x86-64 with
-the tests, and as a library on aarch64 and wasm32. **No count is in and no test has run yet**: every size below is an estimate from
+the tests, and as a library on aarch64 and wasm32. The counts are in "Results"; every size below is an estimate from
 the map above, and the shares are of the mode as it stands at that point of the chain, which nobody has seen.
 
 Repairs of batch 1: the trace counts the passes that ran and no longer the tokens (`v13b-fix`); the test of the KV growth fails
