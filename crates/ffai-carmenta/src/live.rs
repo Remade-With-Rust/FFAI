@@ -119,6 +119,9 @@ pub struct LiveSession {
     opts: OcrOptions,
     cfg: LiveConfig,
     prev_gray: Option<Vec<f32>>,
+    /// Width and height of the frame before: `prev_gray` and `bands` are only
+    /// about frames of this size.
+    prev_size: (u32, u32),
     prev_out: OcrOutput,
     prev_text: String,
     /// Open span: (start time, text).
@@ -128,6 +131,10 @@ pub struct LiveSession {
     /// result replaces the band set when it lands; it is NEVER on the
     /// serving path — that is what moves full-frame cost out of steady p95.
     pending_sweep: Option<std::thread::JoinHandle<Result<OcrOutput>>>,
+    /// The sweep in flight reads a frame of another size than the current one:
+    /// its result is dropped when it lands. (It keeps its place until then, so
+    /// that there is never more than one.)
+    sweep_outdated: bool,
     /// Wall time of the last dispatched sweep (or session start).
     last_sweep: std::time::Instant,
     /// Session start, for time-to-first-text.
@@ -301,11 +308,13 @@ impl LiveSession {
             opts,
             cfg,
             prev_gray: None,
+            prev_size: (0, 0),
             prev_out: OcrOutput::default(),
             prev_text: String::new(),
             open: None,
             segments: Vec::new(),
             pending_sweep: None,
+            sweep_outdated: false,
             last_sweep: std::time::Instant::now(),
             started: std::time::Instant::now(),
             bands: Vec::new(),
@@ -331,10 +340,19 @@ impl LiveSession {
         // none past pixel_delta).
         let w = img.width as usize;
         let gray = decimated_gray(img)?;
+        // Another size is another picture: neither the pixels to compare with
+        // nor the bands carry over, and the frame is read in full. The length
+        // of the plane does not tell: 1280x720 and 720x1280 have the same.
+        if self.prev_size != (img.width, img.height) {
+            self.prev_size = (img.width, img.height);
+            self.prev_gray = None;
+            self.bands.clear();
+            self.sweep_outdated = true;
+        }
         let ws = w.div_ceil(2);
         let (mut global_changed, mut outside_changed) = (0usize, 0usize);
         let mut band_changed = vec![0usize; self.bands.len()];
-        if let Some(prev) = self.prev_gray.as_ref().filter(|p| p.len() == gray.len()) {
+        if let Some(prev) = &self.prev_gray {
             let delta = self.cfg.pixel_delta;
             for (i, (a, b)) in prev.iter().zip(&gray).enumerate() {
                 if (a - b).abs() > delta {
@@ -347,7 +365,7 @@ impl LiveSession {
                 }
             }
         } else {
-            global_changed = usize::MAX; // first frame: always process
+            global_changed = usize::MAX; // first frame of its size: always process
         }
         let frac = f64::from(self.cfg.change_fraction);
         if (global_changed as f64) < gray.len() as f64 * frac {
@@ -358,7 +376,8 @@ impl LiveSession {
         // Harvest a finished background sweep: refresh band geometry.
         if self.pending_sweep.as_ref().is_some_and(std::thread::JoinHandle::is_finished)
             && let Some(handle) = self.pending_sweep.take()
-                && let Ok(Ok(full)) = handle.join() {
+                && let Ok(Ok(full)) = handle.join()
+                && !self.sweep_outdated {
                     // GEOMETRY ONLY. The sweep ran on an older frame, so its
                     // TEXT is stale by construction — caching it clobbered
                     // fresh dirty-band re-reads and resurrected old text
@@ -401,6 +420,7 @@ impl LiveSession {
             && ((self.stats.ocr_calls + 1) % self.cfg.full_sweep_every.max(1) == 0 || sweep_stale)
         {
             self.last_sweep = std::time::Instant::now();
+            self.sweep_outdated = false;
             let engine = self.engine.clone();
             let opts = self.opts.clone();
             let frame = img.clone();
@@ -658,6 +678,91 @@ mod tests {
             format: ffai_core::types::PixelFormat::Gray8,
             data: vec![v; 64],
         }
+    }
+
+    /// One full frame and what is read in it: its size and its lines.
+    type Page = ((u32, u32), &'static [(f32, f32, &'static str)]);
+
+    /// Reads the full frames it is given a script for, in that order, and takes
+    /// everything else for the crop of a band: one line that says the crop's
+    /// largest pixel, so that a test sees which pixels a band was last read from.
+    struct ScriptedEngine(std::sync::Mutex<std::collections::VecDeque<Page>>);
+
+    impl OcrEngine for ScriptedEngine {
+        fn info(&self) -> EngineInfo {
+            EngineInfo {
+                name: "scripted".into(),
+                task: Task::Ocr,
+                status: EngineStatus::Experimental,
+                description: String::new(),
+            }
+        }
+        fn recognize(&self, img: &ImageBuffer, _o: &OcrOptions) -> Result<OcrOutput> {
+            let mut script = self.0.lock().unwrap();
+            if script.front().is_some_and(|page| page.0 == (img.width, img.height)) {
+                return Ok(page_of(script.pop_front().unwrap().1));
+            }
+            let read = img.data.iter().max().unwrap().to_string();
+            Ok(page_of(&[(0.0, img.height as f32, read.as_str())]))
+        }
+    }
+
+    /// An auto-ROI session that uses its bands from the second frame on and
+    /// sweeps on every `full_sweep_every`th read.
+    fn scripted(script: &[Page], full_sweep_every: usize) -> LiveSession {
+        let engine = ScriptedEngine(std::sync::Mutex::new(script.iter().copied().collect()));
+        let cfg = LiveConfig {
+            auto_roi: true,
+            calib_calls: 1,
+            full_sweep_every,
+            sweep_max_age_secs: f64::INFINITY,
+            ..LiveConfig::default()
+        };
+        LiveSession::new(std::sync::Arc::new(engine), OcrOptions::default(), cfg)
+    }
+
+    /// A black `width x height` frame with `rows` at `v`.
+    fn striped((width, height): (u32, u32), rows: std::ops::Range<usize>, v: u8) -> ImageBuffer {
+        let w = width as usize;
+        let mut data = vec![0; w * height as usize];
+        data[rows.start * w..rows.end * w].fill(v);
+        ImageBuffer { width, height, format: ffai_core::types::PixelFormat::Gray8, data }
+    }
+
+    fn wait_for_sweep(s: &LiveSession) {
+        while !s.pending_sweep.as_ref().expect("a sweep in flight").is_finished() {
+            std::thread::yield_now();
+        }
+    }
+
+    /// Nothing of the old size answers for a frame of a new one: not the bands'
+    /// cached text, and not the pixels, though the two decimated planes of the
+    /// second case are the same 1024 values.
+    #[test]
+    fn a_frame_of_another_size_is_read_afresh() {
+        for (size, rows, v) in [((32, 32), 0..16, 200), ((128, 32), 0..8, 100)] {
+            let mut s = scripted(&[((64, 64), &[(0.0, 16.0, "old")]), (size, &[(0.0, 16.0, "new")])], 100);
+            assert_eq!(s.push_frame(&striped((64, 64), 0..16, 100), 0.0).unwrap().text(), "old");
+            assert_eq!(s.push_frame(&striped(size, rows, v), 1.0).unwrap().text(), "new", "{size:?}");
+        }
+    }
+
+    /// A sweep that read a frame of the old size says nothing about the new one.
+    #[test]
+    fn a_sweep_of_another_size_is_dropped() {
+        let mut s = scripted(
+            &[
+                ((64, 64), &[(0.0, 16.0, "old")]),
+                ((64, 64), &[(0.0, 16.0, "swept")]),
+                ((32, 32), &[(0.0, 16.0, "new")]),
+            ],
+            2,
+        );
+        s.push_frame(&striped((64, 64), 0..16, 0), 0.0).unwrap();
+        assert_eq!(s.push_frame(&striped((64, 64), 0..16, 100), 1.0).unwrap().text(), "100");
+        wait_for_sweep(&s);
+        assert_eq!(s.push_frame(&striped((32, 32), 0..16, 100), 2.0).unwrap().text(), "new");
+        assert_eq!(s.stats.sweeps_landed, 0);
     }
 
     #[test]
