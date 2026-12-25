@@ -12,6 +12,8 @@
 //!    entirely. If this fails, the filter is innocent.
 //! 3. **The upscaled tiles** — the only stage where Lanczos actually runs.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 
 use ffai_argus::preprocess::{fit_longest_edge, preprocess_rgb8, tile_grid};
@@ -41,7 +43,7 @@ fn reference_image() -> Vec<u8> {
 }
 
 fn oracle() -> Option<(PathBuf, serde_json::Value)> {
-    let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.oracle/smolvlm-prompt");
+    let d = common::dump("smolvlm-prompt");
     let v = serde_json::from_str(&std::fs::read_to_string(d.join("prompt.json")).ok()?).ok()?;
     Some((d, v))
 }
@@ -140,7 +142,7 @@ fn assert_within_tie_noise(name: &str, max_abs: f32, frac: f64) {
 #[test]
 fn the_geometry_matches_the_reference_tiling() {
     let Some((_, doc)) = oracle() else {
-        eprintln!("SKIP: no prompt oracle");
+        common::skip("no prompt oracle");
         return;
     };
     let pv: Vec<usize> = doc["embeds"]["pixel_values"]["shape"]
@@ -176,11 +178,11 @@ fn the_geometry_matches_the_reference_tiling() {
 #[test]
 fn the_thumbnail_matches_the_downscaled_round_trip() {
     let Some((dir, doc)) = oracle() else {
-        eprintln!("SKIP: no prompt oracle");
+        common::skip("no prompt oracle");
         return;
     };
     if !dir.join("pixel_values.f32").exists() {
-        eprintln!("SKIP: dump lacks pixel_values");
+        common::skip("dump lacks pixel_values");
         return;
     }
     let pv = shape(&doc);
@@ -204,11 +206,11 @@ fn the_thumbnail_matches_the_downscaled_round_trip() {
 #[test]
 fn the_upscaled_tiles_match_the_reference() {
     let Some((dir, doc)) = oracle() else {
-        eprintln!("SKIP: no prompt oracle");
+        common::skip("no prompt oracle");
         return;
     };
     if !dir.join("pixel_values.f32").exists() {
-        eprintln!("SKIP: dump lacks pixel_values");
+        common::skip("dump lacks pixel_values");
         return;
     }
     let pv = shape(&doc);

@@ -8,18 +8,21 @@
 //!     --out .oracle/smolvlm-vision
 //! ```
 //!
-//! Without it these tests SKIP rather than fail — a machine that has never run
+//! Without it these tests SKIP rather than fail, unless `FFAI_ARGUS_ORACLE`
+//! says where it must be (`tests/common`) — a machine that has never run
 //! the dumper has not discovered a defect, and a test that fails for a missing
 //! fixture teaches people to ignore it. The plan's own words on why this gate
 //! exists at all: *"A mismatched tower cannot be debugged later through
 //! generated text."*
+
+mod common;
 
 use std::path::{Path, PathBuf};
 
 use candle_core::{DType, Device, Tensor};
 
 fn oracle_dir() -> Option<PathBuf> {
-    let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.oracle/smolvlm-vision");
+    let d = common::dump("smolvlm-vision");
     d.join("summary.json").exists().then_some(d)
 }
 
@@ -113,29 +116,14 @@ fn compare(name: &str, got: &[f32], want: &[f32], max_rel_of_std: f32, min_snr_d
     );
 }
 
-/// Locate the checkpoint in the `HuggingFace` cache, if it has been fetched.
-fn checkpoint() -> Option<(PathBuf, String)> {
-    let home = std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .ok()?;
-    let root = Path::new(&home)
-        .join(".cache/huggingface/hub")
-        .join("models--HuggingFaceTB--SmolVLM-256M-Instruct")
-        .join("snapshots");
-    let snap = std::fs::read_dir(root).ok()?.flatten().next()?.path();
-    let weights = snap.join("model.safetensors");
-    let cfg = std::fs::read_to_string(snap.join("config.json")).ok()?;
-    weights.exists().then_some((weights, cfg))
-}
-
 #[test]
 fn the_candle_tower_matches_the_reference_tensors() {
     let Some(dir) = oracle_dir() else {
-        eprintln!("SKIP: no oracle dump — run corpora/refs/dump_smolvlm_vision.py");
+        common::skip("no oracle dump — run corpora/refs/dump_smolvlm_vision.py");
         return;
     };
-    let Some((weights, config_json)) = checkpoint() else {
-        eprintln!("SKIP: SmolVLM-256M-Instruct not in the HF cache");
+    let Some((weights, config_json)) = common::checkpoint() else {
+        common::skip("SmolVLM-256M-Instruct not on this machine");
         return;
     };
 
@@ -187,7 +175,7 @@ fn the_candle_tower_matches_the_reference_tensors() {
 #[test]
 fn the_oracle_summary_describes_the_shapes_we_expect() {
     let Some(dir) = oracle_dir() else {
-        eprintln!("SKIP: no oracle dump");
+        common::skip("no oracle dump");
         return;
     };
     let text = std::fs::read_to_string(dir.join("summary.json")).expect("summary");

@@ -19,12 +19,14 @@
 //! formatting alone, with nothing raising an error. A wrong assembly does not
 //! crash. It produces fluent, plausible, differently-scored text.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 
 use ffai_argus::prompt::{PromptLayout, expected_fake_tokens, expected_image_tokens};
 
 fn oracle() -> Option<(PathBuf, serde_json::Value)> {
-    let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.oracle/smolvlm-prompt");
+    let d = common::dump("smolvlm-prompt");
     let text = std::fs::read_to_string(d.join("prompt.json")).ok()?;
     let v = serde_json::from_str(&text).ok()?;
     Some((d, v))
@@ -38,29 +40,15 @@ fn read_i64(path: &Path) -> Vec<i64> {
         .collect()
 }
 
-/// Locate the tokenizer beside the checkpoint in the HF cache.
-fn tokenizer_path() -> Option<PathBuf> {
-    let home = std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .ok()?;
-    let root = Path::new(&home)
-        .join(".cache/huggingface/hub")
-        .join("models--HuggingFaceTB--SmolVLM-256M-Instruct")
-        .join("snapshots");
-    let snap = std::fs::read_dir(root).ok()?.flatten().next()?.path();
-    let t = snap.join("tokenizer.json");
-    t.exists().then_some(t)
-}
-
 /// The gate: assemble, tokenize, compare id-for-id.
 #[test]
 fn our_assembled_prompt_tokenizes_to_the_reference_ids() {
     let Some((dir, doc)) = oracle() else {
-        eprintln!("SKIP: no prompt oracle — run corpora/refs/dump_smolvlm_prompt.py");
+        common::skip("no prompt oracle — run corpora/refs/dump_smolvlm_prompt.py");
         return;
     };
-    let Some(tok_path) = tokenizer_path() else {
-        eprintln!("SKIP: tokenizer.json not in the HF cache");
+    let Some(tok_path) = common::file("tokenizer.json") else {
+        common::skip("tokenizer.json not on this machine");
         return;
     };
     let tok = tokenizers::Tokenizer::from_file(&tok_path).expect("load tokenizer");
@@ -127,7 +115,7 @@ fn our_assembled_prompt_tokenizes_to_the_reference_ids() {
 #[test]
 fn the_span_layout_matches_the_arithmetic() {
     let Some((_, doc)) = oracle() else {
-        eprintln!("SKIP: no prompt oracle");
+        common::skip("no prompt oracle");
         return;
     };
     let layout = PromptLayout::default().with_geometry(512, 16, 4);
@@ -167,11 +155,11 @@ fn the_span_layout_matches_the_arithmetic() {
 #[test]
 fn our_splice_reproduces_the_reference_inputs_embeds() {
     let Some((dir, doc)) = oracle() else {
-        eprintln!("SKIP: no prompt oracle");
+        common::skip("no prompt oracle");
         return;
     };
     if !dir.join("inputs_embeds.f32").exists() {
-        eprintln!("SKIP: no embeds in the dump — re-run the dumper with --embeds");
+        common::skip("no embeds in the dump — re-run the dumper with --embeds");
         return;
     }
 

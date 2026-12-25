@@ -312,9 +312,231 @@ pub fn merge_compact(
     Tensor::from_vec(out, (1, input_ids.len(), dim), &device)
 }
 
+/// One stretch of an assembled prompt.
+///
+/// A 17-tile still is 1142 tokens and 1088 of them are `<image>`, in runs of
+/// 64 whose places the tokenizer has already said. Carrying the runs spares
+/// every later step a walk over the ids to find them again.
+///
+/// Eight bytes, so that the list of a whole prompt stays among the small
+/// allocations, which an allocator hands out from a list and not by a search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Slot {
+    /// A text or marker token.
+    Id(u32),
+    /// This many consecutive `<image>` positions.
+    Image(u32),
+}
+
+/// Append tokenizer output to `slots`, joining neighbouring `<image>` tokens.
+pub(crate) fn push_ids(slots: &mut Vec<Slot>, ids: &[u32], image_token_id: u32) {
+    for &id in ids {
+        if id != image_token_id {
+            slots.push(Slot::Id(id));
+        } else if let Some(Slot::Image(n)) = slots.last_mut() {
+            *n += 1;
+        } else {
+            slots.push(Slot::Image(1));
+        }
+    }
+}
+
+/// How many `(text, image)` positions a prompt holds.
+pub(crate) fn count_slots(slots: &[Slot]) -> (usize, usize) {
+    slots.iter().fold((0, 0), |(text, image), slot| match slot {
+        Slot::Id(_) => (text + 1, image),
+        Slot::Image(n) => (text, image + *n as usize),
+    })
+}
+
+/// Where [`merge_blocks`] finds a text position's vector.
+#[derive(Clone, Copy)]
+pub(crate) enum TextRows<'a> {
+    /// The `(vocab, dim)` embedding table: a token's row is its id. Looking the
+    /// ids up into a tensor first wrote every row twice, once into zeroed
+    /// memory and once into the prompt.
+    Table(&'a candle_core::Tensor),
+    /// One row a text position, in prompt order, already looked up.
+    Embedded(&'a candle_core::Tensor),
+}
+
+/// [`merge_compact`] straight from the tower's blocks, one `(tokens, dim)`
+/// tensor a tile, in tile order.
+///
+/// Stacking the blocks into one tensor first copied every image vector once
+/// more, 2.5 MB for a 17-tile still, only for the merge to copy it again.
+///
+/// `counts` is [`count_slots`] of `slots`, which the caller has had to ask for.
+///
+/// # Errors
+/// If the rows and blocks disagree with `counts`, a block is not `dim` wide, or
+/// an id is not in the table.
+pub(crate) fn merge_blocks(
+    text_rows: TextRows<'_>,
+    blocks: &[candle_core::Tensor],
+    slots: &[Slot],
+    counts: (usize, usize),
+) -> candle_core::Result<candle_core::Tensor> {
+    use candle_core::Tensor;
+    let (TextRows::Table(rows) | TextRows::Embedded(rows)) = text_rows;
+    let tr = rows.flatten_to(rows.rank() - 2)?.contiguous()?;
+    let (n_rows, dim) = tr.dims2()?;
+    let blocks = blocks.iter().map(Tensor::contiguous).collect::<candle_core::Result<Vec<_>>>()?;
+    let mut n_img = 0;
+    for b in &blocks {
+        let (n, d) = b.dims2()?;
+        if d != dim {
+            candle_core::bail!("image vectors are {d}-dim but text embeds are {dim}-dim");
+        }
+        n_img += n;
+    }
+    let (n_text, n_img_pos) = counts;
+    if n_img_pos != n_img || (matches!(text_rows, TextRows::Embedded(_)) && n_rows != n_text) {
+        candle_core::bail!(
+            "merge: {n_rows} text rows + {n_img} image vectors for {n_text} text and {n_img_pos} image positions"
+        );
+    }
+    let positions = n_text + n_img;
+    let (ts, tl) = tr.storage_and_layout();
+    let text = host_f32(&ts, tl)?;
+    let held: Vec<_> = blocks.iter().map(Tensor::storage_and_layout).collect();
+    let imgs = held.iter().map(|(s, l)| host_f32(s, l)).collect::<candle_core::Result<Vec<_>>>()?;
+    let mut image = imgs.iter().flat_map(|b| b.chunks_exact(dim));
+    let mut out: Vec<f32> = Vec::with_capacity(positions * dim);
+    let mut seen = 0;
+    for &slot in slots {
+        match slot {
+            Slot::Id(id) => {
+                let at = match text_rows {
+                    TextRows::Table(_) => id as usize,
+                    TextRows::Embedded(_) => seen,
+                };
+                seen += 1;
+                let Some(row) = text.get(at * dim..(at + 1) * dim) else {
+                    candle_core::bail!("merge: token id {id} is not in the {n_rows}-row embedding table");
+                };
+                out.extend_from_slice(row);
+            }
+            // A vector at a time, because a run need not end where a block does.
+            Slot::Image(n) => {
+                for row in image.by_ref().take(n as usize) {
+                    out.extend_from_slice(row);
+                }
+            }
+        }
+    }
+    Tensor::from_vec(out, (1, positions, dim), rows.device())
+}
+
+/// The floats of a contiguous CPU `f32` tensor, where they lie.
+fn host_f32<'a>(
+    storage: &'a candle_core::Storage,
+    layout: &candle_core::Layout,
+) -> candle_core::Result<&'a [f32]> {
+    match (storage, layout.contiguous_offsets()) {
+        (candle_core::Storage::Cpu(candle_core::CpuStorage::F32(v)), Some((o, e))) => Ok(&v[o..e]),
+        _ => candle_core::bail!("merge expects contiguous f32 CPU tensors"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use candle_core::{Device, Tensor};
+
+    /// `blocks` image tiles of `per` vectors between text runs, as (text rows,
+    /// tiles, ids). Every row is distinct, so a shifted copy cannot pass.
+    fn fixture(tiles: usize, per: usize, dim: usize) -> (Tensor, Vec<Tensor>, Vec<i64>) {
+        let d = Device::Cpu;
+        let mut ids = vec![1i64, 2];
+        for t in 0..tiles {
+            ids.push(10 + t as i64);
+            ids.extend(std::iter::repeat_n(99, per));
+        }
+        ids.extend([3, 4, 5]);
+        let n_text = ids.iter().filter(|&&i| i != 99).count();
+        let text = Tensor::arange(0f32, (n_text * dim) as f32, &d).expect("text");
+        let img = Tensor::arange(1e5f32, 1e5 + (tiles * per * dim) as f32, &d).expect("img");
+        let img = img.reshape((tiles, per, dim)).expect("tiles");
+        // Views at an offset into one tensor, as the tower's tiles can be.
+        let blocks = (0..tiles).map(|t| img.get(t).expect("block")).collect();
+        (text.reshape((1, n_text, dim)).expect("rows"), blocks, ids)
+    }
+
+    /// The same prompt as the engine holds it, 99 being `<image>`.
+    fn slots(ids: &[i64]) -> Vec<Slot> {
+        let ids: Vec<u32> = ids.iter().map(|&i| i as u32).collect();
+        let mut s = Vec::new();
+        // In two parts, split inside a run where there is one: runs must join.
+        let cut = ids.iter().position(|&i| i == 99).map_or(0, |p| p + 1);
+        push_ids(&mut s, &ids[..cut], 99);
+        push_ids(&mut s, &ids[cut..], 99);
+        s
+    }
+
+    fn merge(rows: TextRows<'_>, blocks: &[Tensor], ids: &[i64]) -> candle_core::Result<Tensor> {
+        let s = slots(ids);
+        merge_blocks(rows, blocks, &s, count_slots(&s))
+    }
+
+    fn bits(t: &Tensor) -> Vec<u32> {
+        let v = t.flatten_all().expect("flat").to_vec1::<f32>().expect("vec");
+        v.into_iter().map(f32::to_bits).collect()
+    }
+
+    #[test]
+    fn merging_from_the_blocks_matches_merging_from_their_stack() {
+        for (tiles, per, dim) in [(1, 4, 3), (5, 7, 8), (17, 64, 24)] {
+            let (text, blocks, ids) = fixture(tiles, per, dim);
+            let stacked = Tensor::stack(&blocks, 0).expect("stack");
+            let want = merge_compact(&text, &stacked, &ids, 99).expect("stacked");
+            let got = merge(TextRows::Embedded(&text), &blocks, &ids).expect("blocks");
+            assert_eq!(got.dims(), want.dims());
+            assert_eq!(bits(&got), bits(&want), "{tiles} tiles of {per}");
+        }
+    }
+
+    #[test]
+    fn rows_read_from_the_table_match_rows_embedded_first() {
+        let (_, blocks, ids) = fixture(5, 7, 8);
+        let table = Tensor::rand(-1f32, 1.0, (40, 8), &Device::Cpu).expect("table");
+        let text_ids: Vec<u32> = ids.iter().filter(|&&i| i != 99).map(|&i| i as u32).collect();
+        let n = text_ids.len();
+        let picked = Tensor::from_vec(text_ids, n, &Device::Cpu).expect("ids");
+        let embedded = table.index_select(&picked, 0).expect("lookup").unsqueeze(0).expect("batch");
+        let want = merge(TextRows::Embedded(&embedded), &blocks, &ids).expect("embedded");
+        let got = merge(TextRows::Table(&table), &blocks, &ids).expect("table");
+        assert_eq!(bits(&got), bits(&want));
+
+        let mut ids = ids;
+        ids[0] = 40;
+        let e = merge(TextRows::Table(&table), &blocks, &ids).expect_err("id 40 of 40");
+        assert!(e.to_string().contains("token id 40"), "{e}");
+    }
+
+    #[test]
+    fn image_tokens_become_runs_and_nothing_is_lost() {
+        let (_, _, ids) = fixture(3, 4, 6);
+        let s = slots(&ids);
+        assert_eq!(s[..4], [Slot::Id(1), Slot::Id(2), Slot::Id(10), Slot::Image(4)]);
+        assert_eq!(count_slots(&s), (ids.len() - 12, 12));
+        let back: Vec<i64> = s
+            .iter()
+            .flat_map(|slot| match slot {
+                Slot::Id(i) => vec![i64::from(*i)],
+                Slot::Image(n) => vec![99; *n as usize],
+            })
+            .collect();
+        assert_eq!(back, ids);
+        assert_eq!(size_of::<Slot>(), 8);
+    }
+
+    #[test]
+    fn a_missing_block_is_refused() {
+        let (text, blocks, ids) = fixture(3, 4, 6);
+        let e = merge(TextRows::Embedded(&text), &blocks[..2], &ids).expect_err("two tiles for three");
+        assert!(e.to_string().contains("image positions"), "{e}");
+    }
 
     #[test]
     fn geometry_gives_smolvlm_64_tokens_per_tile() {

@@ -66,6 +66,9 @@ pub struct DecodeTrace {
     pub prompt_tokens: usize,
     /// One entry per generated token.
     pub steps_ms: Vec<f64>,
+    /// How many of those entries hold a pass through the text tower: all of
+    /// them, or all but the last when the last token used up the budget.
+    pub passes: usize,
 }
 
 impl DecodeTrace {
@@ -75,7 +78,9 @@ impl DecodeTrace {
         self.steps_ms.iter().sum()
     }
 
-    /// Generated tokens per second, prefill EXCLUDED.
+    /// Tokens per second of the decode loop, prefill EXCLUDED: passes over the
+    /// time they took. The token that used up the budget is not counted,
+    /// because no pass was made for it.
     ///
     /// Excluded because including it makes the rate depend on the size of the
     /// picture, which is not what "tokens per second" means to anyone reading
@@ -86,7 +91,7 @@ impl DecodeTrace {
         if ms <= 0.0 {
             return 0.0;
         }
-        self.steps_ms.len() as f64 / (ms / 1e3)
+        self.passes as f64 / (ms / 1e3)
     }
 }
 
@@ -129,6 +134,8 @@ pub struct TextDecoder {
     /// reference. The weights are mmapped, so holding both costs address
     /// space rather than memory.
     ours: Option<crate::text::TextTower>,
+    /// See [`Self::fallback`].
+    fallback: Option<String>,
 }
 
 /// Force candle's text tower instead of ours.
@@ -225,15 +232,27 @@ impl TextDecoder {
         };
         // A tower that fails to load is a fallback to candle's, not an error:
         // the engine's contract is a caption, and candle's path is gated too.
-        let ours = if use_candle_text() {
-            None
+        // The reason is kept, because candle's tower is the slower one and
+        // nothing else about the caption would show it.
+        let (ours, fallback) = if use_candle_text() {
+            (None, None)
         } else {
-            crate::text::TextTower::load(&raw, cfg, device).ok()
+            match crate::text::TextTower::load(&raw, cfg, device) {
+                Ok(tower) => (Some(tower), None),
+                Err(e) => (None, Some(e.to_string())),
+            }
         };
         // EXACTLY ONE tower is resident. `ours` is preferred; candle's is built
         // only when ours is absent — because the toggle asked for it, or
         // because ours failed to load and the engine must still caption.
-        let model = if ours.is_some() { None } else { Some(load_candle(vb)?) };
+        let model = if ours.is_some() {
+            None
+        } else {
+            Some(load_candle(vb).map_err(|e| match &fallback {
+                Some(first) => format!("{e} (and before it, our own tower: {first})"),
+                None => e,
+            })?)
+        };
 
         Ok(Self {
             model,
@@ -242,7 +261,15 @@ impl TextDecoder {
             config,
             device: device.clone(),
             ours,
+            fallback,
         })
+    }
+
+    /// Why candle's text tower runs in place of ours: the error ours failed to
+    /// load with. `None` when ours runs, and when candle's was asked for.
+    #[must_use]
+    pub fn fallback(&self) -> Option<&str> {
+        self.fallback.as_deref()
     }
 
     /// Load with candle's tower forced — the ORACLE arm.
@@ -291,6 +318,7 @@ impl TextDecoder {
             config,
             device: device.clone(),
             ours: None,
+            fallback: None,
         })
     }
 
@@ -319,6 +347,12 @@ impl TextDecoder {
             return Err(candle_core::Error::Msg("no text tower loaded".into()));
         };
         m.forward_input_embed(embeds, index_pos, &mut self.cache)
+    }
+
+    /// The `(vocab, dim)` embedding table [`Self::embed`] reads, when our tower
+    /// is the one loaded; candle's keeps its table private.
+    pub(crate) fn embedding_table(&self) -> Option<&Tensor> {
+        self.ours.as_ref().map(crate::text::TextTower::embedding_table)
     }
 
     /// Embed token ids through the tower's own table.
@@ -389,6 +423,12 @@ impl TextDecoder {
     /// "generation" number hides that, and hiding it is how people conclude
     /// the decoder is slow when the picture is what cost them.
     ///
+    /// One entry per token returned. The entry of a token that used up the
+    /// budget holds no pass, and the cache then ends one position short of it.
+    ///
+    /// The budget is `max_new_tokens`, or what the tower's positions leave room
+    /// for if that is less.
+    ///
     /// # Errors
     /// Propagates `candle` errors from the forward passes.
     pub fn generate_traced(
@@ -398,7 +438,27 @@ impl TextDecoder {
         stop_ids: &[u32],
         decoding: &Decoding,
         repetition_penalty: Option<f32>,
+        trace: Option<&mut DecodeTrace>,
+    ) -> CandleResult<Vec<u32>> {
+        let whole = |_: &[u32]| false;
+        self.generate_until(inputs_embeds, max_new_tokens, stop_ids, decoding, repetition_penalty, trace, whole)
+    }
+
+    /// [`Self::generate_traced`], ended by `enough` as well: it sees the tokens so
+    /// far after each new one, and `true` makes that one the last.
+    ///
+    /// # Errors
+    /// Propagates `candle` errors from the forward passes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_until(
+        &mut self,
+        inputs_embeds: &Tensor,
+        max_new_tokens: usize,
+        stop_ids: &[u32],
+        decoding: &Decoding,
+        repetition_penalty: Option<f32>,
         mut trace: Option<&mut DecodeTrace>,
+        mut enough: impl FnMut(&[u32]) -> bool,
     ) -> CandleResult<Vec<u32>> {
         // Unconditional, at the top. A stale cache presents as "the second
         // caption is wrong", which is not a symptom anyone attributes to a
@@ -444,6 +504,11 @@ impl TextDecoder {
             t.prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
             t.prompt_tokens = prefill_len;
         }
+        // The tower holds so many positions, and the last token takes none: it is
+        // read off the pass before it. An answer that gets there ends, as one at
+        // its budget does.
+        let room = self.config.max_position_embeddings.saturating_sub(prefill_len) + 1;
+        let max_new_tokens = max_new_tokens.min(room);
         let mut out: Vec<u32> = Vec::with_capacity(max_new_tokens);
         for pos in prefill_len..prefill_len + max_new_tokens {
             let t_step = crate::clock::Instant::now();
@@ -470,12 +535,21 @@ impl TextDecoder {
                 break;
             }
             out.push(next);
+            // The last token the budget allows, or the caller wants, is in `out`:
+            // nobody will ask what follows it.
+            let done = out.len() == max_new_tokens || enough(&out);
             // One token at a time, cache-appended — the step the KV cache
             // exists for. Re-running the whole prefix each step would be
             // correct and quadratic.
-            logits = self.step(next, pos)?;
+            if !done {
+                logits = self.step(next, pos)?;
+            }
             if let Some(t) = trace.as_deref_mut() {
                 t.steps_ms.push(t_step.elapsed().as_secs_f64() * 1e3);
+                t.passes += usize::from(!done);
+            }
+            if done {
+                break;
             }
         }
         Ok(out)
@@ -600,4 +674,98 @@ pub fn text_config_from_json(config_json: &str) -> Result<llama::Config, String>
             .unwrap_or(false),
         use_flash_attn: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Greedy generation over a made-up tower, with its trace.
+    fn traced(budget: usize, stop: &[u32]) -> (Vec<u32>, DecodeTrace) {
+        let d = Device::Cpu;
+        let (vb, config) = crate::text::tiny::checkpoint(50);
+        let mut dec = TextDecoder::load_vb(vb, &config, &d).expect("load");
+        let ids = Tensor::new(&[3u32, 1, 4, 1, 5], &d).expect("ids");
+        let x = dec.embed(&ids).expect("embed");
+        let mut trace = DecodeTrace::default();
+        let out = dec
+            .generate_traced(&x, budget, stop, &Decoding::Greedy, None, Some(&mut trace))
+            .expect("generate");
+        (out, trace)
+    }
+
+    /// A checkpoint whose head is its embedding table has no `lm_head`, which our
+    /// tower asks for and candle's does not.
+    #[test]
+    fn a_tower_that_does_not_load_says_why() {
+        let d = Device::Cpu;
+        let (vb, config) = crate::text::tiny::checkpoint(50);
+        let without = |name: &'static str| {
+            vb.clone().rename_f(move |asked: &str| asked.replace(name, "no_such_tensor"))
+        };
+        let mut tied: serde_json::Value = serde_json::from_str(&config).expect("config");
+        tied["text_config"]["tie_word_embeddings"] = true.into();
+        let dec = TextDecoder::load_vb(without("lm_head"), &tied.to_string(), &d).expect("candle's tower");
+        assert!(dec.fallback().is_some_and(|why| why.contains("no_such_tensor")), "{:?}", dec.fallback());
+        // Neither tower: the error has both reasons.
+        let Err(both) = TextDecoder::load_vb(without("embed_tokens"), &config, &d) else {
+            panic!("no tower has an embedding table")
+        };
+        assert!(both.matches("no_such_tensor").count() >= 2, "{both}");
+        let dec = TextDecoder::load_vb(vb, &config, &d).expect("load");
+        assert_eq!(dec.fallback(), None);
+    }
+
+    #[test]
+    fn an_answer_that_fills_the_tower_ends_there() {
+        let d = Device::Cpu;
+        for cfg in [crate::text::tiny::CFG, crate::text::tiny::WIDE] {
+            let cfg = crate::text::Cfg { max_pos: 9, ..cfg };
+            let (vb, config) = crate::text::tiny::checkpoint_of(&cfg, 50);
+            let mut dec = TextDecoder::load_vb(vb, &config, &d).expect("load");
+            let x = dec.embed(&Tensor::new(&[3u32, 1, 4, 1, 5], &d).expect("ids")).expect("embed");
+            let mut trace = DecodeTrace::default();
+            // Five positions for the prompt and one for each token but the last.
+            let out = dec
+                .generate_traced(&x, 100, &[], &Decoding::Greedy, None, Some(&mut trace))
+                .expect("the text there is");
+            assert_eq!((out.len(), trace.passes), (5, 4));
+        }
+    }
+
+    #[test]
+    fn an_answer_ends_when_its_reader_has_enough() {
+        let (all, _) = traced(6, &[]);
+        let d = Device::Cpu;
+        let (vb, config) = crate::text::tiny::checkpoint(50);
+        let mut dec = TextDecoder::load_vb(vb, &config, &d).expect("load");
+        let x = dec.embed(&Tensor::new(&[3u32, 1, 4, 1, 5], &d).expect("ids")).expect("embed");
+        let mut trace = DecodeTrace::default();
+        let out = dec
+            .generate_until(&x, 6, &[], &Decoding::Greedy, None, Some(&mut trace), |so_far| so_far.len() == 3)
+            .expect("generate");
+        // The third token ends it, and no pass was made to follow it.
+        assert_eq!(out, all[..3]);
+        assert_eq!((trace.steps_ms.len(), trace.passes), (3, 2));
+    }
+
+    #[test]
+    fn the_trace_counts_the_passes_that_ran() {
+        let (all, t) = traced(4, &[]);
+        assert_eq!((all.len(), t.steps_ms.len(), t.passes), (4, 4, 3), "a spent budget");
+        assert!((t.tokens_per_sec() * t.decode_ms() / 1e3 - 3.0).abs() < 1e-9);
+
+        // One token takes no pass at all, so there is no rate to report.
+        let (one, t) = traced(1, &[]);
+        assert_eq!((one.len(), t.steps_ms.len(), t.passes), (1, 1, 0));
+        assert_eq!(t.tokens_per_sec().to_bits(), 0f64.to_bits());
+
+        // A stop token ends the answer before the budget does: every token
+        // returned was followed by a pass.
+        let stop = all[2];
+        let n = all.iter().position(|&x| x == stop).expect("a generated token");
+        let (cut, t) = traced(4, &[stop]);
+        assert_eq!((cut.len(), t.steps_ms.len(), t.passes), (n, n, n), "a stop token");
+        assert_eq!(cut, all[..n]);
+    }
 }

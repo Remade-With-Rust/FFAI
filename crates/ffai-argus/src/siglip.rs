@@ -38,9 +38,9 @@
 //!
 //! # What is NOT changed
 //!
-//! Every matmul still goes through candle, and so do `Conv2d`, `Linear` and
-//! `LayerNorm`. This is not a tensor library; it is the same graph with the
-//! memory-bound steps rewritten.
+//! The graph. This is not a tensor library; it is the same graph with the
+//! memory-bound steps rewritten, and its linear layers on a kernel of their own
+//! where the machine has one ([`crate::mm`]).
 //!
 //! # How it is gated
 //!
@@ -54,6 +54,8 @@
 
 use candle_core::{IndexOp, Module, Result as CandleResult, Tensor};
 use candle_nn::{Conv2dConfig, LayerNorm, Linear, VarBuilder};
+
+use crate::mm::Weight;
 use candle_transformers::models::siglip::VisionConfig;
 use crate::par::prelude::*;
 
@@ -78,23 +80,46 @@ use crate::par::prelude::*;
 static KERNELS_PARALLEL: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
 
-/// Tell the kernels whether they own the machine. Returns the previous value.
+thread_local! {
+    /// The answer for the towers of this thread, where [`with_kernels_parallel`]
+    /// gave one.
+    static HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tell the kernels whether they own the machine: all threads', but for those
+/// inside [`with_kernels_parallel`]. Returns the previous value.
 pub fn set_kernels_parallel(on: bool) -> bool {
     KERNELS_PARALLEL.swap(on, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Run `f` with the kernels told `on`, on this thread and no other.
+///
+/// Two captions at once each have towers to run. Were this the switch of the
+/// whole process, set and put back, the one that starts second would find the
+/// first one's answer there and put that back at the end.
+pub(crate) fn with_kernels_parallel<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Back(Option<bool>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            HERE.set(self.0);
+        }
+    }
+    let _back = Back(HERE.replace(Some(on)));
+    f()
+}
+
 fn kernels_parallel() -> bool {
-    KERNELS_PARALLEL.load(std::sync::atomic::Ordering::Relaxed)
+    HERE.get().unwrap_or_else(|| KERNELS_PARALLEL.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Patch + position embeddings.
 struct Embeddings {
-    /// The patch conv as a flat `(patch*patch*C, hidden)` matrix — see
-    /// [`Embeddings::new`]. The `Conv2d` it is derived from is NOT retained:
+    /// The patch conv as a flat linear layer, `patch*patch*C` in and `hidden`
+    /// out — see [`Embeddings::new`]. The `Conv2d` it is derived from is NOT retained:
     /// it was briefly kept as a "fallback", which the compiler correctly
     /// reported as a never-read field. A fallback nothing can reach is not a
     /// fallback — the equality this rests on is gated by a test instead.
-    w_flat: Tensor,
+    w_flat: Weight,
     bias: Option<Tensor>,
     channels: usize,
     position: Tensor,
@@ -118,7 +143,7 @@ impl Embeddings {
             candle_nn::embedding(side * side, cfg.hidden_size, vb.pp("position_embedding"))?
                 .embeddings()
                 .clone();
-        // The patch conv, ALSO kept as a flat `(patch*patch*C, hidden)` matrix.
+        // The patch conv, kept as a flat linear layer.
         //
         // Stride equals the kernel, so this convolution is non-overlapping and
         // its im2col is a pure PERMUTATION — no element is duplicated, which is
@@ -127,11 +152,8 @@ impl Embeddings {
         // at 113 GF/s against **4.146 ms** at 291 GF/s for the matmul, and the
         // matmul form also emits `(seq, hidden)` directly, deleting the
         // `flatten+transpose` that followed. 18.1 ms -> ~5 ms per tile.
-        let w_flat = patch
-            .weight()
-            .reshape((cfg.hidden_size, cfg.num_channels * cfg.patch_size * cfg.patch_size))?
-            .t()?
-            .contiguous()?;
+        let ins = cfg.num_channels * cfg.patch_size * cfg.patch_size;
+        let w_flat = Weight::new(&patch.weight().reshape((cfg.hidden_size, ins))?)?;
         let bias = patch.bias().cloned();
         Ok(Self {
             w_flat,
@@ -168,8 +190,8 @@ impl Embeddings {
         // per element.
         let cols = pixel_values.apply_op1_no_bwd(&Im2colOp { p })?;
         crate::cost::copy((b * seq * k) as u64);
-        let xs = crate::mm::matmul(&cols, &self.w_flat)?;
-        let c_out = self.w_flat.dim(1)?;
+        let xs = self.w_flat.mul(&cols)?;
+        let c_out = self.w_flat.outs();
         crate::cost::matmul(1, (b * seq) as u64, k as u64, c_out as u64);
         // Both adds in ONE parallel pass — see [`EmbedAddOp`]. candle's two
         // chained `broadcast_add`s are single-threaded and each traverses the
@@ -181,16 +203,6 @@ impl Embeddings {
         crate::cost::elementwise((c_out * seq) as u64, 2, 1);
         Ok(out)
     }
-}
-
-/// `x @ w^T` for a `(b, seq, in)` activation through [`crate::mm::matmul`] —
-/// the same 2-D product `candle_nn::Linear` reaches at batch 1, minus the
-/// zero fill of its output.
-fn linear_nobias(l: &Linear, x: &Tensor) -> CandleResult<Tensor> {
-    let (b, s, i) = x.dims3()?;
-    let w = l.weight();
-    let o = w.dim(0)?;
-    crate::mm::matmul(&x.reshape((b * s, i))?, &w.t()?)?.reshape((b, s, o))
 }
 
 /// `(b, c, gh*p, gw*p)` pixels -> `(b*gh*gw, c*p*p)` patch rows: the
@@ -332,22 +344,22 @@ struct Layer {
     /// [`Layer::load`]), so the `(1,12,1024,1024)` scaling pass disappears.
     /// **Bias-free.** Its bias lives in `qkv_bias`, folded into the packed
     /// permute-copy that follows — see [`PackedQkvOp`].
-    qkv: Linear,
+    qkv: Weight,
     qkv_bias: Option<Tensor>,
     /// **Bias-free.** Its bias lives in `out_bias`, folded into the residual
     /// add that follows — see [`AddBiasOp`].
-    out_proj: Linear,
+    out_proj: Weight,
     out_bias: Option<Tensor>,
     ln2: LayerNorm,
     /// `ln2`'s weight and bias as host slices, for the fused residual+LN.
     ln2_wb: Option<LnParams>,
     /// **Bias-free.** Its bias lives in `fc1_bias` and is folded into the
     /// GELU that follows — see [`GeluBiasOp`].
-    fc1: Linear,
+    fc1: Weight,
     fc1_bias: Option<Tensor>,
     /// **Bias-free.** Its bias lives in `fc2_bias`, folded into the residual
     /// add that follows — see [`AddBiasOp`].
-    fc2: Linear,
+    fc2: Weight,
     fc2_bias: Option<Tensor>,
     heads: usize,
     head_dim: usize,
@@ -389,10 +401,10 @@ impl Layer {
 
         // Load each projection ONCE, then split the bias off to the kernel
         // downstream that already reads and writes every element.
-        let (qkv, qkv_bias) = split_bias(qkv);
-        let out = split_bias(candle_nn::linear(hidden, hidden, attn.pp("out_proj"))?);
-        let fc1 = split_bias(candle_nn::linear(hidden, cfg.intermediate_size, vb.pp("mlp.fc1"))?);
-        let fc2 = split_bias(candle_nn::linear(cfg.intermediate_size, hidden, vb.pp("mlp.fc2"))?);
+        let (qkv, qkv_bias) = split_bias(&qkv)?;
+        let out = split_bias(&candle_nn::linear(hidden, hidden, attn.pp("out_proj"))?)?;
+        let fc1 = split_bias(&candle_nn::linear(hidden, cfg.intermediate_size, vb.pp("mlp.fc1"))?)?;
+        let fc2 = split_bias(&candle_nn::linear(cfg.intermediate_size, hidden, vb.pp("mlp.fc2"))?)?;
 
         let ln2 = candle_nn::layer_norm(hidden, cfg.layer_norm_eps, vb.pp("layer_norm2"))?;
         let ln2_wb = ln_params(&ln2)?;
@@ -433,9 +445,25 @@ impl Layer {
         // layer_norm: one pass, plus the mean/var reduction over the same data.
         crate::cost::elementwise(bu * sq * hd, 2, 1);
         let t = prof::now();
-        let qkv = linear_nobias(&self.qkv, &normed)?;
+        let qkv = self.qkv.mul(&normed)?;
         prof::add("qkv linear", t);
         crate::cost::matmul(1, bu * sq, hd, 3 * hd);
+        if let Some(bias) = self.qkv_bias.as_ref().filter(|_| self.own_attention()) {
+            // q, k, v, softmax and output a block of rows at a time ([`crate::attn`]).
+            let t = prof::now();
+            let attn = crate::mm::with_floats(&qkv, |x| {
+                crate::mm::with_floats(bias, |bias| {
+                    crate::attn::attend_all(x, bias, seq, self.heads, self.head_dim)
+                })
+            })??;
+            prof::add("attention", t);
+            crate::cost::elementwise(3 * bu * sq * hd, 1, 1);
+            crate::cost::matmul(bu * heads, sq, hdim, sq);
+            crate::cost::transcendental_vector(bu * heads * sq * sq);
+            crate::cost::matmul(bu * heads, sq, sq, hdim);
+            let attn = Tensor::from_vec(attn, (b, seq, hidden), qkv.device())?;
+            return self.finish_attention(residual, &attn, bu, sq, hd);
+        }
         // ONE copy, not three.
         //
         // The obvious form narrows q, k and v out of the fused matmul and gives
@@ -641,6 +669,19 @@ impl Layer {
         self.finish_attention(residual, &attn, bu, sq, hd)
     }
 
+    /// Does attention run on [`crate::attn`]? Where the linear layers run on their
+    /// own kernel, unless a toggle asks for one of the arms on tensors.
+    fn own_attention(&self) -> bool {
+        self.qkv.dense().is_none()
+            && crate::attn::takes(self.head_dim)
+            // Heads that do not fill the width are an error of the path on tensors.
+            && self.qkv.outs() == 3 * self.heads * self.head_dim
+            && fuse_bias()
+            && late_normalize()
+            && !head_attn()
+            && attn_block() == 0
+    }
+
     /// Everything after attention: out_proj, the residual, and the whole MLP.
     ///
     /// Shared verbatim by both attention arms ([`head_attn`]) so the toggle can
@@ -658,7 +699,7 @@ impl Layer {
         let (b, seq, hidden) = attn.dims3()?;
         let _ = (b, seq, hidden);
         let t = prof::now();
-        let out = linear_nobias(&self.out_proj, attn)?;
+        let out = self.out_proj.mul(attn)?;
         prof::add("out_proj", t);
         crate::cost::matmul(1, bu * sq, hd, hd);
         let t = prof::now();
@@ -689,9 +730,9 @@ impl Layer {
 
         // ---- mlp -----------------------------------------------------------
         let residual = &xs;
-        let inter = self.fc1.weight().dims()[0] as u64;
+        let inter = self.fc1.outs() as u64;
         let t = prof::now();
-        let h = linear_nobias(&self.fc1, &normed)?;
+        let h = self.fc1.mul(&normed)?;
         prof::add("fc1", t);
         crate::cost::matmul(1, bu * sq, hd, inter);
         let t = prof::now();
@@ -704,7 +745,7 @@ impl Layer {
         };
         prof::add("gelu+bias", t);
         let t = prof::now();
-        let down = linear_nobias(&self.fc2, &h)?;
+        let down = self.fc2.mul(&h)?;
         prof::add("fc2", t);
         crate::cost::matmul(1, bu * sq, inter, hd);
         let t = prof::now();
@@ -1430,7 +1471,9 @@ fn arm_flag(key: &str, default: bool) -> bool {
 /// restructuring attention to improve locality has lost every time.** Looping
 /// heads lost 0.888x, blocking query rows loses here, and even dropping a
 /// vestigial leading batch-of-1 to rank 3 lost 0.74x. The 200 MB per layer is
-/// real traffic, and it is still cheaper than any arrangement that avoids it.
+/// real traffic, and it is still cheaper than any arrangement that avoids it
+/// **by calling gemm more often**: [`crate::attn`] blocks the rows without a gemm
+/// call or a packing in sight.
 fn attn_block() -> usize {
     ATTN_BLOCK.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -2162,15 +2205,14 @@ pub(crate) fn avx2_only() -> bool {
     }
 }
 
-/// Split a loaded `Linear` into a bias-free one and its bias.
+/// Split a loaded `Linear` into its weight, ready to multiply by, and its bias.
 ///
 /// The bias is not dropped — it is handed to whichever kernel already touches
 /// every element downstream ([`GeluBiasOp`], [`AddBiasOp`], [`PackedQkvOp`]),
 /// which absorbs it for free. Loading the projection once and splitting is what
 /// keeps this from doubling the weight read at construction.
-fn split_bias(l: Linear) -> (Linear, Option<Tensor>) {
-    let bias = l.bias().cloned();
-    (Linear::new(l.weight().clone(), None), bias)
+fn split_bias(l: &Linear) -> CandleResult<(Weight, Option<Tensor>)> {
+    Ok((Weight::new(l.weight())?, l.bias().cloned()))
 }
 
 /// `residual + projection + bias` — three tensors, ONE pass.
@@ -2324,10 +2366,10 @@ impl candle_core::CustomOp2 for GeluBiasOp {
                 unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<f32>(), n) };
             crate::cost::elementwise(n as u64, 1, 1);
             // ONE pass: `gelu(x + b)` with the sum kept in a register
-            // (`fastmath::gelu_tanh_bias_into`). The two-pass form stored
+            // ([`crate::rows::gelu_plus`]). The two-pass form stored
             // `x + b` into `o` and read it straight back for the GELU.
             let row = |(o, i): (&mut [f32], &[f32])| {
-                ffai_core::fastmath::gelu_tanh_bias_into(o, i, bias);
+                crate::rows::gelu_plus(o, i, bias);
             };
             if kernels_parallel() {
                 dst.par_chunks_mut(width).zip(x.par_chunks(width)).for_each(row);
@@ -2526,6 +2568,9 @@ impl candle_core::CustomOp1 for SoftmaxLastDimOp {
         // Dispatched exactly like GELU: without `target_feature`, `exp_poly`'s
         // `round()` becomes a libm CALL and the kernel loses to candle by 20x.
         let avx2 = cfg!(target_arch = "x86_64") && have_avx2_cached();
+        // Read only by the x86_64 arm below.
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = avx2;
         let kernel = move |(dst, row): (&mut [f32], &[f32])| {
             #[cfg(target_arch = "x86_64")]
             if avx2 {
@@ -2627,6 +2672,36 @@ impl VisionTower {
 
 #[cfg(test)]
 mod tests {
+    /// Two captions at once, one inside the other's time and out after it.
+    #[test]
+    fn two_captions_at_once_leave_the_kernels_as_they_were() {
+        use super::{kernels_parallel, with_kernels_parallel};
+        use std::sync::mpsc::channel;
+        assert!(kernels_parallel());
+        let ((first_in, first_is_in), (second_in, second_is_in), (first_out, first_is_out)) =
+            (channel(), channel(), channel());
+        let second = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                with_kernels_parallel(false, || {
+                    first_in.send(()).expect("the second waits");
+                    second_is_in.recv().expect("the second is in");
+                });
+                first_out.send(()).expect("the second waits");
+            });
+            let second = scope.spawn(move || {
+                first_is_in.recv().expect("the first is in");
+                with_kernels_parallel(false, || {
+                    second_in.send(()).expect("the first waits");
+                    first_is_out.recv().expect("the first is out");
+                    kernels_parallel()
+                })
+            });
+            second.join().expect("the second")
+        });
+        assert!(!second, "the first caption's end is not the second's");
+        assert!(kernels_parallel(), "both are over");
+    }
+
     /// A stride-N, kernel-N convolution IS a matmul over permuted patches.
     ///
     /// `Embeddings::forward` relies on that identity to replace candle's
@@ -2686,6 +2761,27 @@ mod tests {
     }
 
     use super::*;
+
+    /// 65 is not two heads of 32: an error, as it is on the path on tensors, and
+    /// not a panic in the middle of a caption.
+    #[test]
+    fn heads_that_do_not_fill_the_width_are_an_error() {
+        let cfg = VisionConfig {
+            hidden_size: 65,
+            intermediate_size: 8,
+            num_hidden_layers: 1,
+            num_attention_heads: 2,
+            num_channels: 3,
+            image_size: 32,
+            patch_size: 16,
+            hidden_act: candle_nn::Activation::GeluPytorchTanh,
+            layer_norm_eps: 1e-6,
+        };
+        let vb = VarBuilder::zeros(DType::F32, &Device::Cpu);
+        let tower = VisionTower::new(&cfg, vb).expect("tower");
+        let px = Tensor::zeros((1, 3, 32, 32), DType::F32, &Device::Cpu).expect("px");
+        assert!(tower.forward(&px).is_err(), "two heads of 32 in a width of 65");
+    }
 
     /// The four fused-bias kernels against the two-op form they replace.
     ///

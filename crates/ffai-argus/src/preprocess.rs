@@ -229,12 +229,41 @@ fn quantise(w: f64) -> i32 {
     }
 }
 
+/// One output position's window: `n` source samples from `start`, where its
+/// weights begin in [`FixedTaps::k`], and which of the distinct rows they are.
+struct Win {
+    start: usize,
+    n: usize,
+    at: usize,
+    /// Read when the table is packed for AVX2, so by nothing elsewhere.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    row: usize,
+}
+
 /// Taps in PIL's fixed-point form, computed in f64 then quantised.
+///
+/// The row kernels read windows and weights unchecked, on two facts that
+/// [`build_fixed_taps`] checks once for the whole table: every window ends
+/// inside `src` samples, and every row of weights inside `k`.
 struct FixedTaps {
-    starts: Vec<usize>,
-    lens: Vec<usize>,
+    wins: Vec<Win>,
+    /// The DISTINCT rows of weights, one after the other.
     k: Vec<i32>,
-    ksize: usize,
+    src: usize,
+}
+
+impl FixedTaps {
+    /// The weights of one window.
+    fn weights(&self, w: &Win) -> &[i32] {
+        &self.k[w.at..w.at + w.n]
+    }
+}
+
+const fn gcd(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
 }
 
 fn build_fixed_taps(src: usize, dst: usize) -> FixedTaps {
@@ -247,43 +276,75 @@ fn build_fixed_taps(src: usize, dst: usize) -> FixedTaps {
     let support = 3.0 * filter_scale;
     let ksize = (support.ceil() as usize) * 2 + 1;
 
-    let mut starts = Vec::with_capacity(dst);
-    let mut lens = Vec::with_capacity(dst);
-    let mut k = vec![0i32; dst * ksize];
+    let mut wins = Vec::with_capacity(dst);
+    let mut k: Vec<i32> = Vec::new();
     let inv = 1.0 / filter_scale;
+    // Output positions `period` apart sit on the source grid the same way and
+    // take the same weights, `src / gcd` samples further on. That is exact in
+    // f64 when `period` is a power of two: the scale and every centre are then
+    // whole multiples of `1 / (2 * period)`, and none of them is rounded. With
+    // any other period the rounding differs from one repeat to the next, and so
+    // may a weight, so those tables are computed in full.
+    let period = dst / gcd(src, dst).max(1);
+    let mut seen: Vec<Option<(usize, usize)>> =
+        vec![None; if period.is_power_of_two() { period } else { 0 }];
+    let mut rows = 0;
+    // One output position's weights before they are quantised.
+    let mut scratch = vec![0.0f64; ksize];
 
     for xx in 0..dst {
         let center = (xx as f64 + 0.5) * scale;
+        let (lo, hi) = (center - support + 0.5, center + support + 0.5);
         // `(int)(v + 0.5)` in C truncates toward zero; both values are
         // non-negative here after the clamp, so this matches.
-        let xmin = ((center - support + 0.5) as isize).max(0) as usize;
-        let xmax = (((center + support + 0.5) as isize).max(0) as usize).min(src);
-        let n = xmax.saturating_sub(xmin);
+        let xmin = (lo as isize).max(0) as usize;
+        let xmax = ((hi as isize).max(0) as usize).min(src);
+        // Never past `ksize`: a window is `2 * support` wide and `ksize` is odd.
+        let n = xmax.saturating_sub(xmin).min(ksize);
 
-        let mut w = vec![0.0f64; ksize];
+        // A window cut off at an edge is like no other.
+        let whole = lo >= 0.0 && hi as usize <= src;
+        let repeat = seen.get_mut(xx % period).filter(|_| whole);
+        if let Some(Some((at, row))) = repeat.as_deref() {
+            wins.push(Win {
+                start: xmin,
+                n,
+                at: *at,
+                row: *row,
+            });
+            continue;
+        }
+
+        let w = &mut scratch[..n];
         let mut ww = 0.0f64;
-        for (x, slot) in w.iter_mut().enumerate().take(n) {
+        for (x, slot) in w.iter_mut().enumerate() {
             let v = lanczos3_f64(((x + xmin) as f64 - center + 0.5) * inv);
             *slot = v;
             ww += v;
         }
         if ww != 0.0 {
-            for slot in w.iter_mut().take(n) {
+            for slot in w.iter_mut() {
                 *slot /= ww;
             }
         }
-        for (x, &v) in w.iter().enumerate() {
-            k[xx * ksize + x] = quantise(v);
+        let at = k.len();
+        k.extend(w.iter().map(|&v| quantise(v)));
+        if let Some(slot) = repeat {
+            *slot = Some((at, rows));
         }
-        starts.push(xmin);
-        lens.push(n);
+        wins.push(Win {
+            start: xmin,
+            n,
+            at,
+            row: rows,
+        });
+        rows += 1;
     }
-    FixedTaps {
-        starts,
-        lens,
-        k,
-        ksize,
-    }
+    assert!(
+        wins.iter().all(|w| w.start + w.n <= src && w.at + w.n <= k.len()),
+        "a resampling window outside its image"
+    );
+    FixedTaps { wins, k, src }
 }
 
 /// f64 Lanczos-3, for coefficient computation.
@@ -344,43 +405,55 @@ pub fn resize_lanczos_u8(
     if sw == dw && sh == dh {
         return src.to_vec();
     }
+    let tx = (sw != dw).then(|| build_fixed_taps(sw, dw));
     // Horizontal: (sh, sw) -> (sh, dw), quantised to u8.
-    let mid: Vec<u8> = if sw == dw {
-        src.to_vec()
-    } else {
-        let t = build_fixed_taps(sw, dw);
-        let avx2 = have_avx2();
-        // Consumed only by the x86_64 arm below.
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = avx2;
+    let mid: Vec<u8> = if let Some(t) = &tx {
+        #[cfg(target_arch = "x86_64")]
+        let packed = (channels == 3 && have_avx2()).then(|| PackedTaps::new(t));
         let mut out = vec![0u8; sh * dw * channels];
         // One task per output row. Rows share only immutable inputs, so this
         // is bit-identical to the serial loop — the arithmetic within a row is
         // untouched and rows never interact.
         out.par_chunks_mut(dw * channels)
             .enumerate()
-            .for_each(|(y, orow)| {
+            .for_each_init(Vec::<u8>::new, |tail, (y, orow)| {
                 let srow = &src[y * sw * channels..(y + 1) * sw * channels];
                 #[cfg(target_arch = "x86_64")]
-                if avx2 {
-                    // SAFETY: `avx2` was probed by `have_avx2()` above.
+                if let Some(packed) = &packed {
+                    // SAFETY: made only when `have_avx2()` answered yes.
                     #[allow(unsafe_code)]
                     unsafe {
-                        horizontal_row_avx2(orow, srow, &t, channels);
+                        horizontal_rgb_avx2(tail, orow, srow, packed);
                     }
                     return;
                 }
-                horizontal_row(orow, srow, &t, channels);
+                let _ = tail;
+                horizontal_row(orow, srow, t, channels);
             });
         out
+    } else {
+        src.to_vec()
     };
     if sh == dh {
         return mid;
     }
     // Vertical: (sh, dw) -> (dh, dw), on the u8 intermediate.
-    let t = build_fixed_taps(sh, dh);
+    let own;
+    let t = match &tx {
+        // A square image scales the same way along both axes: one table.
+        Some(tx) if (sw, dw) == (sh, dh) => tx,
+        _ => {
+            own = build_fixed_taps(sh, dh);
+            &own
+        }
+    };
     let wide = dw * channels;
     let avx2 = have_avx2();
+    // Going down by an odd whole number, some samples sit exactly on the kernel's
+    // zeros: 5 taps of 18 from 1536 to 512. By an even one they fall between them,
+    // and most tables have no zero: their rows are not asked.
+    #[cfg(target_arch = "x86_64")]
+    let zeros = t.k.contains(&0);
     // Consumed only by the x86_64 arm below.
     #[cfg(not(target_arch = "x86_64"))]
     let _ = avx2;
@@ -395,20 +468,22 @@ pub fn resize_lanczos_u8(
     out.par_chunks_mut(wide)
         .enumerate()
         .for_each_init(
-            || vec![0i32; wide],
-            |acc, (y, orow)| {
-                let (start, n) = (t.starts[y], t.lens[y]);
-                let row = &t.k[y * t.ksize..y * t.ksize + t.ksize];
+            // The plain row keeps its sums here, the AVX2 one its tap list.
+            || (vec![0i32; if avx2 { 0 } else { wide }], Vec::<(usize, i32)>::new()),
+            |(acc, rows), (y, orow)| {
+                let win = &t.wins[y];
+                let (start, row) = (win.start, t.weights(win));
                 #[cfg(target_arch = "x86_64")]
                 if avx2 {
                     // SAFETY: `avx2` was probed by `have_avx2()` above.
                     #[allow(unsafe_code)]
                     unsafe {
-                        vertical_row_avx2(acc, orow, &mid, start, &row[..n], wide);
+                        vertical_row_avx2(rows, orow, &mid, start, row, zeros, wide);
                     }
                     return;
                 }
-                vertical_row(acc, orow, &mid, start, &row[..n], wide);
+                let _ = rows;
+                vertical_row(acc, orow, &mid, start, row, wide);
             },
         );
     out
@@ -418,8 +493,19 @@ pub fn resize_lanczos_u8(
 /// where `src_k` is input row `start + k`, `wide` samples long.
 #[inline(always)]
 fn vertical_row(acc: &mut [i32], orow: &mut [u8], mid: &[u8], start: usize, taps: &[i32], wide: usize) {
-    acc.fill(1 << (PRECISION_BITS - 1));
-    for (kk, &w) in taps.iter().enumerate() {
+    let seed = 1 << (PRECISION_BITS - 1);
+    // A tap that weighs nothing adds nothing.
+    let mut taps = taps.iter().enumerate().filter(|&(_, &w)| w != 0);
+    // The first tap starts the sum, so the accumulator is never filled first.
+    if let Some((kk, &w)) = taps.next() {
+        let src = &mid[(start + kk) * wide..(start + kk + 1) * wide];
+        for (a, &s) in acc.iter_mut().zip(src) {
+            *a = seed + i32::from(s) * w;
+        }
+    } else {
+        acc.fill(seed);
+    }
+    for (kk, &w) in taps {
         let src = &mid[(start + kk) * wide..(start + kk + 1) * wide];
         for (a, &s) in acc.iter_mut().zip(src) {
             *a += i32::from(s) * w;
@@ -441,10 +527,18 @@ fn vertical_row(acc: &mut [i32], orow: &mut [u8], mid: &[u8], start: usize, taps
 fn horizontal_row(orow: &mut [u8], srow: &[u8], t: &FixedTaps, channels: usize) {
     let seed: i32 = 1 << (PRECISION_BITS - 1);
     if channels == 3 {
-        for (x, o) in orow.chunks_exact_mut(3).enumerate() {
-            let (start, n) = (t.starts[x], t.lens[x]);
-            let taps = &t.k[x * t.ksize..x * t.ksize + n];
-            let win = &srow[start * 3..(start + n) * 3];
+        assert!(srow.len() >= t.src * 3, "a source row shorter than its table");
+        for (w, o) in t.wins.iter().zip(orow.chunks_exact_mut(3)) {
+            // SAFETY: `start + n <= src` and `at + n <= k.len()` for every
+            // window of a table (checked where it is built, and the fields are
+            // private to this module), and `srow` holds `src` pixels (above).
+            #[allow(unsafe_code)]
+            let (win, taps) = unsafe {
+                (
+                    srow.get_unchecked(w.start * 3..(w.start + w.n) * 3),
+                    t.k.get_unchecked(w.at..w.at + w.n),
+                )
+            };
             let (mut r, mut g, mut b) = (seed, seed, seed);
             for (px, &w) in win.chunks_exact(3).zip(taps) {
                 r += i32::from(px[0]) * w;
@@ -457,41 +551,442 @@ fn horizontal_row(orow: &mut [u8], srow: &[u8], t: &FixedTaps, channels: usize) 
         }
         return;
     }
-    for (x, o) in orow.chunks_exact_mut(channels).enumerate() {
-        let (start, n) = (t.starts[x], t.lens[x]);
-        let taps = &t.k[x * t.ksize..x * t.ksize + n];
+    for (win, o) in t.wins.iter().zip(orow.chunks_exact_mut(channels)) {
+        let taps = t.weights(win);
         for (c, o) in o.iter_mut().enumerate() {
             let mut acc = seed;
             for (kk, &w) in taps.iter().enumerate() {
-                acc += i32::from(srow[(start + kk) * channels + c]) * w;
+                acc += i32::from(srow[(win.start + kk) * channels + c]) * w;
             }
             *o = clip8(acc);
         }
     }
 }
 
-/// [`vertical_row`] compiled for AVX2: the same integer arithmetic, so the
-/// bytes are identical; `vpmulld` makes the i32 AXPY eight lanes wide where the
-/// SSE2 baseline (no `pmulld`) has to emulate the multiply.
+/// [`vertical_row`] with AVX2: the same integers, so the same bytes.
+///
+/// 64 samples of the output row sit in eight registers while every tap is added
+/// to them, and leave as 64 bytes: no sum is ever stored. The shift and the two
+/// saturating packs are [`clip8`] for every `i32`. `rows` is
+/// scratch: where each tap's source row begins, and its weight. With `zeros`,
+/// taps that weigh nothing are looked for and left out.
+///
+/// aarch64 and wasm32 run [`vertical_row`], whose loop their baseline vectors
+/// already widen.
 ///
 /// # Safety
 /// The caller must have verified `avx2`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(unsafe_code)]
-unsafe fn vertical_row_avx2(acc: &mut [i32], orow: &mut [u8], mid: &[u8], start: usize, taps: &[i32], wide: usize) {
-    vertical_row(acc, orow, mid, start, taps, wide);
+unsafe fn vertical_row_avx2(
+    rows: &mut Vec<(usize, i32)>,
+    orow: &mut [u8],
+    mid: &[u8],
+    start: usize,
+    taps: &[i32],
+    zeros: bool,
+    wide: usize,
+) {
+    use std::arch::x86_64::{
+        _mm_loadl_epi64, _mm_storel_epi64, _mm256_add_epi32, _mm256_castsi256_si128,
+        _mm256_cvtepu8_epi32, _mm256_mullo_epi32, _mm256_packs_epi32, _mm256_packus_epi16,
+        _mm256_permutevar8x32_epi32, _mm256_set1_epi32, _mm256_setr_epi32, _mm256_srai_epi32,
+        _mm256_storeu_si256,
+    };
+    rows.clear();
+    let taps = taps.iter().enumerate().map(|(kk, &w)| ((start + kk) * wide, w));
+    if zeros {
+        rows.extend(taps.filter(|&(_, w)| w != 0));
+    } else {
+        rows.extend(taps);
+    }
+    assert!(
+        orow.len() == wide && rows.iter().all(|&(at, _)| at + wide <= mid.len()),
+        "a tap outside the image"
+    );
+
+    let seed = 1 << (PRECISION_BITS - 1);
+    // `$sum += $w * the eight samples $at bytes into this tap's tile`.
+    macro_rules! add {
+        ($sum:ident, $p:expr, $at:expr, $w:expr) => {
+            // SAFETY: the caller's tile keeps `$at + 8` samples inside the row.
+            let s = unsafe { _mm256_cvtepu8_epi32(_mm_loadl_epi64($p.add($at).cast())) };
+            $sum = _mm256_add_epi32($sum, _mm256_mullo_epi32(s, $w));
+        };
+    }
+    // Four registers of sums to 32 bytes in order: the packs work within each
+    // 128-bit half, so the fours of bytes come out as 0 2 4 6 1 3 5 7.
+    let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    macro_rules! bytes {
+        ($a:expr, $b:expr, $c:expr, $d:expr) => {{
+            let ab = _mm256_packs_epi32(
+                _mm256_srai_epi32::<PRECISION_BITS>($a),
+                _mm256_srai_epi32::<PRECISION_BITS>($b),
+            );
+            let cd = _mm256_packs_epi32(
+                _mm256_srai_epi32::<PRECISION_BITS>($c),
+                _mm256_srai_epi32::<PRECISION_BITS>($d),
+            );
+            _mm256_permutevar8x32_epi32(_mm256_packus_epi16(ab, cd), order)
+        }};
+    }
+    let mut x = 0;
+    while x + 64 <= wide {
+        let s = _mm256_set1_epi32(seed);
+        let (mut a, mut b, mut c, mut d) = (s, s, s, s);
+        let (mut e, mut f, mut g, mut h) = (s, s, s, s);
+        for &(at, w) in rows.iter() {
+            // SAFETY: `at + wide <= mid.len()` (asserted) and `x + 64 <= wide`.
+            let p = unsafe { mid.as_ptr().add(at + x) };
+            let w = _mm256_set1_epi32(w);
+            add!(a, p, 0, w);
+            add!(b, p, 8, w);
+            add!(c, p, 16, w);
+            add!(d, p, 24, w);
+            add!(e, p, 32, w);
+            add!(f, p, 40, w);
+            add!(g, p, 48, w);
+            add!(h, p, 56, w);
+        }
+        // SAFETY: `x + 64 <= wide == orow.len()`.
+        unsafe {
+            let o = orow.as_mut_ptr().add(x);
+            _mm256_storeu_si256(o.cast(), bytes!(a, b, c, d));
+            _mm256_storeu_si256(o.add(32).cast(), bytes!(e, f, g, h));
+        }
+        x += 64;
+    }
+    while x + 8 <= wide {
+        let mut a = _mm256_set1_epi32(seed);
+        for &(at, w) in rows.iter() {
+            // SAFETY: as above, with `x + 8 <= wide`.
+            let p = unsafe { mid.as_ptr().add(at + x) };
+            add!(a, p, 0, _mm256_set1_epi32(w));
+        }
+        // SAFETY: `x + 8 <= wide == orow.len()`; the eight bytes come first.
+        unsafe {
+            let o = orow.as_mut_ptr().add(x);
+            _mm_storel_epi64(o.cast(), _mm256_castsi256_si128(bytes!(a, a, a, a)));
+        }
+        x += 8;
+    }
+    for (x, o) in orow.iter_mut().enumerate().skip(x) {
+        *o = clip8(rows.iter().fold(seed, |a, &(at, w)| a + i32::from(mid[at + x]) * w));
+    }
 }
 
-/// [`horizontal_row`] compiled for AVX2 -- same arithmetic, byte-identical.
+/// A [`FixedTaps`] table laid out for [`horizontal_rgb_avx2`].
+///
+/// Weights go four to a block. Two samples and two weights meet in one
+/// multiply-and-add of 16-bit words, and a 22-bit weight does not fit one, so a
+/// block holds the low 12 bits of its four weights and then what is above them.
+/// Every row has the same number of blocks, filled up with zero weights.
+#[cfg(target_arch = "x86_64")]
+struct PackedTaps {
+    /// Per output pixel: the byte its window starts at, and its first block.
+    at: Vec<(usize, usize)>,
+    /// `[low; 16], [high; 16]`: the first half of each is weights 0 and 1 four
+    /// times over (R, G, B and an unused pair), the second weights 2 and 3.
+    blocks: Vec<[i16; 32]>,
+    /// Blocks a row.
+    per_row: usize,
+    /// Source pixels a row.
+    src: usize,
+    /// How many pixels, from the left, only read inside the source row.
+    inside: usize,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl PackedTaps {
+    fn new(t: &FixedTaps) -> Self {
+        let most = t.wins.iter().map(|w| w.n).max().unwrap_or(0);
+        let per_row = most.div_ceil(4).max(1);
+        let mut blocks: Vec<[i16; 32]> = Vec::new();
+        for w in &t.wins {
+            // The rows are numbered in the order they first appear.
+            if w.row * per_row == blocks.len() {
+                blocks.resize(blocks.len() + per_row, [0; 32]);
+                for (i, &k) in t.weights(w).iter().enumerate() {
+                    let block = &mut blocks[w.row * per_row + i / 4];
+                    for channel in 0..4 {
+                        let word = i % 4 / 2 * 8 + channel * 2 + i % 2;
+                        block[word] = (k & 0xFFF) as i16;
+                        block[16 + word] = (k >> 12) as i16;
+                    }
+                }
+            }
+        }
+        let at: Vec<_> = t.wins.iter().map(|w| (w.start * 3, w.row * per_row)).collect();
+        assert!(
+            at.iter().all(|&(byte, block)| byte <= t.src * 3 && block + per_row <= blocks.len()),
+            "a packed window without its weights"
+        );
+        // The windows move right with the pixels. The last pixel is never
+        // counted: a store there would run one byte past the row.
+        let reach = per_row * 12 + 4;
+        let inside = at.partition_point(|&(byte, _)| byte + reach <= t.src * 3);
+        Self {
+            inside: inside.min(at.len().saturating_sub(1)),
+            at,
+            blocks,
+            per_row,
+            src: t.src,
+        }
+    }
+}
+
+/// [`horizontal_row`] for RGB with AVX2: the same sums modulo 2^32, and the
+/// true sum fits an `i32`, so the same bytes.
+///
+/// One 16-byte load holds four source pixels. A shuffle pairs neighbouring
+/// samples of each channel, and one multiply-and-add takes the low and one the
+/// high part of four weights: 12 products a step where the plain loop makes one
+/// at a time. Windows near the right edge read a copy of the row's end with
+/// zeros behind it (`tail`, scratch).
+///
+/// aarch64 and wasm32 run [`horizontal_row`]. A NEON twin would be `vld3` and
+/// `vmlal`, and is not written yet.
 ///
 /// # Safety
 /// The caller must have verified `avx2`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(unsafe_code)]
-unsafe fn horizontal_row_avx2(orow: &mut [u8], srow: &[u8], t: &FixedTaps, channels: usize) {
-    horizontal_row(orow, srow, t, channels);
+unsafe fn horizontal_rgb_avx2(tail: &mut Vec<u8>, orow: &mut [u8], srow: &[u8], t: &PackedTaps) {
+    // SAFETY: AVX2 is this function's own contract.
+    unsafe {
+        match t.per_row {
+            // Every upscale: six taps.
+            2 => rgb_row_avx2::<2>(tail, orow, srow, t),
+            // The thumbnail, from 1536 and from 2048.
+            5 => rgb_row_avx2::<5>(tail, orow, srow, t),
+            6 => rgb_row_avx2::<6>(tail, orow, srow, t),
+            _ => rgb_row_avx2::<0>(tail, orow, srow, t),
+        }
+    }
+}
+
+/// The body of [`horizontal_rgb_avx2`] for `N` blocks a row, 0 for any number.
+///
+/// # Safety
+/// The caller must have verified `avx2`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+unsafe fn rgb_row_avx2<const N: usize>(
+    tail: &mut Vec<u8>,
+    orow: &mut [u8],
+    srow: &[u8],
+    t: &PackedTaps,
+) {
+    let n = if N == 0 { t.per_row } else { N };
+    assert!(n == t.per_row && srow.len() == t.src * 3 && orow.len() == t.at.len() * 3);
+    let (inside, rest) = t.at.split_at(t.inside);
+    for (i, &(byte, block)) in inside.iter().enumerate() {
+        // SAFETY: an inside pixel reads `n * 12 + 4` bytes from `byte`, which
+        // end in the row, and its `n` blocks exist (both checked when the table
+        // was packed). The last output pixel is never an inside one, so the
+        // fourth byte stored lands on the next pixel, which is written later.
+        unsafe {
+            let px = rgb_pixel_avx2::<N>(srow.as_ptr().add(byte), t.blocks.as_ptr().add(block), n);
+            orow.as_mut_ptr().add(i * 3).cast::<i32>().write_unaligned(px);
+        }
+    }
+    // A pixel that is not inside starts at most `4 * n + 1` pixels from the end.
+    let from = t.src.saturating_sub(4 * n + 2) * 3;
+    tail.clear();
+    tail.extend_from_slice(&srow[from..]);
+    tail.resize(srow.len() - from + n * 12 + 4, 0);
+    for (o, &(byte, block)) in orow[t.inside * 3..].chunks_exact_mut(3).zip(rest) {
+        let window = &tail[byte - from..][..n * 12 + 4];
+        // SAFETY: the window was just sliced to what the kernel reads, and the
+        // blocks exist as above.
+        let px = unsafe { rgb_pixel_avx2::<N>(window.as_ptr(), t.blocks.as_ptr().add(block), n) };
+        o.copy_from_slice(&px.to_le_bytes()[..3]);
+    }
+}
+
+/// One output pixel as `R, G, B, 0`, from `n` blocks of four taps (`N` of them,
+/// unless `N` is 0).
+///
+/// # Safety
+/// The caller must have verified `avx2`, `n * 12 + 4` bytes must be readable at
+/// `src` and `n` blocks at `blocks`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+#[allow(unsafe_code)]
+unsafe fn rgb_pixel_avx2<const N: usize>(
+    src: *const u8,
+    blocks: *const [i16; 32],
+    n: usize,
+) -> i32 {
+    use std::arch::x86_64::{
+        _mm_add_epi32, _mm_cvtsi128_si32, _mm_loadu_si128, _mm_packs_epi32, _mm_packus_epi16,
+        _mm_srai_epi32, _mm256_add_epi32, _mm256_broadcastsi128_si256, _mm256_castsi256_si128,
+        _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_madd_epi16, _mm256_setr_epi8,
+        _mm256_setr_epi32, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_slli_epi32,
+    };
+    const SEED: i32 = 1 << (PRECISION_BITS - 1);
+    // R0 R1 G0 G1 B0 B1 and R2 R3 G2 G3 B2 B3, each widened to 16 bits.
+    let pairs = _mm256_setr_epi8(
+        0, -1, 3, -1, 1, -1, 4, -1, 2, -1, 5, -1, -1, -1, -1, -1, //
+        6, -1, 9, -1, 7, -1, 10, -1, 8, -1, 11, -1, -1, -1, -1, -1,
+    );
+    let n = if N == 0 { n } else { N };
+    let mut low = _mm256_setr_epi32(SEED, SEED, SEED, 0, 0, 0, 0, 0);
+    let mut high = _mm256_setzero_si256();
+    for i in 0..n {
+        // SAFETY: 16 bytes at `12 * i` end at `12 * n + 4` for the last block,
+        // and block `i < n` is readable.
+        let (s, lo, hi) = unsafe {
+            let k = blocks.add(i).cast::<i16>();
+            (
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(src.add(12 * i).cast())),
+                _mm256_loadu_si256(k.cast()),
+                _mm256_loadu_si256(k.add(16).cast()),
+            )
+        };
+        let s = _mm256_shuffle_epi8(s, pairs);
+        low = _mm256_add_epi32(low, _mm256_madd_epi16(s, lo));
+        high = _mm256_add_epi32(high, _mm256_madd_epi16(s, hi));
+    }
+    let sum = _mm256_add_epi32(low, _mm256_slli_epi32::<12>(high));
+    let sum = _mm_add_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256::<1>(sum));
+    // The shift and the saturating packs are `clip8`.
+    let px = _mm_srai_epi32::<PRECISION_BITS>(sum);
+    let px = _mm_packs_epi32(px, px);
+    _mm_cvtsi128_si32(_mm_packus_epi16(px, px))
+}
+
+/// RGBA to RGB, the alpha byte dropped.
+pub(crate) fn drop_alpha(rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rgba.len() / 4 * 3);
+    #[cfg(target_arch = "x86_64")]
+    if have_avx2() {
+        // SAFETY: AVX2 is there.
+        #[allow(unsafe_code)]
+        unsafe {
+            drop_alpha_avx2(rgba, &mut out);
+        }
+    }
+    drop_alpha_from(rgba, &mut out);
+    out
+}
+
+/// The pixels of `rgba` that `out` does not have yet.
+fn drop_alpha_from(rgba: &[u8], out: &mut Vec<u8>) {
+    for p in rgba[out.len() / 3 * 4..].chunks_exact(4) {
+        out.extend_from_slice(&p[..3]);
+    }
+}
+
+/// [`drop_alpha_from`] with AVX2, eight pixels a trip, as far as whole 32-byte
+/// stores fit: a trip writes 24 bytes that count and eight that the next one
+/// writes over. The last pixels are left to the scalar loop.
+///
+/// aarch64 and wasm32 run the scalar loop. A NEON twin is `vld4` and `vst3`,
+/// and is not written yet.
+///
+/// # Safety
+/// The caller must have verified `avx2`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+unsafe fn drop_alpha_avx2(rgba: &[u8], out: &mut Vec<u8>) {
+    use std::arch::x86_64::{
+        _mm256_loadu_si256, _mm256_permutevar8x32_epi32, _mm256_setr_epi8, _mm256_setr_epi32, _mm256_shuffle_epi8,
+        _mm256_storeu_si256,
+    };
+    let bytes = rgba.len() / 4 * 3;
+    out.clear();
+    out.reserve(bytes);
+    let trips = if bytes < 32 { 0 } else { (bytes - 32) / 24 + 1 };
+    // Twelve bytes at the bottom of each half, then the halves joined.
+    let pick = _mm256_setr_epi8(
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1, //
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1,
+    );
+    let join = _mm256_setr_epi32(0, 1, 2, 4, 5, 6, 7, 7);
+    for i in 0..trips {
+        // SAFETY: trip `i` stores `[24 * i, 24 * i + 32)`, inside the reserved
+        // `bytes`, and loads `[32 * i, 32 * i + 32)`: `24 * i + 24 <= bytes`
+        // makes that `4 / 3 * bytes` at most, the whole pixels of `rgba`.
+        unsafe {
+            let px = _mm256_loadu_si256(rgba.as_ptr().add(32 * i).cast());
+            let px = _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(px, pick), join);
+            _mm256_storeu_si256(out.as_mut_ptr().add(24 * i).cast(), px);
+        }
+    }
+    // SAFETY: the trips wrote the first `24 * trips` bytes.
+    unsafe {
+        out.set_len(24 * trips);
+    }
+}
+
+/// One row of interleaved RGB, as long as `r`, to its three planes, normalised.
+///
+/// `v / 127.5 - 1` is [`normalize_u8`]'s own expression, so the floats are the
+/// same. `row` may go on past the pixels wanted.
+fn planes_row(row: &[u8], r: &mut [f32], g: &mut [f32], b: &mut [f32]) {
+    for (((px, r), g), b) in row.chunks_exact(3).zip(r).zip(g).zip(b) {
+        *r = f32::from(px[0]) / 127.5 - 1.0;
+        *g = f32::from(px[1]) / 127.5 - 1.0;
+        *b = f32::from(px[2]) / 127.5 - 1.0;
+    }
+}
+
+/// [`planes_row`] with AVX2: the same divide and subtract, so the same bits.
+///
+/// Eight pixels a trip. A permute puts four of them into each half of the
+/// register, and one shuffle a channel then picks its bytes out as eight 32-bit
+/// integers. The load reads eight bytes too many, so the last pixels of the
+/// image go through [`planes_row`].
+///
+/// aarch64 and wasm32 run [`planes_row`]. A NEON twin would start with `vld3`,
+/// and is not written yet.
+///
+/// # Safety
+/// The caller must have verified `avx2`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+unsafe fn planes_row_avx2(row: &[u8], r: &mut [f32], g: &mut [f32], b: &mut [f32]) {
+    use std::arch::x86_64::{
+        _mm256_cvtepi32_ps, _mm256_div_ps, _mm256_loadu_si256, _mm256_permutevar8x32_epi32,
+        _mm256_set1_ps, _mm256_setr_epi8, _mm256_setr_epi32, _mm256_shuffle_epi8, _mm256_storeu_ps,
+        _mm256_sub_ps,
+    };
+    let n = r.len();
+    assert!(g.len() == n && b.len() == n && row.len() >= n * 3, "planes of different lengths");
+    let trips = if row.len() < 32 { 0 } else { (n / 8).min((row.len() - 32) / 24 + 1) };
+    let halves = _mm256_setr_epi32(0, 1, 2, 2, 3, 4, 5, 5);
+    // The byte of this channel in each of a half's four pixels, zeros above it.
+    macro_rules! channel {
+        ($c:literal) => {
+            _mm256_setr_epi8(
+                $c, -1, -1, -1, $c + 3, -1, -1, -1, $c + 6, -1, -1, -1, $c + 9, -1, -1, -1, //
+                $c, -1, -1, -1, $c + 3, -1, -1, -1, $c + 6, -1, -1, -1, $c + 9, -1, -1, -1,
+            )
+        };
+    }
+    let (cr, cg, cb) = (channel!(0), channel!(1), channel!(2));
+    let (half, one) = (_mm256_set1_ps(127.5), _mm256_set1_ps(1.0));
+    for i in 0..trips {
+        // SAFETY: `trips` keeps `24 * i + 32` bytes inside `row` and
+        // `8 * i + 8` floats inside each plane (lengths asserted above).
+        unsafe {
+            let px = _mm256_loadu_si256(row.as_ptr().add(24 * i).cast());
+            let px = _mm256_permutevar8x32_epi32(px, halves);
+            for (plane, pick) in [(r.as_mut_ptr(), cr), (g.as_mut_ptr(), cg), (b.as_mut_ptr(), cb)] {
+                let v = _mm256_cvtepi32_ps(_mm256_shuffle_epi8(px, pick));
+                _mm256_storeu_ps(plane.add(8 * i), _mm256_sub_ps(_mm256_div_ps(v, half), one));
+            }
+        }
+    }
+    let at = trips * 8;
+    planes_row(&row[at * 3..], &mut r[at..], &mut g[at..], &mut b[at..]);
 }
 
 /// AVX2 present? Always `false` off x86_64, where the plain kernels are the
@@ -655,28 +1150,33 @@ pub fn preprocess_rgb8_opts(
     let per = TILE * TILE * 3;
     let tiles = rows * cols + 1;
     let mut pixel_values = vec![0.0f32; tiles * per];
+    let avx2 = have_avx2();
+    // Consumed only by the x86_64 arm below.
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = avx2;
 
     // `src` holds `TILE` rows of `TILE` RGB pixels, row `y` starting at
     // `y * stride` bytes.
     let mut write_tile = |idx: usize, src: &[u8], stride: usize| {
         // Interleaved HWC -> planar CHW (the tower's layout), normalised on
-        // the way. The form this replaces built a 3 MB `normalize_u8` Vec per
-        // tile and then gathered from it; this reads each pixel once and
-        // writes its three planes. `v / 127.5 - 1` is `normalize_u8`'s own
-        // expression, so the floats are identical.
+        // the way: each pixel is read once and its three planes written.
         let base = idx * per;
         let (r, rest) = pixel_values[base..base + per].split_at_mut(TILE * TILE);
         let (g, bl) = rest.split_at_mut(TILE * TILE);
         for y in 0..TILE {
-            let row = &src[y * stride..y * stride + TILE * 3];
+            let row = &src[y * stride..];
             let o = y * TILE..(y + 1) * TILE;
-            for (((px, r), g), bl) in
-                row.chunks_exact(3).zip(&mut r[o.clone()]).zip(&mut g[o.clone()]).zip(&mut bl[o])
-            {
-                *r = f32::from(px[0]) / 127.5 - 1.0;
-                *g = f32::from(px[1]) / 127.5 - 1.0;
-                *bl = f32::from(px[2]) / 127.5 - 1.0;
+            let (r, g, bl) = (&mut r[o.clone()], &mut g[o.clone()], &mut bl[o]);
+            #[cfg(target_arch = "x86_64")]
+            if avx2 {
+                // SAFETY: `avx2` was probed by `have_avx2()` above.
+                #[allow(unsafe_code)]
+                unsafe {
+                    planes_row_avx2(row, r, g, bl);
+                }
+                continue;
             }
+            planes_row(row, r, g, bl);
         }
     };
 
@@ -788,6 +1288,218 @@ mod tests {
         }
     }
 
+    /// The oracle of [`build_fixed_taps`]: PIL's `precompute_coeffs`, one full
+    /// row at a time. `(first source sample, weights)` per output position.
+    fn plain_taps(src: usize, dst: usize) -> Vec<(usize, Vec<i32>)> {
+        let scale = src as f64 / dst as f64;
+        let filter_scale = scale.max(1.0);
+        let support = 3.0 * filter_scale;
+        (0..dst)
+            .map(|xx| {
+                let center = (xx as f64 + 0.5) * scale;
+                let xmin = ((center - support + 0.5) as isize).max(0) as usize;
+                let xmax = (((center + support + 0.5) as isize).max(0) as usize).min(src);
+                let w: Vec<f64> = (0..xmax.saturating_sub(xmin))
+                    .map(|x| lanczos3_f64(((x + xmin) as f64 - center + 0.5) * (1.0 / filter_scale)))
+                    .collect();
+                let ww: f64 = w.iter().sum();
+                (xmin, w.iter().map(|v| quantise(if ww == 0.0 { *v } else { v / ww })).collect())
+            })
+            .collect()
+    }
+
+    /// The oracle of [`resize_lanczos_u8`]: one sample at a time, one weight at
+    /// a time, both passes through a `u8` image.
+    fn plain_resize(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize, ch: usize) -> Vec<u8> {
+        let seed = 1i32 << (PRECISION_BITS - 1);
+        let mut mid = src.to_vec();
+        if sw != dw {
+            let taps = plain_taps(sw, dw);
+            mid = (0..sh * dw * ch)
+                .map(|i| {
+                    let (y, x, c) = (i / (dw * ch), i / ch % dw, i % ch);
+                    let (start, w) = &taps[x];
+                    let at = |k: usize| i32::from(src[(y * sw + start + k) * ch + c]);
+                    clip8(w.iter().enumerate().fold(seed, |a, (k, w)| a + at(k) * w))
+                })
+                .collect();
+        }
+        if sh == dh {
+            return mid;
+        }
+        let taps = plain_taps(sh, dh);
+        (0..dh * dw * ch)
+            .map(|i| {
+                let (y, x) = (i / (dw * ch), i % (dw * ch));
+                let (start, w) = &taps[y];
+                let at = |k: usize| i32::from(mid[(start + k) * dw * ch + x]);
+                clip8(w.iter().enumerate().fold(seed, |a, (k, w)| a + at(k) * w))
+            })
+            .collect()
+    }
+
+    /// Noise with whole rows of black and white, so that the weights overshoot
+    /// both ends of a byte.
+    fn noise(n: usize) -> Vec<u8> {
+        let mut s = 0x2545_f491_u32;
+        (0..n)
+            .map(|i| {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                match (i / 97) % 4 {
+                    0 => 255 * (s >> 31) as u8,
+                    1 => if s >> 24 < 200 { 255 } else { 0 },
+                    _ => (s >> 24) as u8,
+                }
+            })
+            .collect()
+    }
+
+    /// Scales of every kind: powers of two, repeating patterns of weights and
+    /// ones that never repeat, windows wider than the source.
+    const SCALES: [(usize, usize); 17] = [
+        (512, 2048),
+        (640, 2048),
+        (1920, 2048),
+        (2048, 512),
+        (1536, 512),
+        (1152, 1536),
+        (1080, 1152),
+        (300, 512),
+        (512, 300),
+        (513, 511),
+        (3, 2048),
+        (1, 7),
+        (7, 1),
+        (100, 512),
+        (2731, 2048),
+        (5000, 2048),
+        (24, 32),
+    ];
+
+    #[test]
+    fn the_weight_tables_match_the_plain_ones() {
+        for (src, dst) in SCALES {
+            let (t, plain) = (build_fixed_taps(src, dst), plain_taps(src, dst));
+            assert_eq!(t.wins.len(), dst);
+            for (x, (win, (start, w))) in t.wins.iter().zip(&plain).enumerate() {
+                let got = (win.start, t.weights(win));
+                assert_eq!(got, (*start, &w[..]), "{src}->{dst} position {x}");
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_weights_are_kept_once() {
+        let rows = |src, dst| {
+            let t = build_fixed_taps(src, dst);
+            let mut at: Vec<usize> = t.wins.iter().map(|w| w.at).collect();
+            at.sort_unstable();
+            at.dedup();
+            at.len()
+        };
+        // 512 -> 2048 repeats every 4 positions, and a window is cut off at
+        // the first and last 10 of them.
+        assert_eq!(rows(512, 2048), 4 + 10 + 10);
+        assert_eq!(rows(1152, 1536), 4 + 3 + 3);
+        // A period of 3 is not a power of two, and 512 -> 300 does not repeat
+        // before its end: every row is its own.
+        assert_eq!(rows(1536, 1152), 1152);
+        assert_eq!(rows(512, 300), 300);
+    }
+
+    #[test]
+    fn a_scale_of_three_has_taps_that_weigh_nothing() {
+        let t = build_fixed_taps(1536, 512);
+        let w = t.weights(&t.wins[256]);
+        assert_eq!((w.len(), w.iter().filter(|&&w| w == 0).count()), (18, 5));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_avx2_rgb_row_matches_scalar() {
+        if !have_avx2() {
+            return;
+        }
+        // Every scale, plus sources around the width of one and two loads.
+        let small = (1..=20).flat_map(|src| [(src, 9), (src, 1), (src, 64)]);
+        for (src, dst) in SCALES.into_iter().chain(small) {
+            let t = build_fixed_taps(src, dst);
+            let row = noise(src * 3);
+            let mut want = vec![0; dst * 3];
+            horizontal_row(&mut want, &row, &t, 3);
+            // Three bytes behind the row must be left alone.
+            let mut got = vec![0xA5; dst * 3 + 3];
+            // SAFETY: AVX2 was probed above.
+            #[allow(unsafe_code)]
+            unsafe {
+                let (packed, out) = (PackedTaps::new(&t), &mut got[..dst * 3]);
+                horizontal_rgb_avx2(&mut Vec::new(), out, &row, &packed);
+            }
+            want.extend([0xA5; 3]);
+            assert_eq!(got, want, "{src} -> {dst}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_avx2_vertical_row_matches_scalar() {
+        if !have_avx2() {
+            return;
+        }
+        let (mut rows, taps) = (Vec::new(), [90_000, -400_000, 0, 5_000_000, 0, -495_696]);
+        for wide in [1, 7, 8, 9, 63, 64, 65, 72, 127, 128, 191, 200] {
+            let mid = noise(wide * 9);
+            for n in 0..=taps.len() {
+                for start in 0..=9 - n {
+                    let (mut acc, mut want, mut got) =
+                        (vec![7; wide], vec![0; wide], vec![0; wide]);
+                    vertical_row(&mut acc, &mut want, &mid, start, &taps[..n], wide);
+                    // The zeros among the taps make no difference, found or not.
+                    for zeros in [true, false] {
+                        got.fill(0);
+                        // SAFETY: AVX2 was probed above.
+                        #[allow(unsafe_code)]
+                        unsafe {
+                            vertical_row_avx2(&mut rows, &mut got, &mid, start, &taps[..n], zeros, wide);
+                        }
+                        assert_eq!(got, want, "{wide} samples, {n} taps from row {start}, zeros {zeros}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_fixed_point_resize_matches_the_plain_one() {
+        // Widths around the vector steps, heights that upscale, downscale and
+        // stay, and channel counts other than three.
+        for (sw, sh, dw, dh) in [
+            (16, 16, 64, 64),
+            (64, 64, 16, 16),
+            (48, 36, 64, 48),
+            (30, 40, 40, 30),
+            (10, 20, 33, 7),
+            (7, 9, 128, 9),
+            (31, 50, 31, 12),
+            (3, 3, 85, 5),
+            (1, 1, 5, 9),
+            (90, 45, 1, 1),
+            (129, 7, 22, 21),
+            (96, 96, 32, 32),
+        ] {
+            for ch in [1, 3, 4] {
+                let src = noise(sw * sh * ch);
+                assert_eq!(
+                    resize_lanczos_u8(&src, sw, sh, dw, dh, ch),
+                    plain_resize(&src, sw, sh, dw, dh, ch),
+                    "{sw}x{sh}->{dw}x{dh}, {ch} channels"
+                );
+            }
+        }
+    }
+
     #[test]
     fn quantisation_rounds_away_from_zero_in_both_directions() {
         // Lanczos weights go negative — that is what makes it sharpen — so the
@@ -831,6 +1543,50 @@ mod tests {
             assert_eq!(b % 512, 0, "{w}x{h} -> {a}x{b}: height not a tile multiple");
             assert!(a >= 512 && b >= 512, "{w}x{h} -> {a}x{b}: degenerate");
         }
+    }
+
+    #[test]
+    fn dropping_alpha_matches_scalar() {
+        for n in (0..70).chain([255, 256, 1001]) {
+            let rgba = noise(4 * n);
+            let mut want = Vec::new();
+            drop_alpha_from(&rgba, &mut want);
+            assert_eq!(want.len(), 3 * n);
+            assert!(want.chunks(3).zip(rgba.chunks(4)).all(|(w, p)| w == &p[..3]));
+            assert_eq!(drop_alpha(&rgba), want, "{n} pixels");
+        }
+    }
+
+    #[test]
+    fn the_avx2_planes_row_matches_scalar() {
+        if !have_avx2() {
+            return;
+        }
+        // Every byte value in every channel, rows that end with the image, and
+        // rows with 1 to 9 bytes of the next one behind them.
+        let bytes: Vec<u8> = (0..3 * 520).map(|i| (i * 89 % 256) as u8).collect();
+        for n in (0..40).chain([255, 256, 511, 512]) {
+            for behind in 0..10 {
+                let row = &bytes[..n * 3 + behind];
+                let mut want = vec![[9f32; 520]; 3];
+                let mut got = want.clone();
+                let [r, g, b] = &mut want[..] else { unreachable!() };
+                planes_row(row, &mut r[..n], &mut g[..n], &mut b[..n]);
+                let [r, g, b] = &mut got[..] else { unreachable!() };
+                // SAFETY: AVX2 was probed above.
+                #[allow(unsafe_code)]
+                unsafe {
+                    planes_row_avx2(row, &mut r[..n], &mut g[..n], &mut b[..n]);
+                }
+                let bits = |p: &[[f32; 520]]| p.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&got), bits(&want), "{n} pixels, {behind} bytes behind");
+            }
+        }
+        let norm = normalize_u8(&bytes[..1536]);
+        let mut p = vec![[0f32; 512]; 3];
+        let [r, g, b] = &mut p[..] else { unreachable!() };
+        planes_row(&bytes, r, g, b);
+        assert!(norm.iter().enumerate().all(|(i, v)| v.to_bits() == p[i % 3][i / 3].to_bits()));
     }
 
     #[test]

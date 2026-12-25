@@ -17,26 +17,16 @@
 //! Running only the composed test would be the mistake `codec-bringup-decoder`
 //! warns about: one failure, four candidate causes.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 
 use candle_core::{DType, Device, Tensor};
 
 fn oracle() -> Option<(PathBuf, serde_json::Value)> {
-    let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.oracle/smolvlm-prompt");
+    let d = common::dump("smolvlm-prompt");
     let v = serde_json::from_str(&std::fs::read_to_string(d.join("prompt.json")).ok()?).ok()?;
     Some((d, v))
-}
-
-fn checkpoint() -> Option<(PathBuf, String)> {
-    let home = std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .ok()?;
-    let snaps = Path::new(&home)
-        .join(".cache/huggingface/hub/models--HuggingFaceTB--SmolVLM-256M-Instruct/snapshots");
-    let snap = std::fs::read_dir(snaps).ok()?.flatten().next()?.path();
-    let w = snap.join("model.safetensors");
-    let c = std::fs::read_to_string(snap.join("config.json")).ok()?;
-    w.exists().then_some((w, c))
 }
 
 fn read_f32(p: &Path) -> Vec<f32> {
@@ -93,15 +83,15 @@ fn compare_tokens(got: &[u32], want: &[u32], what: &str) {
 #[test]
 fn our_decode_loop_matches_the_reference_on_its_own_embeddings() {
     let Some((dir, doc)) = oracle() else {
-        eprintln!("SKIP: no prompt oracle");
+        common::skip("no prompt oracle");
         return;
     };
     if !dir.join("inputs_embeds.f32").exists() {
-        eprintln!("SKIP: dump lacks --embeds");
+        common::skip("dump lacks --embeds");
         return;
     }
-    let Some((weights, cfg)) = checkpoint() else {
-        eprintln!("SKIP: checkpoint not in the HF cache");
+    let Some((weights, cfg)) = common::checkpoint() else {
+        common::skip("checkpoint not on this machine");
         return;
     };
 
@@ -130,15 +120,15 @@ fn our_decode_loop_matches_the_reference_on_its_own_embeddings() {
 #[test]
 fn our_whole_pipeline_reproduces_the_reference_tokens() {
     let Some((dir, doc)) = oracle() else {
-        eprintln!("SKIP: no prompt oracle");
+        common::skip("no prompt oracle");
         return;
     };
     if !dir.join("pixel_values.f32").exists() {
-        eprintln!("SKIP: dump lacks pixel_values");
+        common::skip("dump lacks pixel_values");
         return;
     }
-    let Some((weights, cfg)) = checkpoint() else {
-        eprintln!("SKIP: checkpoint not in the HF cache");
+    let Some((weights, cfg)) = common::checkpoint() else {
+        common::skip("checkpoint not on this machine");
         return;
     };
 
@@ -214,11 +204,11 @@ fn our_whole_pipeline_reproduces_the_reference_tokens() {
 #[test]
 fn the_whole_content_path_reproduces_the_reference_tokens() {
     let Some((dir, doc)) = oracle() else {
-        eprintln!("SKIP: no prompt oracle");
+        common::skip("no prompt oracle");
         return;
     };
-    let Some((weights, cfg)) = checkpoint() else {
-        eprintln!("SKIP: checkpoint not in the HF cache");
+    let Some((weights, cfg)) = common::checkpoint() else {
+        common::skip("checkpoint not on this machine");
         return;
     };
 

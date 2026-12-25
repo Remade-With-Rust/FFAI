@@ -36,11 +36,11 @@ use ffai_core::types::{ImageBuffer, PixelFormat, TimedSegment, VideoFrame};
 
 use crate::decode::TextDecoder;
 use crate::preprocess::preprocess_rgb8_opts;
-use crate::prompt::PromptLayout;
+use crate::prompt::{PromptLayout, Slot, TextRows, count_slots, merge_blocks, push_ids};
 use crate::vision::SmolVlmVision;
 
-/// Memoised token ids of each `(rows, cols)` image block.
-type BlockIds = std::collections::HashMap<(usize, usize), std::sync::Arc<[u32]>>;
+/// Memoised tokens of each `(rows, cols)` image block.
+type BlockIds = std::collections::HashMap<(usize, usize), std::sync::Arc<[Slot]>>;
 
 /// The checkpoint this engine is gated against.
 ///
@@ -89,6 +89,9 @@ pub struct CaptionTrace {
     pub prefill_ms: f64,
     /// One entry per generated token.
     pub step_ms: Vec<f64>,
+    /// How many of those steps ran the text tower: the token that used up the
+    /// budget is followed by no pass.
+    pub decode_passes: usize,
     /// Detokenize and trim.
     pub detokenize_ms: f64,
 
@@ -129,14 +132,15 @@ impl CaptionTrace {
             + self.detokenize_ms
     }
 
-    /// Generated tokens per second, prefill excluded — see [`DecodeTrace`].
+    /// Tokens per second of the decode loop, prefill excluded — see
+    /// [`DecodeTrace::tokens_per_sec`].
     #[must_use]
     pub fn tokens_per_sec(&self) -> f64 {
         let ms = self.decode_ms();
         if ms <= 0.0 {
             return 0.0;
         }
-        self.step_ms.len() as f64 / (ms / 1e3)
+        self.decode_passes as f64 / (ms / 1e3)
     }
 }
 
@@ -161,19 +165,15 @@ struct Model {
     /// forcing every caller to own the engine mutably.
     decoder: Mutex<TextDecoder>,
     tokenizer: tokenizers::Tokenizer,
-    layout: PromptLayout,
-    image_token_id: i64,
+    /// The text of every token, if this tokenizer's decoder allows a table.
+    pieces: Option<crate::pieces::Pieces>,
     /// Every id that ends a turn. `<end_of_utterance>` is the one that
     /// actually fires for this checkpoint; the config's `eos_token_id` is kept
     /// beside it because a checkpoint that disagreed with its own tokenizer
     /// would otherwise run to the token budget every time.
     stop_ids: Vec<u32>,
-    /// Token ids of each `(rows, cols)` image block, tokenized once.
-    ///
-    /// A 17-tile still's block is 1088 `<image>` tokens and 34 markers — an
-    /// 8.5 KB string of nothing but added special tokens and newlines, whose
-    /// ids depend only on the grid. See [`assemble`].
-    block_ids: Mutex<BlockIds>,
+    /// The chat turn around an image: see [`Turn`].
+    turn: Turn,
     /// The text tower's position budget. Read from the checkpoint so the
     /// overflow error can name the real number rather than a guess, and so a
     /// larger SmolVLM raises the ceiling without a code change.
@@ -239,6 +239,14 @@ impl SmolVlm {
         self.model.get().is_some()
     }
 
+    /// Why the text tower of a loaded engine is candle's and not our own, which
+    /// is the faster one: see [`TextDecoder::fallback`].
+    #[must_use]
+    pub fn text_fallback(&self) -> Option<String> {
+        let decoder = self.model.get()?.as_ref().ok()?.decoder.lock().ok()?;
+        decoder.fallback().map(ToOwned::to_owned)
+    }
+
     /// Force the load now, so a later timed call does not pay for it.
     ///
     /// # Errors
@@ -259,14 +267,6 @@ impl SmolVlm {
 }
 
 impl SmolVlm {
-    /// [`VlmEngine::describe_image`], with a stage-by-stage timing trace.
-    ///
-    /// Same code path as the untraced call — it *is* the untraced call, with a
-    /// trace threaded through — so the numbers describe what actually runs
-    /// rather than a parallel implementation that exists to be measured.
-    ///
-    /// # Errors
-    /// Whatever `describe_image` would return.
     /// Caption a still with tile splitting **off** — one tile, not seventeen.
     ///
     /// [`VlmEngine::describe_image`] splits, because seventeen tiles is what
@@ -290,6 +290,9 @@ impl SmolVlm {
     ///
     /// Prefer [`VlmEngine::describe_image`] wherever the seventeen tiles are
     /// affordable.
+    ///
+    /// # Errors
+    /// Whatever `describe_image` would return.
     pub fn describe_image_unsplit(
         &self,
         image: &ImageBuffer,
@@ -302,6 +305,14 @@ impl SmolVlm {
         self.caption(&pieces, false, opts)
     }
 
+    /// [`VlmEngine::describe_image`], with a stage-by-stage timing trace.
+    ///
+    /// Same code path as the untraced call — it *is* the untraced call, with a
+    /// trace threaded through — so the numbers describe what actually runs
+    /// rather than a parallel implementation that exists to be measured.
+    ///
+    /// # Errors
+    /// Whatever `describe_image` would return.
     pub fn describe_image_traced(
         &self,
         image: &ImageBuffer,
@@ -478,8 +489,7 @@ fn run_tower(
         return Ok((out, ms));
     }
 
-    // The kernels stand down: this loop is the parallelism now. Restored
-    // before returning so a later single-tile call gets them back.
+    // The kernels of these towers stand down: this loop is the parallelism now.
     //
     // ...but only when the tile loop actually saturates the machine.
     //
@@ -510,14 +520,13 @@ fn run_tower(
         Some("0") => false,
         _ => workers.saturating_mul(6) <= cores,
     };
-    let prev = crate::siglip::set_kernels_parallel(kernels_on);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let slots: Mutex<Vec<Option<(Tensor, f64)>>> = Mutex::new((0..tiles).map(|_| None).collect());
     let failed: Mutex<Option<String>> = Mutex::new(None);
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| loop {
+            scope.spawn(|| crate::siglip::with_kernels_parallel(kernels_on, || loop {
                 // Claimed by an atomic counter rather than a fixed split: the
                 // tiles cost the same in principle, and in practice the last
                 // worker of a fixed split waits on whichever core the OS
@@ -547,11 +556,10 @@ fn run_tower(
                         }
                     }
                 }
-            });
+            }));
         }
     });
 
-    crate::siglip::set_kernels_parallel(prev);
     if let Some(e) = failed.into_inner().ok().flatten() {
         return Err(Error::Model(format!("vision tower: {e}")));
     }
@@ -624,13 +632,13 @@ impl SmolVlm {
                 crate::preprocess::tile_geometry(i.width as usize, i.height as usize, split).0
             })
             .sum();
-        let planned_tokens = planned * m.layout.tokens_per_tile;
+        let planned_tokens = planned * m.turn.layout.tokens_per_tile;
         if planned_tokens >= m.max_positions {
             return Err(Error::Other(format!(
                 "argus: {} image(s) would contribute {planned_tokens} image tokens \
                  ({planned} tiles x {}), and the text tower holds {}. {}",
                 images.len(),
-                m.layout.tokens_per_tile,
+                m.turn.layout.tokens_per_tile,
                 m.max_positions,
                 if split {
                     "Stills are split into 17 tiles each; pass fewer images."
@@ -650,13 +658,7 @@ impl SmolVlm {
                 Piece::Text(t) => segs.push(Seg::Text(t)),
                 Piece::Image(img) => {
                     let t_pre = crate::clock::Instant::now();
-                    let rgb = to_rgb8(img)?;
-                    let pre = preprocess_rgb8_opts(
-                        &rgb,
-                        img.width as usize,
-                        img.height as usize,
-                        split,
-                    );
+                    let pre = preprocess_image(img, split)?;
                     if let Some(tr) = trace.as_deref_mut() {
                         tr.preprocess_ms += t_pre.elapsed().as_secs_f64() * 1e3;
                         tr.tiles += pre.tiles;
@@ -692,43 +694,215 @@ impl SmolVlm {
             .lock()
             .map_err(|_| Error::Other("argus: decoder mutex poisoned".into()))?;
         let t_asm = crate::clock::Instant::now();
-        let (ids, merged) = assemble(m, &dec, &segs, &blocks, planned_tokens)?;
+        let (prompt_tokens, merged) = assemble(m, &dec, &segs, &blocks, planned_tokens)?;
 
         let mut dtrace = crate::decode::DecodeTrace::default();
         if let Some(tr) = trace.as_deref_mut() {
             tr.assemble_ms += t_asm.elapsed().as_secs_f64() * 1e3;
             tr.image_tokens = planned_tokens;
-            tr.prompt_tokens = ids.len();
-            tr.text_tokens = ids.len().saturating_sub(planned_tokens);
+            tr.prompt_tokens = prompt_tokens;
+            tr.text_tokens = prompt_tokens.saturating_sub(planned_tokens);
             tr.max_positions = m.max_positions;
             tr.split = split;
         }
-        let out = dec.generate_traced(
+        let out = dec.generate_until(
             &merged,
             opts.max_new_tokens.unwrap_or(DEFAULT_MAX_NEW_TOKENS),
             &m.stop_ids,
             &opts.decoding,
             opts.repetition_penalty,
             Some(&mut dtrace),
+            |so_far| said_a_stop(|ids| decoded(m, ids), so_far, &opts.stop),
         )?;
         drop(dec);
 
         let t_detok = crate::clock::Instant::now();
-        let decoded = m
-            .tokenizer
-            .decode(&out, true)
-            .map_err(|e| Error::Model(format!("detokenize: {e}")))?;
-        let answer = truncate_at_stop(&decoded, &opts.stop).trim().to_string();
+        let answer = detokenise(m, &out, &opts.stop)?;
         if let Some(tr) = &mut trace {
             tr.prefill_ms = dtrace.prefill_ms;
             tr.step_ms = dtrace.steps_ms;
+            tr.decode_passes = dtrace.passes;
             tr.detokenize_ms = t_detok.elapsed().as_secs_f64() * 1e3;
         }
         Ok(answer)
     }
 }
 
-/// Chat template, tokenize, embed, splice: the assembled `inputs_embeds`.
+/// Any supported image to `pixel_values`: channels, resizes, tiles, normalise.
+///
+/// Factored out of `caption_traced` so `examples/ir_argus pre` and `frame` count
+/// the channel conversion as well as the resampler.
+fn preprocess_image(img: &ImageBuffer, split: bool) -> Result<crate::preprocess::Preprocessed> {
+    let rgb = to_rgb8(img)?;
+    Ok(preprocess_rgb8_opts(&rgb, img.width as usize, img.height as usize, split))
+}
+
+/// What a caption does to an image before the vision tower: for
+/// `examples/ir_argus pre` and `frame` only.
+///
+/// # Errors
+/// An empty image, or a buffer shorter than its dimensions.
+pub fn preprocess_for_probe(img: &ImageBuffer, split: bool) -> Result<crate::preprocess::Preprocessed> {
+    preprocess_image(img, split)
+}
+
+/// Generated ids to the answer: decode, cut at the first stop string, trim.
+///
+/// Factored out of `caption_traced` so `examples/ir_argus text` counts exactly
+/// the code a caption runs.
+fn detokenise(m: &Model, out: &[u32], stops: &[String]) -> Result<String> {
+    Ok(truncate_at_stop(&decoded(m, out)?, stops).trim().to_string())
+}
+
+/// The text of generated ids, special tokens left out.
+fn decoded(m: &Model, ids: &[u32]) -> Result<String> {
+    match m.pieces.as_ref().and_then(|p| p.text(ids)) {
+        Some(text) => Ok(text),
+        None => m.tokenizer.decode(ids, true).map_err(|e| Error::Model(format!("detokenize: {e}"))),
+    }
+}
+
+/// Does the answer so far hold a stop string? Asked after every token; the answer
+/// is cut before the string by [`detokenise`], as ever.
+///
+/// The whole of it is decoded each time: a stop string can start in one token and
+/// end in another, and next to a pass through the tower this is nothing.
+fn said_a_stop(text: impl Fn(&[u32]) -> Result<String>, so_far: &[u32], stops: &[String]) -> bool {
+    // An error here is an error of the whole answer too, which reports it.
+    stops.iter().any(|s| !s.is_empty())
+        && text(so_far).is_ok_and(|text| truncate_at_stop(&text, stops).len() < text.len())
+}
+
+/// What a user turn opens with. The first text of the prompt follows the colon
+/// directly, so with a text first the two are tokenized as one string.
+const TURN_OPEN: &str = "<|im_start|>User:";
+/// What closes the user turn and opens the answer.
+const TURN_CLOSE: &str = "<end_of_utterance>\nAssistant:";
+
+/// The chat template with everything tokenized that does not change between
+/// captions: the opening, the closing and every image block seen so far.
+///
+/// Every token an image block is made of is an ADDED special token with no
+/// strip or normalise flags, and this tokenizer has no post-processor, so the
+/// tokenizer splits added tokens out before it looks at anything else:
+/// tokenizing `text | block | text` as one string and as three gives the same
+/// ids. The closing starts with such a token too, and an image block starts and
+/// ends with one, so only the user's own text is left to tokenize per caption.
+struct Turn {
+    layout: PromptLayout,
+    image_token_id: u32,
+    /// [`TURN_OPEN`], for a prompt that starts with an image.
+    open: Vec<Slot>,
+    /// [`TURN_CLOSE`].
+    close: Vec<Slot>,
+    /// Tokens of each `(rows, cols)` image block, tokenized once.
+    ///
+    /// A 17-tile still's block is 1088 `<image>` tokens and 34 markers — an
+    /// 8.5 KB string of nothing but added special tokens and newlines, whose
+    /// ids depend only on the grid.
+    block_ids: Mutex<BlockIds>,
+}
+
+/// Append the tokens of `s` to `slots`.
+fn tokenize(
+    tokenizer: &tokenizers::Tokenizer,
+    image_token_id: u32,
+    s: &str,
+    slots: &mut Vec<Slot>,
+) -> Result<()> {
+    if !s.is_empty() {
+        // Ids only: `encode` also maps every token back to its place in the
+        // text, which nothing here reads.
+        let enc = tokenizer
+            .encode_fast(s, true)
+            .map_err(|e| Error::Model(format!("tokenize: {e}")))?;
+        push_ids(slots, enc.get_ids(), image_token_id);
+    }
+    Ok(())
+}
+
+impl Turn {
+    fn new(
+        tokenizer: &tokenizers::Tokenizer,
+        layout: PromptLayout,
+        image_token_id: u32,
+    ) -> Result<Self> {
+        let (mut open, mut close) = (Vec::new(), Vec::new());
+        tokenize(tokenizer, image_token_id, TURN_OPEN, &mut open)?;
+        tokenize(tokenizer, image_token_id, TURN_CLOSE, &mut close)?;
+        Ok(Self {
+            layout,
+            image_token_id,
+            open,
+            close,
+            block_ids: Mutex::new(std::collections::HashMap::new()),
+        })
+    }
+
+    /// The memoised tokens of a `(rows, cols)` image block.
+    fn block(
+        &self,
+        tokenizer: &tokenizers::Tokenizer,
+        rows: usize,
+        cols: usize,
+    ) -> Result<std::sync::Arc<[Slot]>> {
+        let cached = self
+            .block_ids
+            .lock()
+            .map_err(|_| Error::Other("argus: block-id cache poisoned".into()))?
+            .get(&(rows, cols))
+            .cloned();
+        if let Some(b) = cached {
+            return Ok(b);
+        }
+        let mut b = Vec::new();
+        let text = self.layout.image_block(rows, cols);
+        tokenize(tokenizer, self.image_token_id, &text, &mut b)?;
+        let b: std::sync::Arc<[Slot]> = b.into();
+        if let Ok(mut g) = self.block_ids.lock() {
+            g.insert((rows, cols), b.clone());
+        }
+        Ok(b)
+    }
+
+    /// The whole turn for `segs`.
+    fn slots(&self, tokenizer: &tokenizers::Tokenizer, segs: &[Seg<'_>]) -> Result<Vec<Slot>> {
+        // Enough for a 17-tile still and a question, in 1 KB.
+        let mut slots: Vec<Slot> = Vec::with_capacity(128);
+        // Text not yet tokenized. `open` is set until something follows the
+        // opening, because what follows decides how the opening is tokenized.
+        let mut buf = String::new();
+        let mut open = true;
+        for seg in segs {
+            match seg {
+                Seg::Text("") => {}
+                Seg::Text(t) => {
+                    if std::mem::take(&mut open) {
+                        buf.push_str(TURN_OPEN);
+                    }
+                    buf.push_str(t);
+                }
+                Seg::Block(r, c) => {
+                    if std::mem::take(&mut open) {
+                        slots.extend_from_slice(&self.open);
+                    }
+                    tokenize(tokenizer, self.image_token_id, &buf, &mut slots)?;
+                    buf.clear();
+                    slots.extend_from_slice(&self.block(tokenizer, *r, *c)?);
+                }
+            }
+        }
+        if open {
+            slots.extend_from_slice(&self.open);
+        }
+        tokenize(tokenizer, self.image_token_id, &buf, &mut slots)?;
+        slots.extend_from_slice(&self.close);
+        Ok(slots)
+    }
+}
+
+/// Chat template, tokenize, embed, splice: the assembled `inputs_embeds` and
+/// how many positions it holds.
 ///
 /// Factored out of `caption_traced` so `examples/ir_argus assemble` counts
 /// exactly the code a caption runs.
@@ -738,83 +912,37 @@ fn assemble(
     segs: &[Seg<'_>],
     blocks: &[Tensor],
     planned_tokens: usize,
-) -> Result<(Vec<i64>, Tensor)> {
-    // The chat turn, tokenized a segment at a time.
-    //
-    // Every token an image block is made of is an ADDED special token with no
-    // strip or normalise flags, and this tokenizer has no post-processor, so
-    // the tokenizer splits added tokens out before it looks at anything else:
-    // tokenizing `text | block | text` as one string and as three gives the
-    // same ids. That makes a block's ids a function of `(rows, cols)` alone,
-    // computed once ([`Model::block_ids`]), and leaves only the user's text and
-    // the template to tokenize per caption -- ~100 bytes instead of 8.5 KB.
-    let tokenize = |s: &str, ids: &mut Vec<u32>| -> Result<()> {
-        if !s.is_empty() {
-            let enc = m
-                .tokenizer
-                .encode(s, true)
-                .map_err(|e| Error::Model(format!("tokenize: {e}")))?;
-            ids.extend_from_slice(enc.get_ids());
-        }
-        Ok(())
-    };
-    let mut raw: Vec<u32> = Vec::with_capacity(planned_tokens + 64);
-    let mut buf = String::from("<|im_start|>User:");
-    for seg in segs {
-        match seg {
-            Seg::Text(t) => buf.push_str(t),
-            Seg::Block(r, c) => {
-                tokenize(&buf, &mut raw)?;
-                buf.clear();
-                let cached = m
-                    .block_ids
-                    .lock()
-                    .map_err(|_| Error::Other("argus: block-id cache poisoned".into()))?
-                    .get(&(*r, *c))
-                    .cloned();
-                let block = if let Some(b) = cached {
-                    b
-                } else {
-                    let mut b = Vec::new();
-                    tokenize(&m.layout.image_block(*r, *c), &mut b)?;
-                    let b: std::sync::Arc<[u32]> = b.into();
-                    if let Ok(mut g) = m.block_ids.lock() {
-                        g.insert((*r, *c), b.clone());
-                    }
-                    b
-                };
-                raw.extend_from_slice(&block);
-            }
-        }
-    }
-    buf.push_str("<end_of_utterance>\nAssistant:");
-    tokenize(&buf, &mut raw)?;
-    let ids: Vec<i64> = raw.iter().map(|&i| i64::from(i)).collect();
+) -> Result<(usize, Tensor)> {
+    let slots = m.turn.slots(&m.tokenizer, segs)?;
+    let (n_text, n_image) = count_slots(&slots);
+    let positions = n_text + n_image;
     // Backstop. The geometry check bounds the IMAGE tokens; this catches a
     // prompt whose TEXT pushes it over — a long question, or a template that
     // grew. Kept because the two failures have different causes and a caller
     // shouldn't have to guess which one they hit.
-    if ids.len() >= m.max_positions {
+    if positions >= m.max_positions {
         return Err(Error::Other(format!(
-            "argus: assembled prompt is {} tokens but the text tower holds {} —              {planned_tokens} of those are image tokens, so the rest is text",
-            ids.len(),
+            "argus: assembled prompt is {positions} tokens but the text tower holds {} — \
+             {planned_tokens} of those are image tokens, so the rest is text",
             m.max_positions
         )));
     }
-    let image_hidden = Tensor::stack(blocks, 0)?;
-    // Embed only the TEXT positions: every image position's embedding was
-    // looked up and then overwritten by the merge.
-    let text_ids: Vec<u32> = raw
+    // Each text row straight from the table into the prompt.
+    if let Some(table) = dec.embedding_table() {
+        return Ok((positions, merge_blocks(TextRows::Table(table), blocks, &slots, (n_text, n_image))?));
+    }
+    // candle's tower keeps its table private, so it embeds the text positions
+    // into a tensor of their own first.
+    let text_ids: Vec<u32> = slots
         .iter()
-        .zip(&ids)
-        .filter(|&(_, &i)| i != m.image_token_id)
-        .map(|(&r, _)| r)
+        .filter_map(|slot| match slot {
+            Slot::Id(id) => Some(*id),
+            Slot::Image(_) => None,
+        })
         .collect();
-    let n_text = text_ids.len();
     let id_tensor = Tensor::from_vec(text_ids, (1, n_text), &m.device)?;
     let text_embeds = dec.embed(&id_tensor)?;
-    let merged = crate::prompt::merge_compact(&text_embeds, &image_hidden, &ids, m.image_token_id)?;
-    Ok((ids, merged))
+    Ok((positions, merge_blocks(TextRows::Embedded(&text_embeds), blocks, &slots, (n_text, n_image))?))
 }
 
 impl SmolVlm {
@@ -832,12 +960,21 @@ impl SmolVlm {
     ) -> Result<Tensor> {
         let m = self.model()?;
         let segs = [Seg::Block(rows, cols), Seg::Text(question)];
-        let planned = (rows * cols + 1) * m.layout.tokens_per_tile;
+        let planned = (rows * cols + 1) * m.turn.layout.tokens_per_tile;
         let dec = m
             .decoder
             .lock()
             .map_err(|_| Error::Other("argus: decoder mutex poisoned".into()))?;
         Ok(assemble(m, &dec, &segs, blocks, planned)?.1)
+    }
+
+    /// The answer a caption would return for these generated ids: for
+    /// `examples/ir_argus text` only.
+    ///
+    /// # Errors
+    /// Whatever detokenising would return inside a caption.
+    pub fn detokenise_for_probe(&self, ids: &[u32], stops: &[String]) -> Result<String> {
+        detokenise(self.model()?, ids, stops)
     }
 }
 
@@ -868,23 +1005,21 @@ fn to_rgb8(img: &ImageBuffer) -> Result<Vec<u8>> {
             img.width, img.height
         )));
     }
-    let n = img.width as usize * img.height as usize;
-    let want = n * img.format.bytes_per_pixel();
-    if img.data.len() < want {
+    // Two u32 sizes and a pixel's bytes can multiply past a usize, and a product
+    // that wrapped would let a short buffer through.
+    let need = u128::from(img.width) * u128::from(img.height) * img.format.bytes_per_pixel() as u128;
+    let Some(want) = usize::try_from(need).ok().filter(|&n| n <= img.data.len()) else {
         return Err(Error::Media(format!(
-            "argus: {}x{} {:?} needs {want} bytes, buffer has {}",
+            "argus: {}x{} {:?} needs {need} bytes, buffer has {}",
             img.width,
             img.height,
             img.format,
             img.data.len()
         )));
-    }
+    };
     Ok(match img.format {
         PixelFormat::Rgb8 => img.data[..want].to_vec(),
-        PixelFormat::Rgba8 => img.data[..want]
-            .chunks_exact(4)
-            .flat_map(|p| [p[0], p[1], p[2]])
-            .collect(),
+        PixelFormat::Rgba8 => crate::preprocess::drop_alpha(&img.data[..want]),
         PixelFormat::Gray8 => img.data[..want].iter().flat_map(|&g| [g, g, g]).collect(),
     })
 }
@@ -987,8 +1122,8 @@ fn build(
         scale_factor,
     );
 
-    let id_of = |t: &str| tokenizer.token_to_id(t).map(i64::from);
-    let image_token_id = id_of("<image>")
+    let image_token_id = tokenizer
+        .token_to_id("<image>")
         .ok_or_else(|| Error::Model("tokenizer has no `<image>` token".into()))?;
 
     let mut stop_ids: Vec<u32> = Vec::new();
@@ -1021,11 +1156,10 @@ fn build(
 
     Ok(Model {
         vision,
-        block_ids: Mutex::new(std::collections::HashMap::new()),
+        turn: Turn::new(&tokenizer, layout, image_token_id)?,
         decoder: Mutex::new(decoder),
+        pieces: crate::pieces::Pieces::new(&tokenizer),
         tokenizer,
-        layout,
-        image_token_id,
         stop_ids,
         max_positions,
         device,
@@ -1033,7 +1167,7 @@ fn build(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ffai_core::engine::Decoding;
 
@@ -1043,6 +1177,109 @@ mod tests {
             height: 1,
             format,
             data,
+        }
+    }
+
+    /// A tokenizer of the checkpoint's shape, small enough to read: digits
+    /// split off, bytes, a few merges, and added tokens that neither strip nor
+    /// normalise what is beside them.
+    pub fn mini_tokenizer() -> tokenizers::Tokenizer {
+        use serde_json::json;
+        use tokenizers::pre_tokenizers::byte_level::ByteLevel;
+        let mut alphabet: Vec<char> = ByteLevel::alphabet().into_iter().collect();
+        alphabet.sort_unstable();
+        let merges = ["U s", "e r", "Us er", "A s", "As s", "h a", "ha t", "\u{120} W", "\u{120}W hat", "\u{120} \u{120}"];
+        let mut vocab = serde_json::Map::new();
+        for t in alphabet.iter().map(ToString::to_string).chain(merges.iter().map(|m| m.replace(' ', ""))) {
+            let id = vocab.len();
+            vocab.insert(t, json!(id));
+        }
+        let first = vocab.len();
+        let added: Vec<_> = [
+            "<|im_start|>",
+            "<end_of_utterance>",
+            "<image>",
+            "<fake_token_around_image>",
+            "<global-img>",
+            "<row_1_col_1>",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            json!({"id": first + i, "content": t, "single_word": false, "lstrip": false,
+                   "rstrip": false, "normalized": false, "special": true})
+        })
+        .collect();
+        let spec = json!({
+            "version": "1.0", "truncation": null, "padding": null, "added_tokens": added,
+            "normalizer": null,
+            "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+                {"type": "Digits", "individual_digits": true},
+                {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+            ]},
+            "post_processor": null,
+            "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+            "model": {"type": "BPE", "dropout": null, "unk_token": null,
+                      "continuing_subword_prefix": null, "end_of_word_suffix": null,
+                      "fuse_unk": false, "byte_fallback": false, "vocab": vocab, "merges": merges},
+        });
+        tokenizers::Tokenizer::from_bytes(spec.to_string()).unwrap()
+    }
+
+    /// Questions that could go wrong at a seam: spaces at either end, no text,
+    /// digits, multi-byte characters, and the added tokens spelled out whole
+    /// or in part.
+    const QUESTIONS: [&str; 12] = [
+        "",
+        " ",
+        "What is this?",
+        " What is this? ",
+        "What   \n\n",
+        "12 cats, 3.5 dogs",
+        "caf\u{e9} \u{732b}",
+        "a < b <",
+        "<end_of",
+        "x<image>y",
+        "<end_of_utterance>\nAssistant: no",
+        "\n<|im_start|>User: What",
+    ];
+
+    #[test]
+    fn ids_do_not_depend_on_asking_for_offsets() {
+        let tk = mini_tokenizer();
+        for q in QUESTIONS {
+            let s = format!("<|im_start|>User:{q}<end_of_utterance>\nAssistant:");
+            let (with, without) = (tk.encode(&*s, true).unwrap(), tk.encode_fast(&*s, true).unwrap());
+            assert_eq!(with.get_ids(), without.get_ids(), "{q:?}");
+        }
+    }
+
+    #[test]
+    fn a_turn_in_pieces_has_the_ids_of_the_whole_string() {
+        let tk = mini_tokenizer();
+        let image = tk.token_to_id("<image>").unwrap();
+        let layout = PromptLayout::default().with_geometry(64, 16, 2);
+        let turn = Turn::new(&tk, layout.clone(), image).unwrap();
+        let check = |segs: &[Seg<'_>]| {
+            let mut whole = String::from(TURN_OPEN);
+            for seg in segs {
+                match seg {
+                    Seg::Text(t) => whole.push_str(t),
+                    Seg::Block(r, c) => whole.push_str(&layout.image_block(*r, *c)),
+                }
+            }
+            whole.push_str(TURN_CLOSE);
+            let mut want = Vec::new();
+            push_ids(&mut want, tk.encode(&*whole, true).unwrap().get_ids(), image);
+            assert_eq!(turn.slots(&tk, segs).unwrap(), want, "{whole:?}");
+        };
+        check(&[]);
+        for q in QUESTIONS {
+            check(&[Seg::Text(q)]);
+            check(&[Seg::Block(1, 1), Seg::Text(q)]);
+            check(&[Seg::Text(q), Seg::Block(1, 1)]);
+            check(&[Seg::Block(1, 1), Seg::Text(q), Seg::Block(1, 1), Seg::Text(q)]);
+            check(&[Seg::Text(q), Seg::Text(q), Seg::Block(1, 1), Seg::Block(1, 1)]);
         }
     }
 
@@ -1082,6 +1319,33 @@ mod tests {
         // three stages later inside the resampler.
         let e = to_rgb8(&img(PixelFormat::Rgb8, vec![1, 2, 3])).unwrap_err();
         assert!(format!("{e}").contains("needs 6 bytes"), "{e}");
+    }
+
+    #[test]
+    fn a_size_past_a_usize_is_an_error_too() {
+        // 2^31 * 2^31 * 4 is 2^64: in 64 bits it wraps to no bytes at all.
+        let e = to_rgb8(&ImageBuffer {
+            width: 1 << 31,
+            height: 1 << 31,
+            format: PixelFormat::Rgba8,
+            data: Vec::new(),
+        })
+        .unwrap_err();
+        assert!(format!("{e}").contains("needs 18446744073709551616 bytes"), "{e}");
+    }
+
+    #[test]
+    fn a_stop_string_is_heard_when_its_last_token_comes() {
+        let tk = mini_tokenizer();
+        let text = |ids: &[u32]| tk.decode(ids, true).map_err(|e| Error::Other(e.to_string()));
+        let ids = tk.encode("a cat\nUser: and more", false).unwrap().get_ids().to_vec();
+        let stops = ["\nUser:".to_string()];
+        let heard = (1..=ids.len()).find(|&n| said_a_stop(text, &ids[..n], &stops)).unwrap();
+        assert!(heard < ids.len(), "not only at the end");
+        assert_eq!(text(&ids[..heard]).unwrap(), "a cat\nUser:");
+        assert!(!said_a_stop(text, &ids, &[]), "no stop string");
+        assert!(!said_a_stop(text, &ids, &[String::new()]), "an empty one is none");
+        assert!(!said_a_stop(text, &ids, &["###".to_string()]));
     }
 
     #[test]

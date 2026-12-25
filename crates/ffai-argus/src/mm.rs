@@ -19,7 +19,9 @@
 //! to candle's `matmul` for anything else, so a new call shape is slower rather
 //! than wrong.
 
-use candle_core::{CpuStorage, CustomOp2, Layout, Result, Shape, Tensor};
+use candle_core::{CpuStorage, CustomOp2, Layout, Result, Shape, Storage, Tensor};
+
+use crate::kern::Panels;
 
 /// Is this a layout whose batch dims collapse to ONE skip?
 ///
@@ -60,6 +62,21 @@ fn batch_view(l: &Layout) -> Option<(usize, usize, usize, isize, isize)> {
     Some((batch, skip.unwrap_or(0), l.start_offset(), rs as isize, cs as isize))
 }
 
+/// candle's parallelism rule (`get_num_threads() > 1` hands gemm the pool),
+/// asked once.
+///
+/// `candle_core::utils::get_num_threads` reads and parses `RAYON_NUM_THREADS`
+/// on every call and asks the system for its cores when it is unset. rayon
+/// sizes its global pool once, so the answer cannot usefully change; a decode
+/// step makes over two hundred products and asked every time.
+pub(crate) fn parallelism() -> gemm::Parallelism {
+    static P: std::sync::OnceLock<gemm::Parallelism> = std::sync::OnceLock::new();
+    *P.get_or_init(|| match candle_core::utils::get_num_threads() {
+        0 | 1 => gemm::Parallelism::None,
+        n => gemm::Parallelism::Rayon(n),
+    })
+}
+
 struct MatMulUninit;
 
 // `a_*` / `b_*` name the two operands' mirrored layout fields on purpose.
@@ -93,12 +110,7 @@ impl CustomOp2 for MatMulUninit {
         let b_skip = if bb == 1 { 0 } else { b_skip };
         let total = ba * m * n;
         let mut out: Vec<f32> = Vec::with_capacity(total);
-        let num_threads = candle_core::utils::get_num_threads();
-        let parallelism = if num_threads > 1 {
-            gemm::Parallelism::Rayon(num_threads)
-        } else {
-            gemm::Parallelism::None
-        };
+        let parallelism = parallelism();
         for step in 0..ba {
             // SAFETY: `batch_view` read the offsets and strides from the
             // layouts candle validated against these storages, so every
@@ -200,12 +212,7 @@ impl candle_core::InplaceOp3 for MatMulAccInto {
         if k != k2 || d1 - d0 != m * n {
             candle_core::bail!("ffai-argus-matmul-acc-into: {m}x{k} @ {k2}x{n} into {}", d1 - d0);
         }
-        let num_threads = candle_core::utils::get_num_threads();
-        let parallelism = if num_threads > 1 {
-            gemm::Parallelism::Rayon(num_threads)
-        } else {
-            gemm::Parallelism::None
-        };
+        let parallelism = parallelism();
         // SAFETY: as in `MatMulUninit`: the offsets and strides come from the
         // layouts candle validated against these storages; the destination is
         // `m * n` contiguous initialised floats (checked above), read and
@@ -265,6 +272,118 @@ pub fn matmul(a: &Tensor, b: &Tensor) -> Result<Tensor> {
     a.apply_op2_no_bwd(b, &MatMulUninit)
 }
 
+/// The weight of a linear layer, kept in the order this machine multiplies by it.
+pub(crate) enum Weight {
+    /// For the kernel in [`crate::kern`]: x86-64 with AVX2 and FMA.
+    Panels(Panels),
+    /// The checkpoint's `(outs, ins)`, for gemm: every other machine, and the
+    /// oracle arm.
+    Dense(Tensor),
+}
+
+impl Weight {
+    /// From an `(outs, ins)` tensor. The copy into panels happens here, once.
+    pub(crate) fn new(w: &Tensor) -> Result<Self> {
+        let (outs, ins) = w.dims2()?;
+        let w = w.contiguous()?;
+        if off() || !crate::kern::have_fma() || w.dtype() != candle_core::DType::F32 {
+            return Ok(Self::Dense(w));
+        }
+        Ok(Self::Panels(with_floats(&w, |w| Panels::new(w, outs, ins))?))
+    }
+
+    /// Outputs of the layer.
+    pub(crate) fn outs(&self) -> usize {
+        match self {
+            Self::Panels(p) => p.outs(),
+            Self::Dense(w) => w.dims()[0],
+        }
+    }
+
+    /// `x @ w^T`: `(.., ins)` to `(.., outs)`.
+    ///
+    /// The two arms add the same products in different orders, so they are
+    /// float-close to each other and not bit-identical.
+    pub(crate) fn mul(&self, x: &Tensor) -> Result<Tensor> {
+        self.mul_some(x, 0, self.outs())
+    }
+
+    /// Outputs `[from, from + n)` of [`Weight::mul`] alone.
+    pub(crate) fn mul_some(&self, x: &Tensor, from: usize, n: usize) -> Result<Tensor> {
+        let mut shape = x.dims().to_vec();
+        let Some(last) = shape.last_mut() else {
+            candle_core::bail!("a linear layer takes no scalar")
+        };
+        let ins = std::mem::replace(last, n);
+        match self {
+            Self::Panels(p) => {
+                if ins != p.ins() {
+                    candle_core::bail!("{ins} inputs for a weight of {}", p.ins());
+                }
+                Tensor::from_vec(with_floats(&x.contiguous()?, |x| p.mul_some(x, from, n))?, shape, x.device())
+            }
+            Self::Dense(w) => matmul(&x.reshape(((), ins))?, &w.narrow(0, from, n)?.t()?)?.reshape(shape),
+        }
+    }
+
+    /// `dst += x @ w^T` for rows that lie together in `dst`.
+    pub(crate) fn mul_add(&self, dst: &Tensor, x: &Tensor) -> Result<()> {
+        match self {
+            Self::Panels(p) => dst.inplace_op2(x, &AddProduct(p)),
+            Self::Dense(w) => matmul_acc_into(dst, x, &w.t()?),
+        }
+    }
+
+    /// The panels, where the tower's own kernel does the products.
+    pub(crate) const fn panels(&self) -> Option<&Panels> {
+        match self {
+            Self::Panels(p) => Some(p),
+            Self::Dense(_) => None,
+        }
+    }
+
+    /// The checkpoint's own tensor, where gemm does the products.
+    pub(crate) const fn dense(&self) -> Option<&Tensor> {
+        match self {
+            Self::Panels(_) => None,
+            Self::Dense(w) => Some(w),
+        }
+    }
+}
+
+/// [`Weight::mul_add`] on panels.
+struct AddProduct<'a>(&'a Panels);
+
+impl candle_core::InplaceOp2 for AddProduct<'_> {
+    fn name(&self) -> &'static str {
+        "ffai-argus-add-product"
+    }
+
+    fn cpu_fwd(&self, dst: &mut CpuStorage, dl: &Layout, x: &CpuStorage, xl: &Layout) -> Result<()> {
+        let (CpuStorage::F32(dst), CpuStorage::F32(x)) = (dst, x) else {
+            candle_core::bail!("ffai-argus-add-product expects f32")
+        };
+        let (Some((d0, d1)), Some((x0, x1))) = (dl.contiguous_offsets(), xl.contiguous_offsets()) else {
+            candle_core::bail!("ffai-argus-add-product expects contiguous operands")
+        };
+        if xl.dims().last() != Some(&self.0.ins()) || (d1 - d0) * self.0.ins() != (x1 - x0) * self.0.outs() {
+            let (o, i) = (self.0.outs(), self.0.ins());
+            candle_core::bail!("ffai-argus-add-product: {:?} by {o}x{i} into {:?}", xl.dims(), dl.dims());
+        }
+        self.0.mul_add(&x[x0..x1], &mut dst[d0..d1]);
+        Ok(())
+    }
+}
+
+/// The floats of a contiguous CPU tensor.
+pub(crate) fn with_floats<R>(x: &Tensor, f: impl FnOnce(&[f32]) -> R) -> Result<R> {
+    let (storage, layout) = x.storage_and_layout();
+    let (Storage::Cpu(CpuStorage::F32(v)), Some((from, to))) = (&*storage, layout.contiguous_offsets()) else {
+        candle_core::bail!("expected a contiguous f32 tensor on the CPU, got {:?}", x.shape())
+    };
+    Ok(f(&v[from..to]))
+}
+
 /// `FFAI_ARGUS_MATMUL_CANDLE=1` routes every product back through candle's
 /// zero-filling `matmul` — the oracle arm, read once.
 fn off() -> bool {
@@ -277,5 +396,49 @@ fn off() -> bool {
             v
         }
         v => v == 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_weight_in_panels_matches_the_dense_one() {
+        let d = candle_core::Device::Cpu;
+        // Outputs past a panel, and an activation that is not contiguous.
+        let w = Tensor::rand(-1f32, 1.0, (70, 48), &d).expect("w");
+        let x = Tensor::rand(-1f32, 1.0, (2, 48, 9), &d).expect("x").transpose(1, 2).expect("t");
+        let weight = Weight::new(&w).expect("weight");
+        let got = weight.mul(&x).expect("mul");
+        assert_eq!((weight.outs(), got.dims()), (70, &[2, 9, 70][..]));
+        let x = x.contiguous().expect("c");
+        let dense = Weight::Dense(w);
+        let want = dense.mul(&x).expect("dense");
+        let far = |a: &Tensor, b: &Tensor| {
+            (a - b).and_then(|d| d.abs()?.max_all()?.to_scalar::<f32>()).expect("diff")
+        };
+        assert!(far(&got, &want) < 1e-5, "{}", far(&got, &want));
+        // Added to the second half of a buffer, as a residual lies.
+        let x = x.reshape((18, 48)).expect("rows");
+        let sums = [&weight, &dense].map(|w| {
+            let both = Tensor::ones((2, 18, 70), candle_core::DType::F32, &d).expect("ones");
+            w.mul_add(&both.narrow(0, 1, 1).and_then(|r| r.squeeze(0)).expect("half"), &x).expect("add");
+            both
+        });
+        assert!(far(&sums[0], &sums[1]) < 1e-5, "{}", far(&sums[0], &sums[1]));
+        assert!(far(&sums[0].narrow(0, 1, 1).expect("half"), &(want.reshape((1, 18, 70)).expect("w") + 1.0).expect("+")) < 1e-5);
+        assert!(weight.mul(&Tensor::zeros((3, 47), candle_core::DType::F32, &d).expect("z")).is_err());
+    }
+
+    #[test]
+    fn the_remembered_parallelism_is_candles_rule() {
+        let n = candle_core::utils::get_num_threads();
+        for _ in 0..2 {
+            match parallelism() {
+                gemm::Parallelism::None => assert!(n <= 1, "{n} threads, but gemm runs on one"),
+                gemm::Parallelism::Rayon(m) => assert_eq!(m, n),
+            }
+        }
     }
 }

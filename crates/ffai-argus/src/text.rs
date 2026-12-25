@@ -41,13 +41,14 @@
 //!
 //! # What is NOT changed
 //!
-//! Every matmul still goes through candle — they are at parity and §19 already
-//! refuted touching them. `RoPE` is candle's. This is the same graph with the
-//! memory-bound steps rewritten, which is exactly what `siglip.rs` says about
-//! itself.
+//! The graph. The memory-bound steps are rewritten, and the linear layers run on
+//! a kernel of their own where the machine has one ([`crate::mm`]), which is
+//! exactly what `siglip.rs` says about itself.
 
 use candle_core::{DType, Device, IndexOp, Result as CandleResult, Tensor};
 use candle_nn::VarBuilder;
+
+use crate::mm::Weight;
 use crate::par::prelude::*;
 
 /// Geometry, read from the checkpoint rather than assumed.
@@ -74,10 +75,13 @@ struct Block {
     /// is a power of two, so scaling q then summing is bit-for-bit the sum
     /// then scaled. (`svtr` refuses the same fold because its scale is not.)
     ///
-    /// # Kept as three weights, not fused — REFUTED, measured
+    /// # One weight, split by offset
     ///
-    /// Concatenating q/k/v into one `(960, 576)` weight is what `siglip.rs`
-    /// does for the vision tower, and it loses here:
+    /// q (pre-scaled), k and v stacked into one `((heads + 2*kv_heads) * hd,
+    /// hidden)` weight. Their consumers ([`RopeHeads`], [`HeadsIntoCache`])
+    /// read each part at its offset within the fused row, so nothing is copied
+    /// to separate them. Splitting the fused result into tensors instead, as
+    /// `siglip.rs` does for the vision tower, was measured first and lost:
     ///
     /// | seq | three matmuls | fused | |
     /// |---:|---:|---:|---|
@@ -91,23 +95,13 @@ struct Block {
     /// last axis, which yields STRIDED views, and the reshape that follows
     /// then copies them — reintroducing exactly the copies the fusion was
     /// supposed to remove, plus a strided read.
-    /// q (pre-scaled), k and v stacked into one `((heads + 2*kv_heads) * hd,
-    /// hidden)` weight. Their consumers ([`RopeHeads`], [`HeadsIntoCache`])
-    /// read each part at its offset within the fused row, so — unlike the
-    /// refuted fusion above, which split with `narrow` + `reshape` — nothing is
-    /// copied to separate them.
-    qkv: Tensor,
-    o: Tensor,
+    qkv: Weight,
+    o: Weight,
     /// `gate_proj` and `up_proj` stacked into one `(2*inter, hidden)` weight:
-    /// one GEMM, one pass over the normalised activation, half the calls.
-    ///
-    /// This is NOT the refuted q/k/v fusion again. That lost because candle's
-    /// `reshape` copied the strided views a fused output must be split into;
-    /// here the consumers are our own — the SwiGLU op works on
-    /// each row's two halves, and the down projection reads the gate half at
-    /// its row stride through `mm::matmul` — so nothing is copied.
-    gate_up: Tensor,
-    down: Tensor,
+    /// one product, one pass over the normalised activation. [`SwiGluOut`] reads
+    /// each row's two halves where they lie.
+    gate_up: Weight,
+    down: Weight,
 }
 
 /// Write `seq` new positions into a preallocated KV cache, in place.
@@ -144,6 +138,12 @@ struct Block {
 ///
 /// `pos + seq <= cap` is checked here before anything is written, and the
 /// destination rows for distinct heads are disjoint by construction.
+///
+/// # The source may be a narrowed cache
+///
+/// Growing the cache copies the live prefix of the old buffer, `cap` rows a
+/// head of which only `kv_len` are taken. Each head is one unbroken run, but
+/// the heads do not touch, so the source is read by its own stride.
 struct KvAppend {
     /// First position to write.
     pos: usize,
@@ -167,25 +167,31 @@ impl candle_core::InplaceOp2 for KvAppend {
         let candle_core::CpuStorage::F32(src) = src else {
             candle_core::bail!("ffai-kv-append expects f32")
         };
-        let (Some((dof, _)), Some((sof, sen))) = (dl.contiguous_offsets(), sl.contiguous_offsets())
-        else {
-            candle_core::bail!("ffai-kv-append expects contiguous buffers")
+        let Some((dof, _)) = dl.contiguous_offsets() else {
+            candle_core::bail!("ffai-kv-append expects a contiguous cache")
         };
-        let (_b, heads, cap, hd) = dl.shape().dims4()?;
-        let (_sb, sheads, seq, shd) = sl.shape().dims4()?;
-        if sheads != heads || shd != hd {
-            candle_core::bail!("ffai-kv-append: src {sheads}x{shd} vs dst {heads}x{hd}");
+        let (b, heads, cap, hd) = dl.shape().dims4()?;
+        let (sb, sheads, seq, shd) = sl.shape().dims4()?;
+        if sb != b || sheads != heads || shd != hd {
+            candle_core::bail!("ffai-kv-append: src {sb}x{sheads}x{shd} vs dst {b}x{heads}x{hd}");
         }
         if self.pos + seq > cap {
             candle_core::bail!("ffai-kv-append: pos {} + seq {seq} exceeds cap {cap}", self.pos);
         }
-        let src = &src[sof..sen];
-        for h in 0..heads {
-            let d0 = dof + h * cap * hd + self.pos * hd;
-            let s0 = h * seq * hd;
-            dst[d0..d0 + seq * hd].copy_from_slice(&src[s0..s0 + seq * hd]);
+        let &[item, head, row, 1] = sl.stride() else {
+            candle_core::bail!("ffai-kv-append expects each row of the source in one piece")
+        };
+        if row != hd {
+            candle_core::bail!("ffai-kv-append expects each head of the source in one piece");
         }
-        crate::cost::copy((heads * seq * hd) as u64);
+        for bb in 0..b {
+            for h in 0..heads {
+                let d0 = dof + ((bb * heads + h) * cap + self.pos) * hd;
+                let s0 = sl.start_offset() + bb * item + h * head;
+                dst[d0..d0 + seq * hd].copy_from_slice(&src[s0..s0 + seq * hd]);
+            }
+        }
+        crate::cost::copy((b * heads * seq * hd) as u64);
         Ok(())
     }
 }
@@ -252,14 +258,11 @@ impl candle_core::CustomOp2 for RmsNorm {
             #[allow(unsafe_code)]
             let dst: &mut [f32] =
                 unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<f32>(), n) };
-            let avx2 = crate::siglip::avx2_only();
-            // Consumed only by the x86_64 arm below.
-            #[cfg(not(target_arch = "x86_64"))]
-            let _ = avx2;
+            let fma = crate::kern::have_fma();
             if n < SERIAL_BELOW {
-                dst.chunks_mut(h).zip(x.chunks(h)).for_each(|(o, i)| rms_row_dispatch(avx2, o, i, w, eps));
+                dst.chunks_mut(h).zip(x.chunks(h)).for_each(|(o, i)| rms_row_dispatch(fma, o, i, w, eps));
             } else {
-                dst.par_chunks_mut(h).zip(x.par_chunks(h)).for_each(|(o, i)| rms_row_dispatch(avx2, o, i, w, eps));
+                dst.par_chunks_mut(h).zip(x.par_chunks(h)).for_each(|(o, i)| rms_row_dispatch(fma, o, i, w, eps));
             }
             crate::cost::elementwise(n as u64, 2, 1);
         }
@@ -282,7 +285,7 @@ impl candle_core::CustomOp2 for RmsNorm {
 /// accumulates in a single `f32` too — `candle-nn/src/ops.rs:480`; the f64
 /// here is only the final scale, as before.) Float-close, token-gated.
 #[inline(always)]
-fn rms_row(o: &mut [f32], i: &[f32], w: &[f32], eps: f64) {
+pub(crate) fn rms_row(o: &mut [f32], i: &[f32], w: &[f32], eps: f64) {
     const L: usize = 8;
     let mut acc = [0f32; L];
     let mut it = i.chunks_exact(L);
@@ -301,31 +304,37 @@ fn rms_row(o: &mut [f32], i: &[f32], w: &[f32], eps: f64) {
     }
 }
 
-/// [`rms_row`] compiled for AVX2 (no `fma`): byte-identical, eight lanes.
-///
-/// # Safety
-/// The caller must have verified AVX2.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[allow(unsafe_code)]
-unsafe fn rms_row_avx2(o: &mut [f32], i: &[f32], w: &[f32], eps: f64) {
-    rms_row(o, i, w, eps);
-}
-
-/// [`rms_row`] through its AVX2 twin when `avx2` (from `avx2_only`) says so.
+/// [`rms_row`], or its AVX2 and FMA twin where `fma` (from
+/// [`crate::kern::have_fma`]) says so.
 #[inline(always)]
-fn rms_row_dispatch(avx2: bool, o: &mut [f32], i: &[f32], w: &[f32], eps: f64) {
+fn rms_row_dispatch(fma: bool, o: &mut [f32], i: &[f32], w: &[f32], eps: f64) {
     #[cfg(target_arch = "x86_64")]
-    if avx2 {
-        // SAFETY: `avx2` came from `crate::siglip::avx2_only()`.
+    if fma {
+        // SAFETY: probed by the caller; the kernel checks the lengths.
         #[allow(unsafe_code)]
         unsafe {
-            rms_row_avx2(o, i, w, eps);
+            crate::rows::rms(o, i, w, eps);
         }
         return;
     }
-    let _ = avx2;
+    let _ = fma;
     rms_row(o, i, w, eps);
+}
+
+/// [`add_rms_row`], or its twin, as [`rms_row_dispatch`].
+#[inline(always)]
+fn add_rms_dispatch(fma: bool, s: &mut [f32], o: &mut [f32], x: &[f32], y: &[f32], w: &[f32], eps: f64) {
+    #[cfg(target_arch = "x86_64")]
+    if fma {
+        // SAFETY: probed by the caller; the kernel checks the lengths.
+        #[allow(unsafe_code)]
+        unsafe {
+            crate::rows::add_rms(s, o, x, y, w, eps);
+        }
+        return;
+    }
+    let _ = fma;
+    add_rms_row(s, o, x, y, w, eps);
 }
 
 fn rms_norm(xs: &Tensor, w: &Tensor, eps: f64) -> CandleResult<Tensor> {
@@ -591,7 +600,7 @@ impl candle_core::InplaceOp1 for CausalExpInplace {
 /// follows read the whole of it straight back. Here each row of the sum is
 /// formed and normalised while it is still in L1. Output is one `2 n` buffer
 /// shaped `(2, ..shape)`: index 0 the sum, index 1 its normalised rows.
-/// Byte-identical: the sum is the in-place add's `y + x`, the norm is [`rms_row`].
+/// The sum is the in-place add's `y + x` to the bit, the norm is [`rms_row`]'s.
 struct AddRmsOp {
     w: std::sync::Arc<[f32]>,
     eps: f64,
@@ -623,10 +632,7 @@ impl candle_core::CustomOp2 for AddRmsOp {
         }
         let n = a.len();
         let (w, eps) = (&self.w[..], self.eps);
-        let avx2 = crate::siglip::avx2_only();
-        // Consumed only by the x86_64 arm below.
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = avx2;
+        let fma = crate::kern::have_fma();
         let mut out: Vec<f32> = Vec::with_capacity(2 * n);
         {
             let spare = out.spare_capacity_mut();
@@ -637,18 +643,7 @@ impl candle_core::CustomOp2 for AddRmsOp {
             let dst: &mut [f32] =
                 unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<f32>(), 2 * n) };
             let (sum, normed) = dst.split_at_mut(n);
-            let row = |(((s, o), x), y): crate::siglip::RowPair<'_>| {
-                #[cfg(target_arch = "x86_64")]
-                if avx2 {
-                    // SAFETY: `avx2` came from `crate::siglip::avx2_only()`.
-                    #[allow(unsafe_code)]
-                    unsafe {
-                        add_rms_row_avx2(s, o, x, y, w, eps);
-                    }
-                    return;
-                }
-                add_rms_row(s, o, x, y, w, eps);
-            };
+            let row = |(((s, o), x), y): crate::siglip::RowPair<'_>| add_rms_dispatch(fma, s, o, x, y, w, eps);
             if n < SERIAL_BELOW {
                 sum.chunks_mut(h).zip(normed.chunks_mut(h)).zip(a.chunks(h)).zip(b.chunks(h)).for_each(row);
             } else {
@@ -701,16 +696,46 @@ struct RopeHeads {
 }
 
 /// Rotate one `hd`-float row at absolute position `p` from `src` into `o`.
-#[inline(always)]
-fn rope_row(o: &mut [f32], src: &[f32], cos: &[f32], sin: &[f32], p: usize, hd: usize) {
+#[inline]
+pub(crate) fn rope_row(o: &mut [f32], src: &[f32], cos: &[f32], sin: &[f32], p: usize, hd: usize) {
     let half = hd / 2;
-    let (cs, sn) = (&cos[p * half..(p + 1) * half], &sin[p * half..(p + 1) * half]);
+    let (cs, sn) = (&cos[p * half..][..half], &sin[p * half..][..half]);
+    #[cfg(target_arch = "x86_64")]
+    if crate::siglip::avx2_only() {
+        // SAFETY: AVX2 was just probed.
+        #[allow(unsafe_code)]
+        unsafe {
+            turn_row_avx2(o, src, cs, sn);
+        }
+        return;
+    }
+    turn_row(o, src, cs, sn);
+}
+
+/// The rotation. All six runs are cut to one length before the loop: two of them
+/// used to get theirs from a product and two from what a split left over, so
+/// every element was bounds-checked, and a loop with checks in it stays scalar.
+#[inline(always)]
+fn turn_row(o: &mut [f32], src: &[f32], cs: &[f32], sn: &[f32]) {
+    let half = cs.len();
     let (x1, x2) = src.split_at(half);
     let (o1, o2) = o.split_at_mut(half);
+    let (sn, x2, o2) = (&sn[..half], &x2[..half], &mut o2[..half]);
     for i in 0..half {
         o1[i] = x1[i] * cs[i] - x2[i] * sn[i];
         o2[i] = x1[i] * sn[i] + x2[i] * cs[i];
     }
+}
+
+/// [`turn_row`] compiled for AVX2 (no `fma`): byte-identical, eight lanes.
+///
+/// # Safety
+/// The caller must have verified AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+unsafe fn turn_row_avx2(o: &mut [f32], src: &[f32], cs: &[f32], sn: &[f32]) {
+    turn_row(o, src, cs, sn);
 }
 
 impl candle_core::CustomOp1 for RopeHeads {
@@ -1012,25 +1037,11 @@ impl candle_core::CustomOp3 for DecodeAttn {
 
 /// One row of [`AddRmsOp`]: `s = x + y`, then `o = rms_norm(s)`.
 #[inline(always)]
-fn add_rms_row(s: &mut [f32], o: &mut [f32], x: &[f32], y: &[f32], w: &[f32], eps: f64) {
+pub(crate) fn add_rms_row(s: &mut [f32], o: &mut [f32], x: &[f32], y: &[f32], w: &[f32], eps: f64) {
     for ((s, &x), &y) in s.iter_mut().zip(x).zip(y) {
         *s = x + y;
     }
     rms_row(o, s, w, eps);
-}
-
-/// [`add_rms_row`] compiled for AVX2 (no `fma`): byte-identical. Counted
-/// (vein 8, brick 8c): with only the norm half behind the twin, the fused op
-/// cost 0.35 M per call MORE than the in-place add + `rms_norm`; the add has to be
-/// inside the twin too.
-///
-/// # Safety
-/// The caller must have verified AVX2.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[allow(unsafe_code)]
-unsafe fn add_rms_row_avx2(s: &mut [f32], o: &mut [f32], x: &[f32], y: &[f32], w: &[f32], eps: f64) {
-    add_rms_row(s, o, x, y, w, eps);
 }
 
 /// `silu(gate) * up`, fused into one pass.
@@ -1274,7 +1285,7 @@ impl candle_core::InplaceOp2 for SwiGluInplace {
 
 /// `(.., 2*inter)` rows of `[gate | up]` -> a DENSE `(b*seq, inter)` product.
 ///
-/// The fused gate|up GEMM halves the calls and the passes over the normalised
+/// The fused gate|up product halves the calls and the passes over the normalised
 /// activation; writing the product out of place keeps the down projection's
 /// left operand contiguous. Writing it in place on the gate half (12a) handed
 /// gemm a row-strided operand, which it packs through a slower generic path:
@@ -1310,14 +1321,14 @@ impl candle_core::CustomOp1 for SwiGluOut {
         {
             let spare = out.spare_capacity_mut();
             // SAFETY: exactly `n` contiguous `MaybeUninit<f32>`; each of the
-            // `rows` chunks of `inter` is fully written by `silu_mul_into`
+            // `rows` chunks of `inter` is fully written by `silu_mul`
             // before `set_len`.
             #[allow(unsafe_code)]
             let dst: &mut [f32] =
                 unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<f32>(), n) };
             let row = |(o, r): (&mut [f32], &[f32])| {
                 let (g, u) = r.split_at(inter);
-                ffai_core::fastmath::silu_mul_into(o, g, u);
+                crate::rows::silu_mul(o, g, u);
             };
             // Serial when already on a pool thread: a nested rayon region inside a
         // tile worker costs more than the work.
@@ -1338,12 +1349,27 @@ impl candle_core::CustomOp1 for SwiGluOut {
     }
 }
 
+/// The rows one decode step writes, layer after layer.
+#[derive(Default)]
+struct Step {
+    /// The residual stream, and the sum that becomes the next one.
+    x: Vec<f32>,
+    sum: Vec<f32>,
+    normed: Vec<f32>,
+    /// q, k and v, and then gate and up.
+    wide: Vec<f32>,
+    attended: Vec<f32>,
+    out: Vec<f32>,
+    gated: Vec<f32>,
+    attention: crate::attn::Scratch,
+}
+
 /// The text tower: embeddings, blocks, final norm, `lm_head`.
 pub struct TextTower {
     embed: Tensor,
     blocks: Vec<Block>,
     norm: Tensor,
-    lm_head: Tensor,
+    lm_head: Weight,
     /// Host copies of the `RoPE` cos / sin tables, `(max_pos, head_dim / 2)` row-major, for
     /// the fused transpose+`RoPE` ops ([`RopeHeads`]).
     cos_host: std::sync::Arc<[f32]>,
@@ -1354,10 +1380,19 @@ pub struct TextTower {
     /// each is live. Appending writes in place — see [`KvAppend`] for the
     /// quadratic `Tensor::cat` this replaced.
     kv: Vec<Option<(Tensor, Tensor)>>,
+    /// The caches of [`crate::attn`], one a layer, where this machine and this
+    /// checkpoint's head width can use them; `kv` stays empty then.
+    own_kv: Vec<crate::attn::Kv>,
+    own_attention: bool,
+    /// The buffers of [`TextTower::step`].
+    scratch: Step,
     /// Positions currently live in every cache buffer.
     kv_len: usize,
     /// Allocated capacity along the position axis.
     kv_cap: usize,
+    /// Sequences at once in the caches: one runs on `own_kv` where it can, more
+    /// always on `kv`.
+    kv_batch: usize,
 }
 
 impl TextTower {
@@ -1366,6 +1401,16 @@ impl TextTower {
     /// # Errors
     /// Propagates candle's load errors; a missing tensor names itself.
     pub fn load(vb: &VarBuilder, cfg: Cfg, device: &Device) -> CandleResult<Self> {
+        Self::load_with(vb, cfg, device, Weight::new)
+    }
+
+    /// [`TextTower::load`], the linear layers' weights kept as `pack` says.
+    fn load_with(
+        vb: &VarBuilder,
+        cfg: Cfg,
+        device: &Device,
+        pack: fn(&Tensor) -> CandleResult<Weight>,
+    ) -> CandleResult<Self> {
         let scale = 1.0 / (cfg.head_dim as f64).sqrt();
         let m = vb.pp("model").pp("text_model");
         let mut blocks = Vec::with_capacity(cfg.layers);
@@ -1381,41 +1426,56 @@ impl TextTower {
                 ln1: l.pp("input_layernorm").get(cfg.hidden, "weight")?,
                 ln2_host: ln2_host.into(),
                 // THE FOLD. Exact: `1/sqrt(64) = 0.125`, a power of two.
-                qkv: Tensor::cat(
+                qkv: pack(&Tensor::cat(
                     &[
                         &(a.pp("q_proj").get((qh, cfg.hidden), "weight")? * scale)?,
                         &a.pp("k_proj").get((kh, cfg.hidden), "weight")?,
                         &a.pp("v_proj").get((kh, cfg.hidden), "weight")?,
                     ],
                     0,
-                )?
-                .contiguous()?,
-                o: a.pp("o_proj").get((cfg.hidden, qh), "weight")?,
-                gate_up: Tensor::cat(
+                )?)?,
+                o: pack(&a.pp("o_proj").get((cfg.hidden, qh), "weight")?)?,
+                gate_up: pack(&Tensor::cat(
                     &[
                         &f.pp("gate_proj").get((cfg.inter, cfg.hidden), "weight")?,
                         &f.pp("up_proj").get((cfg.inter, cfg.hidden), "weight")?,
                     ],
                     0,
-                )?
-                .contiguous()?,
-                down: f.pp("down_proj").get((cfg.hidden, cfg.inter), "weight")?,
+                )?)?,
+                down: pack(&f.pp("down_proj").get((cfg.hidden, cfg.inter), "weight")?)?,
             });
+        }
+        // The vocabulary is the table's own height: a checkpoint with another
+        // one is another checkpoint, not a broken one.
+        let embed = m.pp("embed_tokens").get_unchecked("weight")?;
+        let (vocab, width) = embed.dims2()?;
+        if width != cfg.hidden {
+            candle_core::bail!("embedding table is {vocab}x{width}, config says {} wide", cfg.hidden);
         }
         let (cos, sin) = rope_tables(&cfg, device)?;
         let cos_host: Vec<f32> = cos.flatten_all()?.to_vec1()?;
         let sin_host: Vec<f32> = sin.flatten_all()?.to_vec1()?;
+        // The measurement arms are arms of the path on tensors.
+        let own_attention = blocks.first().is_some_and(|b| b.qkv.dense().is_none())
+            && crate::attn::takes(cfg.head_dim)
+            && crate::attn::shares(cfg.heads, cfg.kv_heads)
+            && decode_attn_arm() == DecodeArm::Gemm
+            && text_late_norm();
         Ok(Self {
+            own_attention,
+            own_kv: Vec::new(),
+            scratch: Step::default(),
             cos_host: cos_host.into(),
             sin_host: sin_host.into(),
-            embed: m.pp("embed_tokens").get((49280, cfg.hidden), "weight")?,
+            embed,
             blocks,
             norm: m.pp("norm").get(cfg.hidden, "weight")?,
-            lm_head: vb.pp("lm_head").get((49280, cfg.hidden), "weight")?,
+            lm_head: pack(&vb.pp("lm_head").get((vocab, cfg.hidden), "weight")?)?,
             cfg,
             kv: (0..cfg.layers).map(|_| None).collect(),
             kv_len: 0,
             kv_cap: 0,
+            kv_batch: 0,
         })
     }
 
@@ -1424,6 +1484,7 @@ impl TextTower {
         for slot in &mut self.kv {
             *slot = None;
         }
+        self.own_kv.clear();
         self.kv_len = 0;
         self.kv_cap = 0;
     }
@@ -1431,10 +1492,31 @@ impl TextTower {
     /// Logits for the LAST position.
     ///
     /// # Errors
-    /// Propagates candle's tensor errors.
+    /// Embeddings of another width than the tower's, or a block that goes on from
+    /// another number of sequences than its own; propagates candle's tensor errors.
     pub fn forward(&mut self, embeds: &Tensor, index_pos: usize) -> CandleResult<Tensor> {
-        let (b, seq, _) = embeds.dims3()?;
+        let (b, seq, width) = embeds.dims3()?;
         let c = self.cfg;
+        // Here for all paths: the kernels of [`TextTower::step`] take rows of the
+        // tower's width for granted, and panic on any other.
+        if width != c.hidden {
+            candle_core::bail!("embeddings {width} wide for a tower of {}", c.hidden);
+        }
+        // The caches belong to so many sequences: another number has no history in
+        // them, and can only begin.
+        if b != self.kv_batch {
+            if index_pos > 0 && self.kv_len > 0 {
+                candle_core::bail!("{b} sequences at {index_pos} on the cache of {}", self.kv_batch);
+            }
+            self.reset();
+            self.kv_batch = b;
+        }
+        // A profiled run keeps to the path that times its operations.
+        if (b, seq) == (1, 1) && self.own_attention && !prof::on() {
+            let logits = crate::mm::with_floats(&embeds.contiguous()?, |x| self.step(x, index_pos))??;
+            let vocab = logits.len();
+            return Tensor::from_vec(logits, (1, vocab), embeds.device());
+        }
         let mut x = embeds.clone();
         for i in 0..c.layers {
             x = self.block(i, &x, index_pos, b, seq)?;
@@ -1448,11 +1530,16 @@ impl TextTower {
         // normalising just the surviving row is the identical arithmetic with
         // 1141 rows of it deleted: 7.9 MB of traffic per forward, on every one
         // of the 33 forwards a caption runs.
-        let x = x.i((.., seq - 1, ..))?.unsqueeze(1)?.contiguous()?;
+        let x = x.i((.., x.dim(1)? - 1, ..))?.unsqueeze(1)?.contiguous()?;
         let x = rms_norm(&x, &self.norm, c.eps)?.squeeze(1)?;
-        let logits = crate::mm::matmul(&x, &self.lm_head.t()?)?;
-        crate::cost::matmul(1, 1, c.hidden as u64, 49280);
+        let logits = self.lm_head.mul(&x)?;
+        crate::cost::matmul(1, 1, c.hidden as u64, self.lm_head.outs() as u64);
         Ok(logits)
+    }
+
+    /// The `(vocab, hidden)` token embedding table.
+    pub(crate) const fn embedding_table(&self) -> &Tensor {
+        &self.embed
     }
 
     /// Embed token ids through the tower's own table.
@@ -1467,42 +1554,155 @@ impl TextTower {
         ))
     }
 
-    fn block(
-        &mut self,
-        i: usize,
-        xs: &Tensor,
-        index_pos: usize,
-        b: usize,
-        seq: usize,
-    ) -> CandleResult<Tensor> {
+    /// Every layer's cache made, or grown, to hold `len` positions.
+    fn own_room(&mut self, len: usize) {
         let c = self.cfg;
+        if self.own_kv.first().is_none_or(|kv| kv.cap() < len) {
+            // Headroom as in `attend_tensors`.
+            let want = len + 256;
+            self.own_kv = if self.own_kv.is_empty() {
+                (0..c.layers).map(|_| crate::attn::Kv::new(c.kv_heads, c.head_dim, want)).collect()
+            } else {
+                self.own_kv.iter().map(|kv| kv.grown(self.kv_len, want)).collect()
+            };
+        }
+    }
+
+    /// Do the `RoPE` tables reach `len` positions?
+    fn in_tables(&self, len: usize) -> CandleResult<()> {
+        if len * (self.cfg.head_dim / 2) > self.cos_host.len() {
+            candle_core::bail!("{len} positions are past the {} the tables hold", self.cfg.max_pos);
+        }
+        Ok(())
+    }
+
+    /// The whole tower for one position `x`, as [`TextTower::block`] does it and
+    /// to the same bits, on slices: every buffer is kept from step to step, so
+    /// nothing is allocated between the products but the logits.
+    fn step(&mut self, x: &[f32], pos: usize) -> CandleResult<Vec<f32>> {
+        let c = self.cfg;
+        self.in_tables(pos + 1)?;
+        self.own_room(pos + 1);
+        let mut s = std::mem::take(&mut self.scratch);
+        let (qw, kw) = (c.heads * c.head_dim, 2 * c.kv_heads * c.head_dim);
+        s.sum.resize(c.hidden, 0.0);
+        s.normed.resize(c.hidden, 0.0);
+        s.out.resize(c.hidden, 0.0);
+        s.wide.resize((qw + kw).max(2 * c.inter), 0.0);
+        s.attended.resize(qw, 0.0);
+        s.gated.resize(c.inter, 0.0);
+        s.x.clear();
+        s.x.extend_from_slice(x);
+        let turns = crate::attn::Turns { cos: &self.cos_host, sin: &self.sin_host };
+        let fma = crate::kern::have_fma();
+        let hd = c.hidden as u64;
+        for (blk, kv) in self.blocks.iter().zip(&mut self.own_kv) {
+            let (Some(qkv), Some(o), Some(gate_up), Some(down)) =
+                (blk.qkv.panels(), blk.o.panels(), blk.gate_up.panels(), blk.down.panels())
+            else {
+                candle_core::bail!("a step on slices needs every weight in panels")
+            };
+            crate::mm::with_floats(&blk.ln1, |w| rms_row_dispatch(fma, &mut s.normed, &s.x, w, c.eps))?;
+            let row = &mut s.wide[..qw + kw];
+            qkv.mul_to(&s.normed, row);
+            kv.append(row, qw + kw, qw, pos, turns);
+            // SAFETY: `attend_one` stores nothing but floats.
+            #[allow(unsafe_code)]
+            let attended = unsafe { crate::kern::as_room(&mut s.attended) };
+            kv.attend_one(row, c.heads, pos, turns, &mut s.attention, attended);
+            o.mul_to(&s.attended, &mut s.out);
+            add_rms_dispatch(fma, &mut s.sum, &mut s.normed, &s.out, &s.x, &blk.ln2_host, c.eps);
+            let row = &mut s.wide[..2 * c.inter];
+            gate_up.mul_to(&s.normed, row);
+            let (gate, up) = row.split_at(c.inter);
+            crate::rows::silu_mul(&mut s.gated, gate, up);
+            down.mul_add(&s.gated, &mut s.sum);
+            std::mem::swap(&mut s.x, &mut s.sum);
+
+            crate::cost::matmul(1, 1, hd, (qw + kw) as u64);
+            crate::cost::matmul(c.heads as u64, 1, c.head_dim as u64, (pos + 1) as u64);
+            crate::cost::matmul(c.heads as u64, 1, (pos + 1) as u64, c.head_dim as u64);
+            crate::cost::matmul(1, 1, hd, hd);
+            crate::cost::matmul(2, 1, hd, c.inter as u64);
+            crate::cost::matmul(1, 1, c.inter as u64, hd);
+        }
+        self.kv_len = pos + 1;
+        crate::mm::with_floats(&self.norm, |w| rms_row_dispatch(fma, &mut s.normed, &s.x, w, c.eps))?;
+        let Some(lm_head) = self.lm_head.panels() else {
+            candle_core::bail!("a step on slices needs every weight in panels")
+        };
+        let logits = lm_head.mul(&s.normed);
+        crate::cost::matmul(1, 1, hd, lm_head.outs() as u64);
+        self.scratch = s;
+        Ok(logits)
+    }
+
+    /// q, k, v and attention for layer `i`, on the cache of [`crate::attn`]:
+    /// `(1, seq, hidden)` in, and the output of the last `rows` of them.
+    ///
+    /// Keys and values are always made for all of them: later tokens look back at
+    /// them.
+    fn attend_own(&mut self, i: usize, normed: &Tensor, pos: usize, rows: usize) -> CandleResult<Tensor> {
+        let c = self.cfg;
+        let (_, seq, _) = normed.dims3()?;
+        self.in_tables(pos + seq)?;
+        let t = prof::now();
+        let (qw, kw) = (c.heads * c.head_dim, 2 * c.kv_heads * c.head_dim);
+        let weight = &self.blocks[i].qkv;
+        // One product for all three, unless fewer queries than keys are wanted.
+        let (q, kv, at) = if rows == seq {
+            let qkv = weight.mul(normed)?;
+            (qkv.clone(), qkv, qw)
+        } else {
+            let last = normed.narrow(1, seq - rows, rows)?;
+            (weight.mul_some(&last, 0, qw)?, weight.mul_some(normed, qw, kw)?, 0)
+        };
+        prof::add("qkv proj", t);
+        let (sq, rq, hd) = (seq as u64, rows as u64, c.head_dim as u64);
+        crate::cost::matmul(1, rq, c.hidden as u64, qw as u64);
+        crate::cost::matmul(1, sq, c.hidden as u64, kw as u64);
+        let t = prof::now();
+        self.own_room(pos + seq);
+        let turns = crate::attn::Turns { cos: &self.cos_host, sin: &self.sin_host };
+        let (cache, q_wide, kv_wide) = (&mut self.own_kv[i], q.dim(2)?, kv.dim(2)?);
+        crate::mm::with_floats(&kv, |x| cache.append(x, kv_wide, at, pos, turns))?;
+        prof::add("kv cache", t);
+        let t = prof::now();
+        let y = crate::mm::with_floats(&q, |x| cache.attend(x, q_wide, c.heads, pos + seq - rows, turns))?;
+        prof::add("attention", t);
+        self.kv_len = pos + seq;
+        let keys = (pos + seq) as u64;
+        crate::cost::matmul(c.heads as u64, rq, hd, keys);
+        crate::cost::matmul(c.heads as u64, rq, keys, hd);
+        Tensor::from_vec(y, (1, rows, qw), q.device())
+    }
+
+    /// The same on candle tensors and gemm: machines without the kernels of
+    /// [`crate::kern`], head widths they do not take, batches, and the
+    /// measurement arms.
+    fn attend_tensors(&mut self, i: usize, normed: &Tensor, index_pos: usize) -> CandleResult<Tensor> {
+        let c = self.cfg;
+        let (b, seq, _) = normed.dims3()?;
         let (bu, sq, hd) = (b as u64, seq as u64, c.hidden as u64);
         let blk = &self.blocks[i];
-
-        // ---- attention ----------------------------------------------------
         let t = prof::now();
-        let normed = rms_norm(xs, &blk.ln1, c.eps)?;
-        prof::add("rms_norm", t);
-        // Three matmuls, deliberately — see [`Block::q`] for the measured
-        // refutation of fusing them.
-        let t = prof::now();
-        // Prefill: ONE GEMM for q, k and v, each consumer below reading its
-        // own columns of the fused output. Decode (one row): three m = 1
-        // products over row views of the same weight — the fused m = 1
-        // product measured +2.02 M over eight steps (12b), the fused prefill
-        // GEMM wins. Same views either way: no weight is duplicated.
+        // One product for q, k and v, each consumer below reading its own
+        // columns of the fused output. Only gemm at decode (one row) does
+        // better with three, over row views of the same weight: the fused
+        // m = 1 product measured +2.02 M there over eight steps (12b).
         let (qw, kw) = (c.heads * c.head_dim, c.kv_heads * c.head_dim);
-        let (q, k, v, kcol, vcol) = if seq > 1 {
-            let qkv = linear(&normed, &blk.qkv)?;
-            (qkv.clone(), qkv.clone(), qkv, qw, qw + kw)
-        } else {
-            (
-                linear(&normed, &blk.qkv.narrow(0, 0, qw)?)?,
-                linear(&normed, &blk.qkv.narrow(0, qw, kw)?)?,
-                linear(&normed, &blk.qkv.narrow(0, qw + kw, kw)?)?,
+        let (q, k, v, kcol, vcol) = match blk.qkv.dense() {
+            Some(w) if seq == 1 => (
+                linear(normed, &w.narrow(0, 0, qw)?)?,
+                linear(normed, &w.narrow(0, qw, kw)?)?,
+                linear(normed, &w.narrow(0, qw + kw, kw)?)?,
                 0,
                 0,
-            )
+            ),
+            _ => {
+                let qkv = blk.qkv.mul(normed)?;
+                (qkv.clone(), qkv.clone(), qkv, qw, qw + kw)
+            }
         };
         prof::add("qkv proj", t);
         crate::cost::matmul(1, bu * sq, hd, (c.heads * c.head_dim) as u64);
@@ -1545,7 +1745,9 @@ impl TextTower {
                 let want = index_pos + seq + 256;
                 let shape = (b, c.kv_heads, want, c.head_dim);
                 for slot in &mut self.kv {
-                    *slot = match slot.take() {
+                    // The old buffers stay in their slot until the new ones are
+                    // whole, so that an error leaves the cache as it was.
+                    *slot = match slot.as_ref() {
                         // Carry the live prefix across; `kv_len` positions, once.
                         Some((pk, pv)) => {
                             let (nk, nv) = (
@@ -1610,8 +1812,44 @@ impl TextTower {
             attend(&q, &k, &v, index_pos, &c)?
         };
         prof::add("attention", t);
+        Ok(y)
+    }
+
+    fn block(
+        &mut self,
+        i: usize,
+        xs: &Tensor,
+        index_pos: usize,
+        b: usize,
+        seq: usize,
+    ) -> CandleResult<Tensor> {
+        let c = self.cfg;
+        let (bu, hd) = (b as u64, c.hidden as u64);
+
+        // ---- attention ----------------------------------------------------
         let t = prof::now();
-        let y = linear(&y, &blk.o)?;
+        let normed = rms_norm(xs, &self.blocks[i].ln1, c.eps)?;
+        prof::add("rms_norm", t);
+        let own = self.own_attention && b == 1;
+        // What leaves the tower is the last row. The last layer still owes the
+        // cache every row's key and value, but no other row anything.
+        let rows = if own && i + 1 == c.layers { 1 } else { seq };
+        let y = if own {
+            self.attend_own(i, &normed, index_pos, rows)?
+        } else {
+            self.attend_tensors(i, &normed, index_pos)?
+        };
+        let tail;
+        let xs = if rows == seq {
+            xs
+        } else {
+            tail = xs.narrow(1, seq - rows, rows)?;
+            &tail
+        };
+        let (seq, sq) = (rows, rows as u64);
+        let blk = &self.blocks[i];
+        let t = prof::now();
+        let y = blk.o.mul(&y)?;
         prof::add("o proj", t);
         crate::cost::matmul(1, bu * sq, hd, hd);
         let t = prof::now();
@@ -1622,36 +1860,37 @@ impl TextTower {
 
         // ---- mlp ----------------------------------------------------------
         let t = prof::now();
-        // gate and up: ONE GEMM at decode, two at prefill. Counted both ways
-        // (vein 12): the fused product won -1.23 M per eight decode steps (one
-        // m = 1 gemv instead of two) and lost +175.4 M per prefill (an
-        // N = 3072 GEMM plus the dense copy costs more than two N = 1536 ones),
-        // so the fusion is split by call site. `FFAI_ARGUS_GATEUP` =
-        // `decode` (default) | `never` | `always` keeps both measurable.
-        let fused = match gateup_arm() {
-            GateUp::Always => true,
-            GateUp::Never => false,
-            GateUp::Decode => seq == 1,
-        };
-        let h = if fused {
-            let gu = linear(&normed, &blk.gate_up)?;
-            prof::add("gate+up proj", t);
-            crate::cost::matmul(2, bu * sq, hd, c.inter as u64);
-            gu.apply_op1_no_bwd(&SwiGluOut { inter: c.inter })?
-        } else {
-            let g = linear(&normed, &blk.gate_up.narrow(0, 0, c.inter)?)?;
-            let u = linear(&normed, &blk.gate_up.narrow(0, c.inter, c.inter)?)?;
+        // gate and up: one product from the panels, which cost the same
+        // however many there are. gemm: one at decode, two at prefill, counted
+        // both ways (vein 12): the fused product won -1.23 M per eight decode
+        // steps (one m = 1 gemv instead of two) and lost +175.4 M per prefill
+        // (an N = 3072 GEMM plus the dense copy costs more than two N = 1536
+        // ones). `FFAI_ARGUS_GATEUP` = `decode` (default) | `never` | `always`
+        // keeps both measurable.
+        let apart = blk.gate_up.dense().filter(|_| match gateup_arm() {
+            GateUp::Always => false,
+            GateUp::Never => true,
+            GateUp::Decode => seq > 1,
+        });
+        let h = if let Some(w) = apart {
+            let g = linear(&normed, &w.narrow(0, 0, c.inter)?)?;
+            let u = linear(&normed, &w.narrow(0, c.inter, c.inter)?)?;
             prof::add("gate+up proj", t);
             crate::cost::matmul(2, bu * sq, hd, c.inter as u64);
             g.inplace_op2(&u, &SwiGluInplace)?;
             g.reshape((b * seq, c.inter))?
+        } else {
+            let gu = blk.gate_up.mul(&normed)?;
+            prof::add("gate+up proj", t);
+            crate::cost::matmul(2, bu * sq, hd, c.inter as u64);
+            gu.apply_op1_no_bwd(&SwiGluOut { inter: c.inter })?
         };
         let t = prof::now();
         prof::add("swiglu", t);
         let t = prof::now();
         // `xs` is this block's own residual buffer (from `AddRmsOp`), so the
         // down projection accumulates straight into it: `xs += h @ down^T`.
-        crate::mm::matmul_acc_into(&xs, &h, &blk.down.t()?)?;
+        blk.down.mul_add(&xs, &h)?;
         prof::add("down proj + residual", t);
         crate::cost::matmul(1, bu * sq, c.inter as u64, hd);
         Ok(xs)
@@ -1692,11 +1931,12 @@ fn gateup_arm() -> GateUp {
 /// Which decode-step attention runs (`FFAI_ARGUS_DECODE_ATTN`, read once).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DecodeArm {
-    /// [`DecodeDirect`] — the default.
+    /// [`DecodeDirect`]: counted against the default, and lost.
     Direct,
     /// Per-head m = 1 products as candle tensors ([`decode_gemv`]).
     Gemv,
-    /// The batched GQA products, `(3, 64) @ (64, k_len)` per kv head.
+    /// The batched GQA products, `(3, 64) @ (64, k_len)` per kv head — the
+    /// default.
     Gemm,
     /// [`DecodeAttn`]'s hand-written streaming kernel.
     Stream,
@@ -1784,12 +2024,7 @@ impl candle_core::CustomOp3 for DecodeDirect {
         }
         let reps = heads / kvh;
         let (ko, vo) = (l2.start_offset(), l3.start_offset());
-        let num_threads = candle_core::utils::get_num_threads();
-        let par = if num_threads > 1 {
-            gemm::Parallelism::Rayon(num_threads)
-        } else {
-            gemm::Parallelism::None
-        };
+        let par = crate::mm::parallelism();
         let rk = ffai_core::fastmath::row_kernels();
         let mut out = vec![0f32; b * heads * hd];
         let mut scores = vec![0f32; k_len];
@@ -2144,9 +2379,288 @@ fn rope_tables(cfg: &Cfg, device: &Device) -> CandleResult<(Tensor, Tensor)> {
     Ok((f.cos()?, f.sin()?))
 }
 
+/// A two-layer checkpoint with every weight made up, small enough to run whole
+/// generations through in a test.
+#[cfg(test)]
+pub(crate) mod tiny {
+    use super::*;
+
+    pub const CFG: Cfg = Cfg {
+        layers: 2,
+        hidden: 32,
+        heads: 4,
+        kv_heads: 2,
+        head_dim: 8,
+        inter: 48,
+        eps: 1e-5,
+        rope_theta: 10_000.0,
+        max_pos: 1024,
+    };
+
+    /// Heads as wide as the real tower's, so its own attention runs.
+    pub const WIDE: Cfg = Cfg {
+        hidden: 256,
+        head_dim: 64,
+        inter: 100,
+        ..CFG
+    };
+
+    /// The tensors, and the `config.json` that goes with them.
+    pub fn checkpoint(vocab: usize) -> (VarBuilder<'static>, String) {
+        checkpoint_of(&CFG, vocab)
+    }
+
+    pub fn checkpoint_of(cfg: &Cfg, vocab: usize) -> (VarBuilder<'static>, String) {
+        let d = Device::Cpu;
+        let mut weights = std::collections::HashMap::new();
+        let mut seed = 0x9E37_79B9_u32;
+        let mut put = |name: String, shape: &[usize]| {
+            let data: Vec<f32> = (0..shape.iter().product())
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    (seed >> 16) as f32 / 65536.0 - 0.5
+                })
+                .collect();
+            weights.insert(name, Tensor::from_vec(data, shape, &d).expect("weight"));
+        };
+        let m = "model.text_model";
+        let (h, k, inter) = (cfg.hidden, cfg.kv_heads * cfg.head_dim, cfg.inter);
+        for i in 0..cfg.layers {
+            let l = format!("{m}.layers.{i}");
+            put(format!("{l}.input_layernorm.weight"), &[h]);
+            put(format!("{l}.post_attention_layernorm.weight"), &[h]);
+            put(format!("{l}.self_attn.q_proj.weight"), &[h, h]);
+            put(format!("{l}.self_attn.k_proj.weight"), &[k, h]);
+            put(format!("{l}.self_attn.v_proj.weight"), &[k, h]);
+            put(format!("{l}.self_attn.o_proj.weight"), &[h, h]);
+            put(format!("{l}.mlp.gate_proj.weight"), &[inter, h]);
+            put(format!("{l}.mlp.up_proj.weight"), &[inter, h]);
+            put(format!("{l}.mlp.down_proj.weight"), &[h, inter]);
+        }
+        put(format!("{m}.embed_tokens.weight"), &[vocab, h]);
+        put(format!("{m}.norm.weight"), &[h]);
+        put("lm_head.weight".into(), &[vocab, h]);
+        let config = serde_json::json!({"text_config": {
+            "hidden_size": cfg.hidden, "intermediate_size": cfg.inter, "vocab_size": vocab,
+            "num_hidden_layers": cfg.layers, "num_attention_heads": cfg.heads,
+            "num_key_value_heads": cfg.kv_heads, "rms_norm_eps": cfg.eps,
+            "rope_theta": cfg.rope_theta, "max_position_embeddings": cfg.max_pos,
+        }});
+        (VarBuilder::from_tensors(weights, DType::F32, &d), config.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tiny_tower(vocab: usize) -> CandleResult<TextTower> {
+        TextTower::load(&tiny::checkpoint(vocab).0, tiny::CFG, &Device::Cpu)
+    }
+
+    /// The cache is made 256 positions longer than what it is first given, and
+    /// then grows. One token at a time it grows when it is full, and a full
+    /// cache is one unbroken run of memory. A block of tokens can outgrow a
+    /// cache that is only part full, where the heads' live rows do not touch.
+    #[test]
+    fn a_cache_outgrown_while_part_full_keeps_its_history() {
+        let mut t = tiny_tower(50).expect("load");
+        let ids: Vec<u32> = (0..600u32).map(|i| (i * 7 + i / 5) % 50).collect();
+        let ids = Tensor::new(ids, &Device::Cpu).expect("ids");
+        let x = t.embed(&ids).expect("embed");
+        // Made for 259 positions; outgrown at 103 of them, then at 304 of 559.
+        let (mut pos, mut last) = (0, None);
+        for n in [3, 100, 200, 1, 270, 26] {
+            let block = x.narrow(1, pos, n).and_then(|b| b.contiguous()).expect("block");
+            last = Some(t.forward(&block, pos).unwrap_or_else(|e| panic!("{n} at {pos}: {e}")));
+            pos += n;
+        }
+        assert_eq!(pos, 600);
+        let blocks = last.expect("logits");
+        // The same 600 positions in one pass, which never grows a cache.
+        t.reset();
+        let whole = t.forward(&x, 0).expect("whole");
+        let v = |t: &Tensor| t.flatten_all().and_then(|t| t.to_vec1::<f32>()).expect("logits");
+        for (a, b) in v(&blocks).iter().zip(v(&whole)) {
+            assert!((a - b).abs() < 1e-3, "{a} in blocks, {b} in one pass");
+        }
+    }
+
+    /// Two sequences at once: a cache that grows keeps the history of both.
+    #[test]
+    fn a_batch_that_outgrows_its_cache_keeps_every_history() {
+        let mut t = tiny_tower(50).expect("load");
+        let [a, b] = [7u32, 11].map(|k| {
+            let ids: Vec<u32> = (0..490u32).map(|i| (i * k + i / 5) % 50).collect();
+            t.embed(&Tensor::new(ids, &Device::Cpu).expect("ids")).expect("embed")
+        });
+        let both = Tensor::cat(&[&a, &b], 0).expect("batch");
+        let part = |from, n| both.narrow(1, from, n).and_then(|x| x.contiguous()).expect("part");
+        // Made for 200 + 256 positions, outgrown by the second block.
+        t.forward(&part(0, 200), 0).expect("first");
+        let got = t.forward(&part(200, 290), 200).and_then(|l| l.to_vec2::<f32>()).expect("logits");
+        for (n, x) in [a, b].iter().enumerate() {
+            // The same sequence alone, in one pass that never grows a cache.
+            t.reset();
+            let want = t.forward(x, 0).and_then(|l| l.to_vec2::<f32>()).expect("alone");
+            for (g, w) in got[n].iter().zip(&want[0]) {
+                assert!((g - w).abs() < 1e-3, "sequence {n}: {g} in the batch, {w} alone");
+            }
+        }
+    }
+
+    /// Another number of sequences cannot go on from the ones in the cache, and
+    /// those go on as if it had not been asked.
+    #[test]
+    fn a_batch_of_another_size_leaves_the_cache_as_it_was() {
+        for cfg in [tiny::CFG, tiny::WIDE] {
+            let [mut t, _] = both_ways(cfg);
+            let ids = Tensor::new(&[3u32, 1, 4, 1], &Device::Cpu).expect("ids");
+            let x = t.embed(&ids).expect("embed");
+            let part = |from, n| x.narrow(1, from, n).and_then(|x| x.contiguous()).expect("part");
+            t.forward(&part(0, 3), 0).expect("first");
+            // Made for 3 + 256 positions: one more fits, 300 do not.
+            for n in [1, 300] {
+                let two = Tensor::zeros((2, n, cfg.hidden), DType::F32, &Device::Cpu).expect("two");
+                assert!(t.forward(&two, 3).is_err(), "two sequences of {n} on the cache of one");
+            }
+            let got = t.forward(&part(3, 1), 3).and_then(|l| l.to_vec2::<f32>()).expect("logits");
+            t.reset();
+            let want = t.forward(&x, 0).and_then(|l| l.to_vec2::<f32>()).expect("whole");
+            let size = want[0].iter().fold(0f32, |m, v| m.max(v.abs()));
+            for (g, w) in got[0].iter().zip(&want[0]) {
+                assert!((g - w).abs() <= 1e-4 * size, "{g} after the error, {w} without it");
+            }
+        }
+    }
+
+    /// At position 0 any number of sequences may begin, whatever ran before.
+    #[test]
+    fn a_batch_of_another_size_begins_anew() {
+        for cfg in [tiny::CFG, tiny::WIDE] {
+            let [mut t, _] = both_ways(cfg);
+            let [mut fresh, _] = both_ways(cfg);
+            // Each longer than the headroom of the caches before it.
+            for (b, n) in [(1, 3), (2, 300), (1, 600)] {
+                let ids: Vec<u32> = (0..b * n).map(|i| i * 7 % 50).collect();
+                let x = t.embed(&Tensor::new(ids, &Device::Cpu).expect("ids")).expect("embed");
+                let x = x.reshape((b as usize, n as usize, cfg.hidden)).expect("batch");
+                fresh.reset();
+                let [got, want] = [&mut t, &mut fresh]
+                    .map(|t| t.forward(&x, 0).and_then(|l| l.flatten_all()?.to_vec1::<f32>()).expect("logits"));
+                let size = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+                for (g, w) in got.iter().zip(&want) {
+                    assert!((g - w).abs() <= 1e-4 * size, "{b} of {n}: {g} after others, {w} alone");
+                }
+            }
+        }
+    }
+
+    /// The tower on this machine's kernels, and the same one on gemm.
+    fn both_ways(cfg: Cfg) -> [TextTower; 2] {
+        type Pack = fn(&Tensor) -> CandleResult<Weight>;
+        let (vb, _) = tiny::checkpoint_of(&cfg, 50);
+        let (ours, gemm): (Pack, Pack) = (Weight::new, |w| Ok(Weight::Dense(w.contiguous()?)));
+        [ours, gemm].map(|pack| TextTower::load_with(&vb, cfg, &Device::Cpu, pack).expect("tower"))
+    }
+
+    #[test]
+    fn the_tower_on_its_own_kernels_matches_gemm() {
+        for cfg in [tiny::CFG, tiny::WIDE] {
+            let [mut ours, mut gemm] = both_ways(cfg);
+            // A prompt over two causal chunks, a second block on top of it, and
+            // steps of one.
+            let mut pos = 0;
+            for len in [131, 1, 1, 70, 1, 2, 1] {
+                let ids: Vec<u32> = (pos..pos + len).map(|i| (i * i % 50) as u32).collect();
+                let ids = Tensor::new(&ids[..], &Device::Cpu).expect("ids");
+                let x = gemm.embed(&ids).expect("embed");
+                let [a, b] = [&mut ours, &mut gemm].map(|t| {
+                    t.forward(&x, pos).and_then(|l| l.flatten_all()?.to_vec1::<f32>()).expect("logits")
+                });
+                let size = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+                for (i, (a, b)) in a.iter().zip(&b).enumerate() {
+                    assert!((a - b).abs() <= 1e-4 * size, "{len} at {pos}, logit {i}: {a} for {b}");
+                }
+                pos += len;
+            }
+        }
+    }
+
+    /// More query heads to a key head than a block has rows: a checkpoint like
+    /// any other, for the path on tensors.
+    #[test]
+    fn many_heads_over_one_match_gemm() {
+        let cfg = Cfg { layers: 1, hidden: 2048, heads: 64, kv_heads: 1, head_dim: 32, inter: 40, ..tiny::CFG };
+        let [mut ours, mut gemm] = both_ways(cfg);
+        let mut pos = 0;
+        for len in [5, 1] {
+            let ids: Vec<u32> = (pos..pos + len).map(|i| i as u32 * 7).collect();
+            let x = gemm.embed(&Tensor::new(&ids[..], &Device::Cpu).expect("ids")).expect("embed");
+            let [a, b] = [&mut ours, &mut gemm]
+                .map(|t| t.forward(&x, pos).and_then(|l| l.flatten_all()?.to_vec1::<f32>()).expect("logits"));
+            let size = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+            for (i, (a, b)) in a.iter().zip(&b).enumerate() {
+                assert!((a - b).abs() <= 1e-4 * size, "{len} at {pos}, logit {i}: {a} for {b}");
+            }
+            pos += len;
+        }
+    }
+
+    /// A panic here would come under the engine's lock on the decoder, and every
+    /// later call would find that poisoned.
+    #[test]
+    fn heads_that_do_not_share_evenly_are_an_error() {
+        let cfg = Cfg { hidden: 192, heads: 3, ..tiny::WIDE };
+        let [mut ours, _] = both_ways(cfg);
+        for len in [4u32, 1] {
+            let ids: Vec<u32> = (0..len).collect();
+            let x = ours.embed(&Tensor::new(&ids[..], &Device::Cpu).expect("ids")).expect("embed");
+            assert!(ours.forward(&x, 0).is_err(), "3 heads over 2, {len} positions");
+        }
+    }
+
+    /// One position takes the path on slices, more than one the path on blocks.
+    #[test]
+    fn embeddings_of_another_width_are_an_error() {
+        let [mut ours, _] = both_ways(tiny::WIDE);
+        for len in [1, 3] {
+            let x = Tensor::zeros((1, len, 100), DType::F32, &Device::Cpu).expect("x");
+            assert!(ours.forward(&x, 0).is_err(), "{len} positions, 100 wide");
+        }
+    }
+
+    #[test]
+    fn a_step_on_slices_is_the_step_on_tensors() {
+        let [mut slices, _] = both_ways(tiny::WIDE);
+        if !slices.own_attention {
+            return;
+        }
+        let [mut tensors, _] = both_ways(tiny::WIDE);
+        let bits = |l: Vec<f32>| l.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        // Past the headroom of an empty cache, so that both also grow theirs.
+        for pos in 0..300 {
+            let x = slices.embed(&Tensor::new(&[pos as u32 * 7 % 50], &Device::Cpu).expect("id")).expect("embed");
+            let a = slices.forward(&x, pos).and_then(|l| l.flatten_all()?.to_vec1::<f32>()).expect("logits");
+            let mut y = x;
+            for i in 0..tiny::WIDE.layers {
+                y = tensors.block(i, &y, pos, 1, 1).expect("block");
+            }
+            let y = rms_norm(&y, &tensors.norm, tiny::WIDE.eps).expect("norm");
+            let b = tensors.lm_head.mul(&y).and_then(|l| l.flatten_all()?.to_vec1::<f32>()).expect("logits");
+            assert_eq!(bits(a), bits(b), "position {pos}");
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_with_another_vocabulary_loads() {
+        let mut t = tiny_tower(37).expect("load");
+        let ids = Tensor::new(&[0u32, 36, 5], &Device::Cpu).expect("ids");
+        let x = t.embed(&ids).expect("embed");
+        assert_eq!(t.forward(&x, 0).expect("forward").dims(), &[1, 37]);
+    }
 
     /// The claim the whole module rests on: skipping a masked column gives
     /// EXACTLY what materialising `-inf` and running softmax gives.
@@ -2238,6 +2752,25 @@ mod tests {
             assert!(row.iter().all(|&x| x > 0.0), "a decode step masked live keys");
             let sum: f32 = row.iter().sum();
             assert!((sum - 1.0).abs() < 1e-5, "decode row sums to {sum}");
+        }
+    }
+
+    #[test]
+    fn a_turned_row_is_candles_rotation_bit_for_bit() {
+        for hd in [2, 8, 32, 64, 70] {
+            let half = hd / 2;
+            let wave = |k: f32, n: usize| -> Vec<f32> { (0..n).map(|i| (i as f32 * k).sin()).collect() };
+            let (src, cos, sin) = (wave(0.7, hd), wave(0.3, 5 * half), wave(0.11, 5 * half));
+            for p in [0, 1, 4] {
+                let mut got = vec![9f32; hd];
+                rope_row(&mut got, &src, &cos, &sin, p, hd);
+                for i in 0..half {
+                    let (c, s) = (cos[p * half + i], sin[p * half + i]);
+                    let (a, b) = (src[i], src[half + i]);
+                    assert_eq!(got[i].to_bits(), (a * c - b * s).to_bits(), "{hd} at {p}, {i}");
+                    assert_eq!(got[half + i].to_bits(), (a * s + b * c).to_bits(), "{hd} at {p}, {i}");
+                }
+            }
         }
     }
 
