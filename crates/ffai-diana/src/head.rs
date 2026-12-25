@@ -45,13 +45,14 @@ use candle_nn::{conv2d, Conv2d, Conv2dConfig, Module, VarBuilder};
 
 use crate::blocks::ConvAct;
 use crate::config::Dims;
+use crate::conv3x3::CachedWeight;
 use crate::neck::NeckOutput;
 
 /// One level's box branch: two 3x3 convs then a raw 1x1 to 4 channels.
 struct BoxBranch {
     c0: ConvAct,
     c1: ConvAct,
-    out: Conv2d,
+    out: RawConv,
 }
 
 impl BoxBranch {
@@ -61,14 +62,14 @@ impl BoxBranch {
         Ok(Self {
             c0: ConvAct::new(vb.pp(0), c_in, c2, 3, 1, 1, true)?,
             c1: ConvAct::new(vb.pp(1), c2, c2, 3, 1, 1, true)?,
-            out: conv2d(c2, 4, 1, Conv2dConfig::default(), vb.pp(2))?,
+            out: RawConv::new(vb.pp(2), c2, 4)?,
         })
     }
 }
 
 impl Module for BoxBranch {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        raw_1x1(&self.out, &self.c1.forward(&self.c0.forward(x)?)?)
+        self.out.forward(&self.c1.forward(&self.c0.forward(x)?)?)
     }
 }
 
@@ -82,8 +83,24 @@ impl Module for BoxBranch {
 /// arithmetic is a fraction of that. `pointwise_matmul` runs the identical
 /// matmul on a reshape and adds the bias in place: same products, same
 /// sums, same bytes.
-fn raw_1x1(conv: &Conv2d, x: &Tensor) -> Result<Tensor> {
-    crate::blocks::pointwise_matmul(x, conv.weight(), conv.bias(), false)
+struct RawConv {
+    conv: Conv2d,
+    /// The matrix the product keeps of the weight, dropped with this layer.
+    _cached: CachedWeight,
+}
+
+impl RawConv {
+    fn new(vb: VarBuilder, c_in: usize, c_out: usize) -> Result<Self> {
+        let conv = conv2d(c_in, c_out, 1, Conv2dConfig::default(), vb)?;
+        let cached = CachedWeight::of(conv.weight());
+        Ok(Self { conv, _cached: cached })
+    }
+}
+
+impl Module for RawConv {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        crate::blocks::pointwise_matmul(x, self.conv.weight(), self.conv.bias(), false)
+    }
 }
 
 /// One level's class branch: two depthwise-separable pairs then a raw 1x1.
@@ -92,7 +109,7 @@ struct ClsBranch {
     pw0: ConvAct,
     dw1: ConvAct,
     pw1: ConvAct,
-    out: Conv2d,
+    out: RawConv,
 }
 
 impl ClsBranch {
@@ -111,7 +128,7 @@ impl ClsBranch {
             pw0: ConvAct::new(vb.pp(0).pp(1), c_in, c3, 1, 1, 1, true)?,
             dw1: ConvAct::new(vb.pp(1).pp(0), c3, c3, 3, 1, c3, true)?,
             pw1: ConvAct::new(vb.pp(1).pp(1), c3, c3, 1, 1, 1, true)?,
-            out: conv2d(c3, nc, 1, Conv2dConfig::default(), vb.pp(2))?,
+            out: RawConv::new(vb.pp(2), c3, nc)?,
         })
     }
 }
@@ -120,7 +137,7 @@ impl Module for ClsBranch {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let x = self.pw0.forward(&self.dw0.forward(x)?)?;
         let x = self.pw1.forward(&self.dw1.forward(&x)?)?;
-        raw_1x1(&self.out, &x)
+        self.out.forward(&x)
     }
 }
 
@@ -605,7 +622,26 @@ unsafe fn raise_maxima_avx2(rows: &[f32], maxes: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use candle_core::Device;
+    use crate::conv3x3::is_cached;
+    use candle_core::{DType, Device};
+
+    /// The raw 1x1 at the end of each branch goes from the weight cache with
+    /// the head.
+    #[test]
+    fn a_dropped_head_leaves_no_cached_weight() {
+        let dev = Device::Cpu;
+        let vars = candle_nn::VarMap::new();
+        let vb = VarBuilder::from_varmap(&vars, DType::F32, &dev);
+        let boxes = BoxBranch::new(vb.pp("box"), 8, 16).unwrap();
+        let scores = ClsBranch::new(vb.pp("cls"), 8, 12, 5).unwrap();
+        let weights = [boxes.out.conv.weight().id(), scores.out.conv.weight().id()];
+        let x = Tensor::zeros((1, 8, 4, 6), DType::F32, &dev).unwrap();
+        assert_eq!(boxes.forward(&x).unwrap().dims(), &[1, 4, 4, 6]);
+        assert_eq!(scores.forward(&x).unwrap().dims(), &[1, 5, 4, 6]);
+        assert!(weights.iter().all(|&w| is_cached(w)));
+        drop((boxes, scores));
+        assert!(!weights.iter().any(|&w| is_cached(w)), "a weight outlives its head");
+    }
 
     /// The levels as they are and the levels joined: the same rows in the same
     /// order, with scores coarse enough to tie at every cut.

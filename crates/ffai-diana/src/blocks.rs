@@ -15,6 +15,7 @@
 // Feature-dependent: empty under some `par` configurations, hence the allow.
 #[allow(unused_imports)]
 use crate::par::prelude::*;
+use crate::conv3x3::CachedWeight;
 use crate::cpuop::{matmul_heads, Operand};
 use crate::epilogue::Residual;
 use candle_core::{Result, Tensor, D};
@@ -195,6 +196,8 @@ pub struct ConvAct {
     kind: ConvKind,
     /// The bias as plain floats, extracted ONCE here rather than per call.
     bias_v: Option<Vec<f32>>,
+    /// The forms of the weight the kernels keep, dropped with this layer.
+    _cached: CachedWeight,
 }
 
 /// Which convolution family this is — for the profiler's info tier, and for
@@ -236,7 +239,8 @@ impl ConvAct {
             Some(b) => Some(crate::cpuop::bias_vec(b)?),
             None => None,
         };
-        Ok(Self { conv, act, depthwise, kind, bias_v })
+        let cached = CachedWeight::of(conv.weight());
+        Ok(Self { conv, act, depthwise, kind, bias_v, _cached: cached })
     }
 
     /// The common case: 1-stride, undivided groups, `SiLU`.
@@ -1114,6 +1118,29 @@ mod pw_fusion_tests {
         let u = unfused.flatten_all().unwrap().to_vec1::<f32>().unwrap();
         for (i, (a, e)) in f.iter().zip(&u).enumerate() {
             assert_eq!(a.to_bits(), e.to_bits(), "element {i}: fused {a} vs unfused {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod cached_weight_tests {
+    use super::*;
+    use crate::conv3x3::is_cached;
+    use candle_core::{DType, Device};
+
+    /// What the kernels keep of a weight goes with the layer it belongs to.
+    #[test]
+    fn a_dropped_convolution_leaves_no_cached_weight() {
+        let dev = Device::Cpu;
+        // The matrix of a 1x1, the matrix of a narrow 3x3, a Winograd filter.
+        for (c, k) in [(16usize, 1usize), (8, 3), (16, 3)] {
+            let vars = candle_nn::VarMap::new();
+            let conv = ConvAct::plain(VarBuilder::from_varmap(&vars, DType::F32, &dev), c, c, k).unwrap();
+            let weight = conv.w().id();
+            conv.forward(&Tensor::zeros((1, c, 6, 6), DType::F32, &dev).unwrap()).unwrap();
+            assert!(is_cached(weight), "c={c} k={k}: no cache was used");
+            drop(conv);
+            assert!(!is_cached(weight), "c={c} k={k}: the weight outlives its layer");
         }
     }
 }

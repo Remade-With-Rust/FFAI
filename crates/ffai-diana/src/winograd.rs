@@ -453,15 +453,15 @@ fn output_transform_portable(ms: &[f32], c_out: usize, h: usize, w: usize, out: 
     }
 }
 
+/// The filters of [`filter_cached`]; a layer's own go with it, see
+/// [`crate::conv3x3::CachedWeight`].
+pub(crate) static FILTERS: crate::conv3x3::WeightCache = std::sync::Mutex::new(None);
+
 /// `U = G g Gᵀ` for every (co, ci), laid out `(16, Co, Ci)`, cached per weight.
 fn filter_cached(weight: &Tensor, c_out: usize, c_in: usize) -> Result<Tensor> {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-    static CACHE: Mutex<Option<HashMap<candle_core::TensorId, Tensor>>> = Mutex::new(None);
-
     let key = weight.id();
-    let mut g = CACHE.lock().unwrap();
-    let map = g.get_or_insert_with(HashMap::new);
+    let mut g = FILTERS.lock().unwrap();
+    let map = g.get_or_insert_with(std::collections::HashMap::new);
     if let Some(t) = map.get(&key) {
         return Ok(t.clone());
     }

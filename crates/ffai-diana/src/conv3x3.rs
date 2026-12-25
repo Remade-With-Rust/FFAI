@@ -31,8 +31,10 @@
 //! stay on candle's path, which is why the dispatch in `blocks.rs` checks
 //! the stride.
 
-use candle_core::{Result, Tensor};
+use candle_core::{Result, Tensor, TensorId};
 use crate::par::prelude::*;
+use std::collections::HashMap;
+use std::sync::Mutex;
 
 /// Dense 3x3, padding 1, groups 1, stride 1 or 2.
 ///
@@ -335,30 +337,58 @@ fn mode() -> u8 {
 }
 
 
-/// `Wt[K, Cout]` cached per weight tensor, built once and reused.
+/// One form of the weights, by the id of the weight tensor it was made from.
 ///
-/// It was transposed on EVERY call at first, which is defensible as an
-/// honest accounting of the arm but is not what a real NHWC engine would do -
-/// the weights are constant, so the transpose belongs at model load. It also
-/// hid: the cost sat outside every profile scope, and showed up only as 0.046 s
-/// of the NHWC arm's total that none of `im2col`, `gemm` or `wrap` accounted
-/// for. A residue that no scope claims is the profiler asking where you did not
-/// look (`codec-measurement` §6).
-///
-/// Keyed by candle's own tensor id, which is unique per tensor and stable for
-/// the model's lifetime. The entry holds a `Tensor`, so the cache keeps the
-/// weights alive and an id cannot be recycled underneath it.
+/// The key is candle's own tensor id, which no other tensor of the process
+/// gets. An entry holds its own reference to the values, so it would outlive
+/// the model; [`CachedWeight`] takes it out again.
+pub(crate) type WeightCache = Mutex<Option<HashMap<TensorId, Tensor>>>;
+
+/// [`weight_mat_cached`], [`weight_t_cached`] and [`weight_nhwc_cached`].
+static MATS: WeightCache = Mutex::new(None);
+static MATS_T: WeightCache = Mutex::new(None);
+static MATS_NHWC: WeightCache = Mutex::new(None);
+
+fn weight_caches() -> [&'static WeightCache; 4] {
+    [&MATS, &MATS_T, &MATS_NHWC, &crate::winograd::FILTERS]
+}
+
+/// Held by a layer for a weight it passes to the kernels: the entries made
+/// from that weight go when the layer goes, and with them the memory of a
+/// dropped model. Two layers on one weight only cost a rebuild.
+pub(crate) struct CachedWeight(TensorId);
+
+impl CachedWeight {
+    pub(crate) fn of(weight: &Tensor) -> Self {
+        Self(weight.id())
+    }
+}
+
+impl Drop for CachedWeight {
+    fn drop(&mut self) {
+        for cache in weight_caches() {
+            // A poisoned cache fails its next user; a drop must not panic.
+            let Ok(mut g) = cache.lock() else { continue };
+            if let Some(m) = g.as_mut() {
+                m.remove(&self.0);
+            }
+        }
+    }
+}
+
+/// Whether any cache holds a form of `weight`.
+#[cfg(test)]
+pub(crate) fn is_cached(weight: TensorId) -> bool {
+    weight_caches().iter().any(|c| c.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&weight)))
+}
+
 /// `weight.reshape((rows, cols))`, built once per weight tensor and reused.
 ///
 /// A reshape of a constant costs a `Shape` and a `Layout` allocation and an
 /// `Arc` clone on every call; the 3x3 and 1x1 paths did one per convolution.
 pub(crate) fn weight_mat_cached(weight: &Tensor, rows: usize, cols: usize) -> Result<Tensor> {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-    static CACHE: Mutex<Option<HashMap<candle_core::TensorId, Tensor>>> = Mutex::new(None);
-
     let key = weight.id();
-    let mut g = CACHE.lock().unwrap();
+    let mut g = MATS.lock().unwrap();
     let m = g.get_or_insert_with(HashMap::new);
     if let Some(t) = m.get(&key) {
         return Ok(t.clone());
@@ -368,13 +398,18 @@ pub(crate) fn weight_mat_cached(weight: &Tensor, rows: usize, cols: usize) -> Re
     Ok(t)
 }
 
+/// `Wt[K, Cout]` cached per weight tensor, built once and reused.
+///
+/// It was transposed on EVERY call at first, which is defensible as an
+/// honest accounting of the arm but is not what a real NHWC engine would do -
+/// the weights are constant, so the transpose belongs at model load. It also
+/// hid: the cost sat outside every profile scope, and showed up only as 0.046 s
+/// of the NHWC arm's total that none of `im2col`, `gemm` or `wrap` accounted
+/// for. A residue that no scope claims is the profiler asking where you did not
+/// look (`codec-measurement` §6).
 fn weight_t_cached(weight: &Tensor, c_out: usize, k: usize) -> Result<Tensor> {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-    static CACHE: Mutex<Option<HashMap<candle_core::TensorId, Tensor>>> = Mutex::new(None);
-
     let key = weight.id();
-    let mut g = CACHE.lock().unwrap();
+    let mut g = MATS_T.lock().unwrap();
     let m = g.get_or_insert_with(HashMap::new);
     if let Some(t) = m.get(&key) {
         return Ok(t.clone());
@@ -466,12 +501,8 @@ fn im2col_t(
 /// weight is constant and the activation is not. Built once, cached, free at
 /// inference.
 fn weight_nhwc_cached(weight: &Tensor, c_out: usize, c_in: usize) -> Result<Tensor> {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-    static CACHE: Mutex<Option<HashMap<candle_core::TensorId, Tensor>>> = Mutex::new(None);
-
     let key = weight.id();
-    let mut g = CACHE.lock().unwrap();
+    let mut g = MATS_NHWC.lock().unwrap();
     let m = g.get_or_insert_with(HashMap::new);
     if let Some(t) = m.get(&key) {
         return Ok(t.clone());

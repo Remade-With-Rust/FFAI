@@ -29,6 +29,7 @@ use candle_core::{Result, Tensor};
 use candle_nn::VarBuilder;
 
 use crate::blocks::ConvAct;
+use crate::conv3x3::CachedWeight;
 use crate::depth_ops::{bilinear2x_align_corners, convtranspose2x};
 
 /// Clamp bounds on the log-depth logit, copied from the reference rather than
@@ -46,6 +47,8 @@ struct HeadTail {
     c2: ConvAct,
     out_w: Tensor,
     out_b: Option<Tensor>,
+    /// The matrix `to_logit` keeps of `out_w`, dropped with this head.
+    _cached: CachedWeight,
 }
 
 /// The bare 1x1 to one channel, as the matrix product it is.
@@ -114,7 +117,9 @@ impl DepthHead {
         let cal_a = vb.get(1, "cal_a").and_then(|t| t.flatten_all()?.to_vec1::<f32>()).map_or(1.0, |v| v[0]);
         let cal_b = vb.get(1, "cal_b").and_then(|t| t.flatten_all()?.to_vec1::<f32>()).map_or(0.0, |v| v[0]);
 
-        Ok(Self { proj, refine, tail: HeadTail { c0, up_w, up_b, c2, out_w, out_b }, cal_a, cal_b })
+        let cached = CachedWeight::of(&out_w);
+        let tail = HeadTail { c0, up_w, up_b, c2, out_w, out_b, _cached: cached };
+        Ok(Self { proj, refine, tail, cal_a, cal_b })
     }
 
     /// `feats` are P3, P4, P5 in that order — the same three tensors the
@@ -167,7 +172,23 @@ impl DepthHead {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use candle_core::Device;
+    use crate::conv3x3::is_cached;
+    use candle_core::{DType, Device};
+
+    /// The weight of the last 1x1 goes from the weight cache with the head.
+    #[test]
+    fn a_dropped_head_leaves_no_cached_weight() {
+        let dev = Device::Cpu;
+        let vars = candle_nn::VarMap::new();
+        let head = DepthHead::new(VarBuilder::from_varmap(&vars, DType::F32, &dev), [8, 12, 16], 16).unwrap();
+        let feat = |c: usize, side: usize| Tensor::zeros((1, c, side, side), DType::F32, &dev).unwrap();
+        let depth = head.forward(&[feat(8, 8), feat(12, 4), feat(16, 2)]).unwrap();
+        assert_eq!(depth.dims(), &[1, 1, 16, 16]);
+        let weight = head.tail.out_w.id();
+        assert!(is_cached(weight));
+        drop(head);
+        assert!(!is_cached(weight), "the weight outlives its head");
+    }
 
     /// The logit is candle's own convolution and bias add, to the bit.
     #[test]
