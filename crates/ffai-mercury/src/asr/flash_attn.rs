@@ -305,7 +305,9 @@ impl CustomOp3 for MergedAttnOp {
                 // SAFETY: `h < heads`, so the band starts inside `out` and its
                 // last row ends at `(seq - 1) * width + (h + 1) * HD`, at most
                 // the `seq * width` elements `out` holds. Bands of different
-                // heads share no element, and `out` is not used in between.
+                // heads share no element, and `out` is not used in between. The
+                // operands hold `heads * seq * HD` elements each (sliced above),
+                // and both callers of this op decline without avx2+fma.
                 unsafe {
                     let band = (base as *mut f32).add(h * HD);
                     if unsplit {
@@ -539,7 +541,9 @@ impl CustomOp3 for FlashAttnOp {
 fn flash_head(q: &[f32], kt: &[f32], v: &[f32], out: &mut [f32], seq: usize) {
     assert!(out.len() >= seq * HD, "flash-attn: output too short");
     // SAFETY: rows of `HD` at a stride of `HD` are the first `seq * HD` elements
-    // of `out`, which is exclusive here and long enough by the line above.
+    // of `out`, which is exclusive here and long enough by the line above. The
+    // caller passes one head of operands whose shapes `attend` has checked, and
+    // `attend` declines without avx2+fma.
     unsafe {
         flash_head_strided(q, kt, v, out.as_mut_ptr(), seq, HD);
     }
@@ -557,9 +561,10 @@ fn flash_head(q: &[f32], kt: &[f32], v: &[f32], out: &mut [f32], seq: usize) {
 /// `out` is a raw pointer because the bands of the heads interleave: a slice
 /// from the first to the last row of one would cover the others.
 #[cfg(target_arch = "x86_64")]
-// SAFETY: for every row below `seq`, the `HD` elements at
-// `out + row * out_stride` must be writable, and nothing else may touch them
-// during the call.
+// SAFETY: avx2+fma required. `q` and `v` must hold `seq` rows of `HD`, and `kt`
+// `HD` rows of `seq`: the tiles read them without bounds checks. For every row
+// below `seq`, the `HD` elements at `out + row * out_stride` must be writable,
+// and nothing else may touch them during the call.
 unsafe fn flash_head_strided(
     q: &[f32],
     kt: &[f32],
@@ -581,7 +586,8 @@ unsafe fn flash_head_strided(
 /// the same to the bit; only the addresses change.
 #[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
-// SAFETY: what `flash_head_strided` asks of `out`.
+// SAFETY: what `flash_head_strided` asks, with the rows of `q` and `v` at
+// `q_stride` and `v_stride`.
 unsafe fn flash_head_strided_io(
     q: &[f32],
     q_stride: usize,
@@ -1410,7 +1416,8 @@ mod veins_tests {
         for head in 0..heads {
             let mut out = vec![f32::NAN; seq * width];
             // SAFETY: the band lies inside `out`, `HD` elements in each of `seq`
-            // rows of `width`, and `out` is exclusive here.
+            // rows of `width`, and `out` is exclusive here. The operands are one
+            // head of `seq` rows, and avx2+fma was probed at the top.
             #[allow(unsafe_code)]
             unsafe {
                 let band = out.as_mut_ptr().add(head * HD);
