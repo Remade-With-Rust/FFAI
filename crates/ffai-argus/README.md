@@ -64,6 +64,8 @@ on **token equality with the Python reference**:
   caption, the tokens and the preprocessed bytes unchanged. Wall time is not
   re-measured, so the PyTorch comparison above is still the 0.10.0 figure
   ([below](#counted-010-1)).
+- **0.11.0 captions in 15 to 22 % less time on one core and 44 to 46 % less on
+  several**, timed against the code before it ([below](#performance)).
 - **Deterministic by default.** Greedy decode, reproducible with no seed.
   Sampling is opt-in and *requires* `--seed`: passing `--temperature` alone is
   refused rather than quietly returning a caption you cannot reproduce.
@@ -122,6 +124,27 @@ in the native tree. We will not tell you there is "no C" until there is
 none.</sub>
 
 ### Performance
+
+**What 0.11.0 made faster.**
+
+| operation | one core | several cores |
+|---|---:|---:|
+| a short caption, from picture to text | **−15 to −22 %** | **−44 to −46 %** |
+| generating text | −20 to −25 % | **−49 to −52 %** |
+| next words after 1,142 tokens | −15 to −31 % | −45 to −63 % |
+| reading a prompt of 160 tokens | −5 to −11 % | −37 to −38 % |
+| preparing a picture | −35 to −46 % | −28 to −36 % |
+| preparing a video frame | −58 to −63 % | −58 to −60 % |
+
+Measured on GitHub's runners in December 2026: the code just before these
+changes against the code after them, 100 pairs of runs each, taken in turn on the
+same machine. A second copy of the old code differed from the first by at most
+1.2 %. The ranges cover one AMD
+EPYC and two Intel Xeon processors. The model's new kernels need AVX2 and FMA:
+ARM, wasm32 and older x86 keep the previous path there and were not timed. The
+reference caption is still reproduced word for word.
+**The comparison with PyTorch below is older than 0.10.1 and has not been
+repeated.**
 
 <a id="counted-010-1"></a>
 **0.10.1, counted.** 45 changes across 15 veins, each kept only if it
@@ -433,7 +456,7 @@ or in `Cargo.toml`:
 
 ```toml
 [dependencies]
-ffai-argus = "0.10"   # the engine
+ffai-argus = "0.11"   # the engine
 ffai-core  = "0.7"    # the VlmEngine trait, the registry, the cost counters
 ffai-media = "0.7"    # decoding an image/video file is the CALLER's job
 ```

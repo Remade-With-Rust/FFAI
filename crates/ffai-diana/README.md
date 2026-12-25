@@ -382,6 +382,26 @@ are scored as predicted pedestrians. That was 13.8-47.3 % of detections
 depending on the sequence, worth **1.54 pp IDF1 and 5.38 pp MOTA**, and every
 run of ours before 2026-08-06 got it wrong.
 
+## What 0.11.3 made faster
+
+| operation | one core | several cores |
+|---|---:|---:|
+| depth map | **−38 %** | **−41 %** |
+| depth map at the size of the picture | **−41 %** | **−43 %** |
+| live video, still scene | −20 % | −23 % |
+| tracking | −9 % | not measured |
+| tracking, crowded scene | −10 % | not measured |
+| detection, three inputs | −4 to −7 % | −7 to −14 % |
+
+Measured on GitHub's runners in December 2026: the code just before these
+changes against the code after them, 100 pairs of runs each, taken in turn on the
+same machine. A second copy of the old code differed from the first by at most
+1 %. ARM was not timed.
+These are savings against Diana itself, not a comparison with another depth
+engine.
+**The comparisons with Ultralytics and ONNX Runtime on this page were made before
+these changes and have not been repeated.**
+
 ## Speed depends on whether you own the machine
 
 Diana is a **~2.4-core** workload; Ultralytics is a **~7.9-core** one — 84.6 ms

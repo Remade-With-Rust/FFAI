@@ -206,6 +206,33 @@ Full campaign history, every reverted experiment and withdrawn claim included:
 [the TTS mission](https://github.com/Remade-With-Rust/FFAI/blob/master/docs/mercury-tts-mission.md)
 and [the six-whys descent](https://github.com/Remade-With-Rust/FFAI/blob/master/docs/whys/tts-speed-gap.md).
 
+## What 1.2.3 made faster
+
+| operation, on one core | time |
+|---|---:|
+| transcribing 30 seconds | **−8 to −12 %** |
+| transcribing a short clip | −8 to −10 % |
+| who speaks when, AMD | **−21 to −28 %** |
+| who speaks when, Intel | **−75 %** |
+| aligning words with the sound | −17 to −22 % |
+| finding speech | −66 to −75 % |
+| building the word dictionary | −59 to −68 % |
+| text to phonemes | −39 to −42 % |
+| speech synthesis, first round | −13 to −15 % |
+| speech synthesis, last kernel, on top of that | −13 to −15 % |
+| speech synthesis, register fix, on top of both | −13 to −27 % |
+
+With several cores, transcribing takes 5 to 11 % less time and speaker turns 26
+to 67 % less. The register fix saves 3 to 4 % there.
+
+Measured on GitHub's runners in December 2026: the code just before each change
+against the code after it, 100 pairs of runs each, taken in turn on the same
+machine. The ranges cover several AMD EPYC and Intel Xeon processors. ARM was not
+timed. The transcripts and the speaker turns are the same as before; repaired
+text rules change how a few words are spoken.
+**The comparisons with whisper.cpp and piper on this page were made before these
+changes and have not been repeated.**
+
 ## Status: `experimental`, honestly
 
 **ASR — all four gates PASS on both holdouts.** Measured against whisper.cpp
