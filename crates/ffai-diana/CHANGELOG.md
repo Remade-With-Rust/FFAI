@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.3](https://github.com/Remade-With-Rust/FFAI/compare/ffai-diana-v0.11.2...ffai-diana-v0.11.3) - 2026-12-25
+
+### Fixed
+
+- *(diana)* a class filter no longer loses detections to other classes ([#98](https://github.com/Remade-With-Rust/FFAI/pull/98))
+
+### Other
+
+- the READMEs show what the new releases made faster ([#108](https://github.com/Remade-With-Rust/FFAI/pull/108))
+- *(diana)* depth maps in 40 % less time, live video 20 %, detection and tracking 4 to 10 % ([#101](https://github.com/Remade-With-Rust/FFAI/pull/101))
+- *(deps)* house crates at their latest releases ([#97](https://github.com/Remade-With-Rust/FFAI/pull/97))
+
 ## [0.11.2](https://github.com/Remade-With-Rust/FFAI/compare/ffai-diana-v0.11.1...ffai-diana-v0.11.2) - 2026-11-28
 
 ### Other

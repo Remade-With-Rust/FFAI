@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.5](https://github.com/Remade-With-Rust/FFAI/compare/ffai-bench-v0.8.4...ffai-bench-v0.8.5) - 2026-12-25
+
+### Other
+
+- updated the following local packages: ffai-core, ffai-media
+
 ## [0.8.4](https://github.com/Remade-With-Rust/FFAI/compare/ffai-bench-v0.8.3...ffai-bench-v0.8.4) - 2026-11-29
 
 ### Other

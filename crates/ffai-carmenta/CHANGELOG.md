@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.2](https://github.com/Remade-With-Rust/FFAI/compare/ffai-carmenta-v0.14.1...ffai-carmenta-v0.14.2) - 2026-12-25
+
+### Other
+
+- the READMEs show what the new releases made faster ([#108](https://github.com/Remade-With-Rust/FFAI/pull/108))
+- *(mercury)* speech synthesis in 13 to 27 % less time on one core ([#106](https://github.com/Remade-With-Rust/FFAI/pull/106))
+- *(carmenta)* reading a page in 20 to 23 % less time, live video 10 to 24 % ([#100](https://github.com/Remade-With-Rust/FFAI/pull/100))
+- *(deps)* house crates at their latest releases ([#97](https://github.com/Remade-With-Rust/FFAI/pull/97))
+
 ## [0.14.1](https://github.com/Remade-With-Rust/FFAI/compare/ffai-carmenta-v0.14.0...ffai-carmenta-v0.14.1) - 2026-11-28
 
 ### Other

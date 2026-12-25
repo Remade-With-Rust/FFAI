@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.2](https://github.com/Remade-With-Rust/FFAI/compare/ffai-models-v0.7.1...ffai-models-v0.7.2) - 2026-12-25
+
+### Other
+
+- updated the following local packages: ffai-core
+
 ## [0.7.1](https://github.com/Remade-With-Rust/FFAI/compare/ffai-models-v0.7.0...ffai-models-v0.7.1) - 2026-11-28
 
 ### Other
