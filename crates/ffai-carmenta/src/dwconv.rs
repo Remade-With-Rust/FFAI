@@ -367,7 +367,9 @@ fn axpy2_fma(out: &mut [f32], src: &[f32], w: f32) {
         step(i);
         i += 8;
     }
-    for (o, &v) in out[i..].iter_mut().zip(src[2 * i..].iter().step_by(2)) {
+    // A row of whole blocks ends one sample short of `2 * i`: nothing is left.
+    let rest = src.get(2 * i..).unwrap_or_default();
+    for (o, &v) in out[i..].iter_mut().zip(rest.iter().step_by(2)) {
         *o = w.mul_add(v, *o);
     }
 }
