@@ -129,7 +129,10 @@ impl BiLstm {
     /// Both directions' hidden states: (1, T, input) -> (1, T, 2 * hidden).
     fn states(&self, x: &Tensor) -> Result<Tensor> {
         let x = x.contiguous()?;
-        let t = x.dim(1)?;
+        let (lines, t, _) = x.dims3()?;
+        if lines != 1 {
+            candle_core::bail!("the CRNN reads one line at a time, not a batch of {lines}");
+        }
         let hidden = self.fwd.hidden;
         let mut out = vec![0f32; t * 2 * hidden];
         self.fwd.run(&x, 0..t, |t, h| out[2 * t * hidden..][..hidden].copy_from_slice(h))?;
@@ -473,6 +476,20 @@ mod tests {
             };
             assert!(bits(&got) == bits(&want), "input {input}, hidden {hidden}, {t} steps");
         }
+    }
+
+    /// The LSTM walks one line. A batch is refused, not cut to its first item.
+    #[test]
+    fn a_batch_of_lines_is_an_error() {
+        let d = candle_core::Device::Cpu;
+        let net = Crnn::new(VarBuilder::zeros(candle_core::DType::F32, &d)).unwrap();
+        let read = |lines: usize| {
+            let x = Tensor::zeros((lines, 1, 64, 32), candle_core::DType::F32, &d).unwrap();
+            net.forward(&x)
+        };
+        assert_eq!(read(1).unwrap().dims(), [7, 97]);
+        let e = read(2).unwrap_err().to_string();
+        assert!(e.contains("batch of 2"), "{e}");
     }
 
     /// Logits for a toy 3-char charset "abc": steps favour a, a, blank, c, b.
