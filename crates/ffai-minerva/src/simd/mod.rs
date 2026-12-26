@@ -4,6 +4,7 @@
 //! |---|---|---|
 //! | [`ternary_gemv`] | `rusty_ternary::kernel::gemv_codes` | `assert_eq!` (integers) |
 //! | [`ternary_gemm`] (prefill) | `rusty_ternary::kernel::gemm_codes` | `assert_eq!` |
+//! | [`codes_valid`] (at load) | `rusty_ternary::i2s::check_codes` | `assert_eq!` |
 //! | [`i8f_matvec`] (the float head screen) | [`i8f_matvec_scalar`] | bits |
 //! | [`i8i16_matvec`] (head screen) | [`i8i16_matvec_scalar`] | `assert_eq!` |
 //! | [`f16_matvec_bytes`], [`f16_matvec_strided`] | [`num::dot16_f16_bytes`], [`num::dot16_f16`] | bits |
@@ -12,6 +13,9 @@
 //! | [`rms_norm`] | [`num::rms_norm`] | bits |
 //! | [`softmax`] | [`num::softmax`] | bits |
 //! | [`f16_bytes_to_f32`], [`f32_to_f16`], [`round_f16_slice`] | `half` | bits (exhaustive) |
+//! | [`sum_exp`] (the logits' normaliser) | [`sum_exp_scalar`] (`libm::exp`) | bits |
+//! | [`row_codes`] (the head's `int8` copy) | [`row_codes_scalar`] | bits |
+//! | [`finish_tokens`] (prefill) | `rusty_ternary::kernel::finish` | bits |
 //! | [`finish_rows`], [`relu2_mul`], [`add_assign`], [`rope_neox`] | [`num`]'s elementwise fns | bits |
 //!
 //! Tiers: `ssse3`, `avx2` (+`f16c`) and `avx2vnni` on x86-64, chosen at run time; `neon` and
@@ -21,7 +25,10 @@
 //! scalar oracle is always available and is what any other target runs.
 //!
 //! Bit-identity is by construction: each twin performs the oracle's operations, per element, in
-//! the oracle's order — multiplies and adds kept separate (no fused multiply-add anywhere), the
+//! the oracle's order — multiplies and adds kept separate, or fused only where the product is
+//! exact in the type it is computed in (squares of `f32` in `f64`, `f16` products in `f32`, and in
+//! the exponential's range reduction `n · C1`, whose factors are short), so that both forms round
+//! once and alike — the
 //! 16-lane dot product and 4-lane `f64` sums laid out exactly as [`num::dot16`] and
 //! [`num::sum4_f64`] define them, rounding by round-to-nearest-even. The one exception is a NaN's
 //! payload, which is not specified and never reaches a token decision.
@@ -311,7 +318,8 @@ pub fn act_sum(a: &[i8]) -> i32 {
 }
 
 /// `y[r] = Σ_j W[r, j] · a[j]` over `y.len()` whole rows of I2_S codes; `a_sum` is
-/// [`act_sum`]`(a)`.
+/// [`act_sum`]`(a)`. Every code must be a weight (0, 1 or 2), as a loaded model's are: a 3 gives
+/// a wrong sum.
 ///
 /// # Panics
 /// When `a.len()` is not a whole number of 128-weight blocks or `codes` is not `y.len()` rows.
@@ -339,6 +347,19 @@ pub fn ternary_gemv(isa: Isa, codes: &[u8], a: &[i8], a_sum: i32, y: &mut [i32])
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         Tier::Simd128 => unsafe { wasm::gemv(codes, a, a_sum, y) },
         _ => rusty_ternary::kernel::gemv_codes(codes, cols, a, y).expect("shapes asserted"),
+    }
+}
+
+/// Whether every 2-bit code in `codes` is a weight (0, 1 or 2): what the loader asks of each
+/// ternary matrix once, so that every kernel may take it as given. Tiers without a twin (SSSE3,
+/// NEON, wasm) run the oracle's word-at-a-time fold.
+#[must_use]
+pub fn codes_valid(isa: Isa, codes: &[u8]) -> bool {
+    match isa.0 {
+        // SAFETY: tier detected; any length is good.
+        #[cfg(target_arch = "x86_64")]
+        Tier::Avx2 | Tier::Avx2Vnni => unsafe { x86::codes_valid_avx2(codes) },
+        _ => rusty_ternary::i2s::check_codes(codes).is_ok(),
     }
 }
 
@@ -1006,6 +1027,122 @@ pub fn finish_rows(isa: Isa, sum: &[i32], act_scale: f32, weight_scale: f32, out
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         Tier::Simd128 => unsafe { wasm::finish(sum, act_scale, weight_scale, out) },
         _ => num::finish_rows(sum, act_scale, weight_scale, out),
+    }
+}
+
+/// `Σ exp(l - max)` over the logits in order, `exp` being [`libm::exp`] to the bit; `max` is their
+/// largest.
+#[must_use]
+pub fn sum_exp(isa: Isa, l: &[f32], max: f64) -> f64 {
+    census::add(Kernel::Elementwise, isa, l.len());
+    match isa.0 {
+        // SAFETY: tier detected (it includes FMA).
+        #[cfg(target_arch = "x86_64")]
+        Tier::Avx2 | Tier::Avx2Vnni => unsafe { x86::sum_exp_avx2(l, max) },
+        _ => sum_exp_scalar(0.0, l, max),
+    }
+}
+
+/// The oracle of [`sum_exp`], added to `z`.
+#[must_use]
+pub fn sum_exp_scalar(z: f64, l: &[f32], max: f64) -> f64 {
+    l.iter().fold(z, |z, &l| z + libm::exp(f64::from(l) - max))
+}
+
+/// The `int8` codes `q[i] = round(w[i] / s)` of a row, and in eight lanes (element `i` in lane
+/// `i % 8`) the sums of `(w - s q)²`, `w²` and `q²`. The codes are `round`'s low byte: right for
+/// `|w[i] / s| < 127.5`.
+///
+/// # Panics
+/// When `q` is not as long as `w`.
+pub fn row_codes(isa: Isa, w: &[f32], s: f32, q: &mut [i8]) -> [[f64; 8]; 3] {
+    assert_eq!(w.len(), q.len());
+    census::add(Kernel::Elementwise, isa, w.len());
+    let mut sums = [[0f64; 8]; 3];
+    let done = match isa.0 {
+        // SAFETY: tier detected (it includes FMA); the lengths are asserted equal.
+        #[cfg(target_arch = "x86_64")]
+        Tier::Avx2 | Tier::Avx2Vnni => unsafe { x86::row_codes_avx2(w, s, q, &mut sums) },
+        _ => 0,
+    };
+    row_codes_scalar(&w[done..], s, &mut q[done..], &mut sums);
+    sums
+}
+
+/// The oracle of [`row_codes`], adding to `sums`. In fixed lanes, so it vectorises on every target
+/// (a strict-order fold cannot).
+pub fn row_codes_scalar(w: &[f32], s: f32, q: &mut [i8], sums: &mut [[f64; 8]; 3]) {
+    let [e8, w8, q8] = sums;
+    let mut lane = |q: &mut i8, v: f32, l: usize| {
+        let m = v / s + num::ROUND;
+        // The low byte of the rounded sum's mantissa is the code.
+        *q = m.to_bits().to_le_bytes()[0].cast_signed();
+        let k = f64::from(m - num::ROUND);
+        let v = f64::from(v);
+        let e = v - f64::from(s) * k;
+        e8[l] += e * e;
+        w8[l] += v * v;
+        q8[l] += k * k;
+    };
+    let (wc, wt) = w.as_chunks::<8>();
+    let (qc, qt) = q.as_chunks_mut::<8>();
+    for (q, c) in qc.iter_mut().zip(wc) {
+        for (l, (q, &v)) in q.iter_mut().zip(c).enumerate() {
+            lane(q, v, l);
+        }
+    }
+    for (l, (q, &v)) in qt.iter_mut().zip(wt).enumerate() {
+        lane(q, v, l);
+    }
+}
+
+/// The floats of a prefill batch from [`ternary_gemm`]'s `[rows, m]` sums, turned over to a run a
+/// token: `out[t·stride + r] = finish(sums[r·m + first + t], acts[t], weight_scale)` for every row
+/// `r` and the `acts.len()` tokens from `first` on. Tiers without a twin (SSSE3, NEON, wasm) run the
+/// oracle a value at a time.
+///
+/// # Panics
+/// When a token or a run lies outside its slice.
+#[expect(clippy::too_many_arguments, reason = "two strided matrices")]
+pub fn finish_tokens(
+    isa: Isa,
+    sums: &[i32],
+    m: usize,
+    first: usize,
+    acts: &[f32],
+    weight_scale: f32,
+    out: &mut [f32],
+    stride: usize,
+) {
+    let (rows, n) = (sums.len() / m, acts.len());
+    assert!(sums.len() == rows * m && first + n <= m && rows <= stride);
+    assert!(out.len() >= n * stride);
+    census::add(Kernel::Elementwise, isa, rows * n);
+    if rows == 0 {
+        return;
+    }
+    let sums = &sums[first..];
+    match isa.0 {
+        // SAFETY: tier detected; every row's `n` sums and every token's run asserted in bounds.
+        #[cfg(target_arch = "x86_64")]
+        Tier::Avx2 | Tier::Avx2Vnni => unsafe {
+            x86::finish_tokens_avx2(
+                sums.as_ptr(),
+                m,
+                rows,
+                acts,
+                weight_scale,
+                out.as_mut_ptr(),
+                stride,
+            );
+        },
+        _ => {
+            for r in 0..rows {
+                for (t, (&s, &act)) in sums[r * m..r * m + n].iter().zip(acts).enumerate() {
+                    out[t * stride + r] = rusty_ternary::kernel::finish(s, act, weight_scale);
+                }
+            }
+        }
     }
 }
 

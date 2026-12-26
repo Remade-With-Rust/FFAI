@@ -30,6 +30,10 @@ pub const LANES: usize = 16;
 /// Lanes in the canonical `f64` sum.
 pub const F64_LANES: usize = 4;
 
+/// `1.5 * 2^23`: adding then subtracting it rounds an `f32` below `2^22` to an integer, ties even
+/// (`round_ties_even` is a libm call on a target without SSE4.1).
+pub(crate) const ROUND: f32 = 12_582_912.0;
+
 /// Every `f16` bit pattern's `f32` value (exact): one 256 KB table, built once.
 #[must_use]
 pub fn f16_table() -> &'static [f32] {
@@ -233,7 +237,9 @@ pub fn exp_canon(x: f32) -> f32 {
         reason = "max/min map a NaN to LO, as every twin does; clamp would keep it"
     )]
     let x = x.max(LO).min(HI);
-    let n = (x * LOG2E).round_ties_even();
+    // Round to nearest, ties to even: `|x · log2 e| <= 127`. A zero's sign may differ from
+    // `round_ties_even`'s, which nothing below keeps.
+    let n = (x * LOG2E + ROUND) - ROUND;
     let r = x - n * C1;
     let r = r - n * C2;
     let mut p = P[0];
@@ -374,6 +380,56 @@ mod tests {
         assert_eq!(exp_canon(0.0), 1.0);
         assert_eq!(exp_canon(-1000.0), exp_canon(-87.0));
         assert!(exp_canon(-87.0) > 0.0);
+    }
+
+    /// [`exp_canon`] as it is defined, with the rounding by name.
+    fn exp_by_round_ties_even(x: f32) -> f32 {
+        use exp_consts::{C1, C2, HI, LO, LOG2E, P};
+        #[expect(
+            clippy::manual_clamp,
+            reason = "a NaN must become LO; `clamp` keeps it"
+        )]
+        let x = x.max(LO).min(HI);
+        let n = (x * LOG2E).round_ties_even();
+        let r = (x - n * C1) - n * C2;
+        let p = P[1..].iter().fold(P[0], |p, &c| p * r + c);
+        ((p * (r * r) + r) + 1.0) * f32::from_bits(((n as i32 + 127) as u32) << 23)
+    }
+
+    #[test]
+    fn exp_canon_rounds_by_ties_to_even() {
+        let same = |x: f32| {
+            let (got, want) = (exp_canon(x), exp_by_round_ties_even(x));
+            assert_eq!(got.to_bits(), want.to_bits(), "{x:e}");
+        };
+        for x in [0.0, -0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            same(x);
+        }
+        // Through every exponent, both signs.
+        for b in (0..=f32::INFINITY.to_bits()).step_by(1009) {
+            same(f32::from_bits(b));
+            same(-f32::from_bits(b));
+        }
+        // Around every tie.
+        for n in -127..=127 {
+            let tie = ((n as f32 + 0.5) / exp_consts::LOG2E).to_bits();
+            for b in tie - 64..=tie + 64 {
+                same(f32::from_bits(b));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "every f32: a minute"]
+    fn exp_canon_rounds_by_ties_to_even_everywhere() {
+        for b in 0..=u32::MAX {
+            let x = f32::from_bits(b);
+            assert_eq!(
+                exp_canon(x).to_bits(),
+                exp_by_round_ties_even(x).to_bits(),
+                "{b:#x}"
+            );
+        }
     }
 
     #[test]

@@ -219,12 +219,37 @@ fn token_entry(tok: &Tokenizer, id: u32, lp: f64) -> Value {
     json!({"id": id, "token": String::from_utf8_lossy(b), "bytes": b, "logprob": lp})
 }
 
+/// The request's stop strings: one or an array. An empty one is no stop (it would be found in any
+/// text, at its start, and leave none).
+fn stop_strings(v: Option<&Value>) -> Vec<String> {
+    let all = match v {
+        Some(Value::Array(a)) => a.as_slice(),
+        Some(one) => std::slice::from_ref(one),
+        None => &[],
+    };
+    all.iter()
+        .filter_map(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The stop string that comes first in `text` and where it starts (of several there, the first
+/// asked for): one token can complete more than one.
+fn first_stop<'a>(text: &str, stops: &'a [String]) -> Option<(usize, &'a str)> {
+    stops
+        .iter()
+        .filter_map(|s| Some((text.find(s.as_str())?, s.as_str())))
+        .min_by_key(|&(at, _)| at)
+}
+
 /// The length of the end of `text` that could still grow into one of `stops`.
 fn partial_stop(text: &str, stops: &[String]) -> usize {
     let mut keep = 0;
     for s in stops {
         for k in (1..s.len()).rev() {
-            if k > keep && text.ends_with(&s[..k.min(s.len())]) && s.is_char_boundary(k) {
+            // Only whole chars: slicing inside one panics, and `text` never ends inside one.
+            if k > keep && s.is_char_boundary(k) && text.ends_with(&s[..k]) {
                 keep = k;
                 break;
             }
@@ -294,14 +319,7 @@ impl Server<'_> {
                 .map_or(0, |d| d.as_nanos() as u64),
         };
         sp.seed = seed;
-        let stops: Vec<String> = match req.get("stop") {
-            Some(Value::Array(a)) => a
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect(),
-            Some(Value::String(s)) => vec![s.clone()],
-            _ => Vec::new(),
-        };
+        let stops = stop_strings(req.get("stop"));
         let ignore_eos = req
             .get("ignore_eos")
             .and_then(Value::as_bool)
@@ -380,11 +398,10 @@ impl Server<'_> {
                 out_ids.push(t);
                 next = t;
                 content.push_str(&dec.push(tok, t));
-                if let Some(w) = stops.iter().find(|w| content.contains(w.as_str())) {
-                    let at = content.find(w.as_str()).unwrap_or(content.len());
-                    content.truncate(at);
+                if let Some((at, w)) = first_stop(&content, &stops) {
                     stop_type = "word";
-                    stopping_word.clone_from(w);
+                    w.clone_into(&mut stopping_word);
+                    content.truncate(at);
                 }
                 if streaming {
                     let hold = if stop_type == "word" {
@@ -645,5 +662,49 @@ fn main() -> std::process::ExitCode {
             eprintln!("minerva-server: {e}");
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stop_of_long_chars_is_held_back_by_whole_chars() {
+        let stops = ["\u{65e5}\u{672c}".to_owned(), "\n\nUser".to_owned()];
+        assert_eq!(partial_stop("abc", &stops), 0);
+        assert_eq!(partial_stop("abc\u{65e5}", &stops), 3);
+        assert_eq!(partial_stop("abc\n\nUs", &stops), 4);
+        assert_eq!(partial_stop("abc\n", &stops), 1);
+        // A whole stop is the caller's to find; here it only ends in no shorter start of one.
+        assert_eq!(partial_stop("\u{65e5}\u{672c}", &stops), 0);
+        assert_eq!(partial_stop("", &stops), 0);
+    }
+
+    #[test]
+    fn an_empty_stop_string_is_none() {
+        assert_eq!(
+            stop_strings(Some(&json!(["", "\n\n", 3, "User:"]))),
+            ["\n\n", "User:"]
+        );
+        assert_eq!(stop_strings(Some(&json!("a"))), ["a"]);
+        for none in [json!(""), json!([]), json!([""]), json!(null), json!(7)] {
+            assert!(stop_strings(Some(&none)).is_empty(), "{none}");
+        }
+        assert!(stop_strings(None).is_empty());
+    }
+
+    #[test]
+    fn the_text_is_cut_at_the_first_stop_in_it() {
+        let stops = ["\n\n", ".", "e.", "\u{65e5}"].map(String::from);
+        assert_eq!(first_stop("no more", &stops), None);
+        assert_eq!(first_stop("one.\n\n", &stops), Some((2, "e.")));
+        assert_eq!(first_stop("a.\n\n", &stops), Some((1, ".")));
+        assert_eq!(first_stop("a\u{65e5}.\n\n", &stops), Some((1, "\u{65e5}")));
+        assert_eq!(
+            first_stop("ab", &["abc", "ab", "a"].map(String::from)),
+            Some((0, "ab"))
+        );
+        assert_eq!(first_stop("ab", &[]), None);
     }
 }

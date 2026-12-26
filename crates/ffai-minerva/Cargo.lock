@@ -62,7 +62,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "ffai-minerva"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "half",
  "libm",
@@ -243,8 +243,9 @@ checksum = "68984ee642c24c6a1ec31299aab22636c69fcf3ad546ba27b9f954d9ddfd8f51"
 
 [[package]]
 name = "rusty_ternary"
-version = "0.0.0"
-source = "git+https://github.com/Remade-With-Rust/rusty_sloth?rev=18995881f0f43f573619209d3dd7f6ce6ca48ff1#18995881f0f43f573619209d3dd7f6ce6ca48ff1"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "31849a11bd2d253b1e2e3a908a6b38409df5a43f92eb0a7ea5082084d5306a6f"
 
 [[package]]
 name = "serde"

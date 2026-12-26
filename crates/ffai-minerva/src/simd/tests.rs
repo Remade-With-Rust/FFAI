@@ -79,6 +79,7 @@ fn ternary_gemv_matches_the_oracle() {
     let mut rng = Rng(1);
     for (rows, cols) in [
         (1usize, 128usize),
+        (2, 384),
         (3, 256),
         (17, 640),
         (9, 2560),
@@ -107,17 +108,32 @@ fn ternary_gemv_matches_the_oracle() {
             }
         }
     }
-    // The extremes, every weight +1 and -1: the sums that would wrap a 16-bit accumulator.
-    for t in [1i8, -1] {
-        let cols = 6912;
-        let packed = pack(&vec![t; cols], 1, cols, 1.0).unwrap();
-        for v in [-128i8, 127] {
-            let a = vec![v; cols];
-            for isa in simd_tiers() {
-                let mut y = [0i32];
-                ternary_gemv(isa, &packed[..cols / 4], &a, act_sum(&a), &mut y);
-                assert_eq!(y[0], i32::from(t) * i32::from(v) * 6912, "{}", isa.name());
+    // The extremes, every weight +1 and -1: the sums that would wrap a 16-bit accumulator. At
+    // every block count up to two of the longest batches, so each batch and each tail is met.
+    for blocks in (1..=33).chain([54]) {
+        let cols = 128 * blocks;
+        for t in [1i8, -1] {
+            let packed = pack(&vec![t; cols], 1, cols, 1.0).unwrap();
+            for v in [-128i8, 127] {
+                let a = vec![v; cols];
+                let want = i32::from(t) * i32::from(v) * i32::try_from(cols).unwrap();
+                for isa in simd_tiers() {
+                    let mut y = [0i32];
+                    ternary_gemv(isa, &packed[..cols / 4], &a, act_sum(&a), &mut y);
+                    assert_eq!(y[0], want, "{} {blocks} blocks", isa.name());
+                }
             }
+        }
+        // Random codes and activations at the same block counts.
+        let trits: Vec<i8> = (0..2 * cols).map(|_| (rng.next() % 3) as i8 - 1).collect();
+        let packed = pack(&trits, 2, cols, 1.0).unwrap();
+        let a: Vec<i8> = (0..cols).map(|_| (rng.next() % 256) as i8).collect();
+        let mut want = [0i32; 2];
+        rusty_ternary::kernel::gemv_codes(&packed[..cols / 2], cols, &a, &mut want).unwrap();
+        for isa in simd_tiers() {
+            let mut y = [0i32; 2];
+            ternary_gemv(isa, &packed[..cols / 2], &a, act_sum(&a), &mut y);
+            assert_eq!(y, want, "{} {blocks} blocks, random", isa.name());
         }
     }
 }
@@ -134,6 +150,7 @@ fn ternary_gemm_matches_the_oracle() {
         (2, 2560, 64),
         (7, 256, 13),
         (6, 640, 4),
+        (64, 384, 11),
     ] {
         let trits: Vec<i8> = (0..rows * cols)
             .map(|_| (rng.next() % 3) as i8 - 1)
@@ -157,6 +174,64 @@ fn ternary_gemm_matches_the_oracle() {
                 let mut got = vec![0i32; rows * m];
                 ternary_gemm(isa, codes, cols, m, &a, &sums, &mut got);
                 assert_eq!(got, want, "{} {rows}x{cols} m {m} case {case}", isa.name());
+            }
+        }
+    }
+}
+
+/// Every tail a tile width leaves (1 to 7 tokens after none, one and two whole tiles), over an odd
+/// row count, so the paired-row and single-row tiles both meet each of them.
+#[test]
+fn ternary_gemm_matches_the_oracle_at_every_tail() {
+    let mut rng = Rng(21);
+    let (rows, cols) = (3usize, 2560usize);
+    let trits: Vec<i8> = (0..rows * cols)
+        .map(|_| (rng.next() % 3) as i8 - 1)
+        .collect();
+    let packed = pack(&trits, rows, cols, 1.0).unwrap();
+    let codes = &packed[..rows * cols / 4];
+    for m in 1..=23 {
+        let a: Vec<i8> = (0..m * cols).map(|_| (rng.next() % 256) as i8).collect();
+        let sums: Vec<i32> = a.chunks_exact(cols).map(act_sum).collect();
+        let mut by_token = vec![0i32; m * rows];
+        rusty_ternary::kernel::gemm_codes(codes, rows, cols, m, &a, &mut by_token).unwrap();
+        let want: Vec<i32> = (0..rows * m)
+            .map(|i| by_token[(i % m) * rows + i / m])
+            .collect();
+        for isa in simd_tiers() {
+            // Filled first: a token a tail misses cannot pass as a zero.
+            let mut got = vec![i32::MIN; rows * m];
+            ternary_gemm(isa, codes, cols, m, &a, &sums, &mut got);
+            assert_eq!(got, want, "{} m {m}", isa.name());
+        }
+    }
+}
+
+/// The largest sums an i16 lane of the GEMM meets: every weight +1 (code 2) or -1 (code 0) with
+/// every activation at an extreme, at block counts below, at and past a whole batch of 15.
+#[test]
+fn ternary_gemm_holds_its_largest_sums() {
+    for blocks in [1usize, 14, 15, 16, 20, 30, 31, 54] {
+        let cols = 128 * blocks;
+        for t in [1i8, -1] {
+            let packed = pack(&vec![t; 3 * cols], 3, cols, 1.0).unwrap();
+            for v in [-128i8, 127] {
+                for m in [3usize, 8] {
+                    let a = vec![v; m * cols];
+                    let sums = vec![act_sum(&a[..cols]); m];
+                    let want = i32::from(t) * i32::from(v) * i32::try_from(cols).unwrap();
+                    for isa in simd_tiers() {
+                        let mut got = vec![i32::MIN; 3 * m];
+                        let codes = &packed[..3 * cols / 4];
+                        ternary_gemm(isa, codes, cols, m, &a, &sums, &mut got);
+                        assert_eq!(
+                            got,
+                            vec![want; 3 * m],
+                            "{} {blocks} blocks, m {m}, {t} x {v}",
+                            isa.name()
+                        );
+                    }
+                }
             }
         }
     }
@@ -620,6 +695,74 @@ fn elementwise_twins_match_the_oracles() {
     }
 }
 
+/// Every count of tokens and of rows a tile leaves over, at an offset, into runs further apart than
+/// they are long: each float is the oracle's and nothing between the runs is written.
+#[test]
+fn finish_tokens_matches_the_oracle() {
+    let mut rng = Rng(31);
+    for rows in [1usize, 7, 8, 9, 16, 23, 64] {
+        for n in 1..=19usize {
+            let (first, stride) = (n % 3, rows + n % 2);
+            let m = first + n + n % 4;
+            let sums: Vec<i32> = (0..rows * m)
+                .map(|_| (rng.next() % 1_769_473) as i32 - 884_736)
+                .collect();
+            // A scale of 0 is what an activation holding an infinity gives.
+            let acts: Vec<f32> = (0..n)
+                .map(|t| {
+                    if t == 5 {
+                        0.0
+                    } else {
+                        0.5 + rng.f32(0.4) * 90.0_f32.powi(t as i32 % 3)
+                    }
+                })
+                .collect();
+            let w = 1.218_850_5f32;
+            let mut want = vec![7f32; n * stride + 3];
+            for r in 0..rows {
+                for t in 0..n {
+                    want[t * stride + r] =
+                        rusty_ternary::kernel::finish(sums[r * m + first + t], acts[t], w);
+                }
+            }
+            for isa in simd_tiers() {
+                let mut got = vec![7f32; n * stride + 3];
+                finish_tokens(isa, &sums, m, first, &acts, w, &mut got, stride);
+                assert_eq!(bits(&got), bits(&want), "{} {rows} x {n}", isa.name());
+            }
+        }
+    }
+}
+
+#[test]
+fn codes_valid_finds_a_3_wherever_it_lies() {
+    let mut rng = Rng(83);
+    // Every byte of codes 0, 1 and 2.
+    let good: Vec<u8> = (0u8..=255)
+        .filter(|b| (0..4).all(|s| b >> (2 * s) & 3 != 3))
+        .collect();
+    assert_eq!(good.len(), 81);
+    for len in [0usize, 1, 7, 8, 31, 32, 127, 128, 129, 300, 640] {
+        let mut c: Vec<u8> = (0..len)
+            .map(|_| good[rng.next() as usize % good.len()])
+            .collect();
+        let twos = vec![0b1010_1010u8; len];
+        for isa in simd_tiers() {
+            assert!(codes_valid(isa, &c), "{} len {len}", isa.name());
+            assert!(codes_valid(isa, &twos), "{} twos {len}", isa.name());
+            for i in 0..len {
+                for s in 0..4 {
+                    let was = c[i];
+                    c[i] = was | 3 << (2 * s);
+                    assert!(!codes_valid(isa, &c), "{} {len}: {i}.{s}", isa.name());
+                    assert!(rusty_ternary::i2s::check_codes(&c).is_err());
+                    c[i] = was;
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn the_census_counts_the_tier_that_ran() {
     census::enable(true);
@@ -643,4 +786,157 @@ fn an_unsupported_tier_cannot_be_named() {
     assert_eq!(Isa::named("neon"), None);
     #[cfg(not(target_arch = "x86_64"))]
     assert_eq!(Isa::named("avx2"), None);
+}
+
+#[test]
+fn row_codes_match_the_oracle() {
+    let mut rng = Rng(47);
+    for n in (0..=40).chain([255, 256, 2560]) {
+        for case in 0..4 {
+            // Weights as a head's: widened halves, the largest of which gives the scale.
+            let mut w: Vec<f32> = match case {
+                0 => (0..n)
+                    .map(|_| half::f16::from_f32(rng.f32(1.5)).to_f32())
+                    .collect(),
+                // Every half there is, subnormals and signed zeros too.
+                1 => rng
+                    .halves(n)
+                    .iter()
+                    .map(|&h| half::f16::from_bits(h).to_f32())
+                    .collect(),
+                // Ties of the rounding, and the ends.
+                2 => (0..n)
+                    .map(|i| ((i * 37) % 255) as f32 * 0.5 - 63.5)
+                    .collect(),
+                _ => (0..n).map(|_| rng.f32(3.0)).collect(),
+            };
+            if case == 2 && n > 0 {
+                w[n / 2] = -127.0;
+            }
+            let most = w.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let s = if most > 0.0 { most / 127.0 } else { 1.0 };
+            let mut want = (vec![9i8; n], [[0f64; 8]; 3]);
+            row_codes_scalar(&w, s, &mut want.0, &mut want.1);
+            for (&c, &v) in want.0.iter().zip(&w) {
+                assert_eq!(f32::from(c), (v / s).round_ties_even());
+            }
+            for isa in simd_tiers() {
+                let mut q = vec![9i8; n];
+                let sums = row_codes(isa, &w, s, &mut q);
+                assert_eq!(q, want.0, "{} {n} case {case}", isa.name());
+                assert_eq!(
+                    sums.map(|l| l.map(f64::to_bits)),
+                    want.1.map(|l| l.map(f64::to_bits)),
+                    "{} {n} case {case}",
+                    isa.name()
+                );
+            }
+        }
+    }
+}
+
+/// Each of the four lanes against `libm::exp`, on its own bits: a sum hides a lane that is wrong
+/// in its last ones. The lanes must refuse the four exactly when `libm` leaves its main path for
+/// one of them, so a kernel that refused everything would fail too. Returns whether the tier has
+/// such lanes; the others add up `libm::exp` itself.
+fn same_exps(isa: Isa, four: &[f32; 4], max: f64) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if matches!(isa.0, Tier::Avx2 | Tier::Avx2Vnni) {
+        let x = four.map(|v| f64::from(v) - max);
+        // `libm`'s own test, on the high word of the magnitude.
+        let main = x.iter().all(|x| {
+            let high = (x.abs().to_bits() >> 32) as u32;
+            *x < 0.0 && high > 0x3e30_0000 && high < 0x4086_232b
+        });
+        // SAFETY: tier detected (it includes FMA).
+        let got = unsafe { x86::libm_exp4(four, max) };
+        assert_eq!(got.is_some(), main, "{four:?} - {max:e}");
+        if let Some(got) = got {
+            let want = x.map(libm::exp);
+            assert_eq!(
+                got.map(f64::to_bits),
+                want.map(f64::to_bits),
+                "{four:?} - {max:e}: {got:?}, not {want:?}"
+            );
+        }
+        return true;
+    }
+    let _ = (isa, four, max);
+    false
+}
+
+/// `x`'s exponential in every lane, on its own bits and through the sum.
+fn same_exp_in_every_lane(x: f32) {
+    for isa in simd_tiers() {
+        for lane in 0..4 {
+            let mut l = [-1f32; 4];
+            l[lane] = x;
+            same_exps(isa, &l, 0.0);
+            let got = sum_exp(isa, &l, 0.0);
+            let want = sum_exp_scalar(0.0, &l, 0.0);
+            assert_eq!(got.to_bits(), want.to_bits(), "{} {x:e}", isa.name());
+        }
+    }
+}
+
+#[test]
+fn sum_exp_is_libms_to_the_bit() {
+    for b in (0..=720f32.to_bits()).step_by(4099) {
+        same_exp_in_every_lane(-f32::from_bits(b));
+    }
+    // Around each place where libm changes its way: 2^-28, ln2 / 2, 3 ln2 / 2, the underflow, and
+    // where k steps.
+    let ln2 = std::f32::consts::LN_2;
+    let steps = (1..1022).map(|k| (k as f32 + 0.5) * ln2);
+    for at in [2f32.powi(-28), 0.5 * ln2, 1.5 * ln2, 708.396_4, 745.133]
+        .into_iter()
+        .chain(steps)
+    {
+        for b in at.to_bits() - 8..=at.to_bits() + 8 {
+            same_exp_in_every_lane(-f32::from_bits(b));
+        }
+    }
+    // Logits: a difference has more bits than a float; every length, and the odd ones out.
+    let mut rng = Rng(53);
+    for n in 0..=67 {
+        for case in 0..6 {
+            let mut l: Vec<f32> = (0..n)
+                .map(|_| rng.f32([2.0, 30.0, 900.0][case % 3]))
+                .collect();
+            if case >= 3 && n > 0 {
+                l[rng.next() as usize % n] = f32::NEG_INFINITY;
+            }
+            let max = f64::from(l.iter().copied().fold(f32::NEG_INFINITY, f32::max));
+            let want = l
+                .iter()
+                .fold(0f64, |z, &v| z + libm::exp(f64::from(v) - max));
+            for isa in simd_tiers() {
+                for four in l.as_chunks::<4>().0 {
+                    same_exps(isa, four, max);
+                }
+                let got = sum_exp(isa, &l, max);
+                assert!(
+                    got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
+                    "{} {n} case {case}: {got:e}, not {want:e}",
+                    isa.name()
+                );
+            }
+            if n > 0 {
+                l[n / 2] = f32::NAN;
+                for isa in simd_tiers() {
+                    assert!(sum_exp(isa, &l, max).is_nan());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+#[ignore = "every f32 down to -720: minutes, and it needs AVX2"]
+fn sum_exp_is_libms_to_the_bit_everywhere() {
+    for b in (0..=720f32.to_bits()).step_by(4) {
+        let l = [0, 1, 2, 3].map(|i| -f32::from_bits(b + i));
+        assert!(same_exps(Isa::best(), &l, 0.0), "no AVX2: nothing tested");
+    }
 }

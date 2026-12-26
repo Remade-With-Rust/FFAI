@@ -153,7 +153,10 @@ impl Engine {
     ///
     /// # Errors
     /// When the prompt does not fit the context, or the callback throws.
-    #[expect(clippy::too_many_arguments, reason = "the sampling settings, flat for JavaScript")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the sampling settings, flat for JavaScript"
+    )]
     pub fn complete(
         &mut self,
         prompt: &str,
@@ -186,7 +189,12 @@ impl Engine {
             seed: seed.max(0.0) as u64,
         };
         let n_predict = n_predict.min(ctx - ids.len());
-        let shared = self.cached.iter().zip(&ids).take_while(|(a, b)| a == b).count();
+        let shared = self
+            .cached
+            .iter()
+            .zip(&ids)
+            .take_while(|(a, b)| a == b)
+            .count();
         let keep = shared.min(ids.len() - 1).min(self.s.pos());
         self.s.rewind(keep);
         self.cached.truncate(keep);
@@ -262,13 +270,19 @@ impl Engine {
         self.reset();
         let mut fnv = 0xcbf2_9ce4_8422_2325_u64;
         let t0 = now_ms();
-        let out = engine::generate(&mut self.s, &ids, new_tokens, HeadMode::Full, |_, logits, _| {
-            for l in logits.unwrap_or_default() {
-                for b in l.to_bits().to_le_bytes() {
-                    fnv = (fnv ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        let out = engine::generate(
+            &mut self.s,
+            &ids,
+            new_tokens,
+            HeadMode::Full,
+            |_, logits, _| {
+                for l in logits.unwrap_or_default() {
+                    for b in l.to_bits().to_le_bytes() {
+                        fnv = (fnv ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+                    }
                 }
-            }
-        })
+            },
+        )
         .map_err(js)?;
         let ms = now_ms() - t0;
         self.reset();

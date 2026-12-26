@@ -45,17 +45,13 @@ use std::sync::OnceLock;
 use rayon::prelude::*;
 
 use crate::model::Model;
-use crate::numerics::f16_table;
 use crate::simd::{self, Isa};
 
 /// Vocabulary rows a thread screens at a time.
 const CHUNK: usize = 256;
 
-/// Lanes of the quantiser's folds.
+/// Lanes of a chunk's maximum.
 const W: usize = 8;
-
-/// `1.5 * 2^23`: adding then subtracting it rounds an `f32` below `2^22` to an integer, ties even.
-const MAGIC: f32 = 12_582_912.0;
 
 /// `x` (non-negative) as the smallest `f32` not below it.
 fn round_up(x: f64) -> f32 {
@@ -127,7 +123,7 @@ impl HeadQ8 {
         let mut scale = vec![0f32; rows];
         let mut c = vec![0f32; rows];
         let mut sq = vec![0f32; rows];
-        let t16 = f16_table();
+        let isa = Isa::from_env();
         q.par_chunks_mut(CHUNK * cols)
             .zip(scale.par_chunks_mut(CHUNK))
             .zip(c.par_chunks_mut(CHUNK))
@@ -144,7 +140,7 @@ impl HeadQ8 {
                         .zip(nc.iter_mut())
                         .enumerate()
                     {
-                        (*s, *b, *n) = quantise_row(m.f16_row(m.head, cols, r0 + j), t16, w, qr);
+                        (*s, *b, *n) = quantise_row(isa, m.f16_row(m.head, cols, r0 + j), w, qr);
                     }
                     m.release_head_rows(r0..r0 + sc.len());
                 },
@@ -241,17 +237,20 @@ impl HeadQ8 {
         };
         let (scale, c, sq) = (floats(0), floats(1), floats(2));
         let codes = &b[at_codes..];
-        let t16 = f16_table();
+        let isa = Isa::from_env();
         let (mut w, mut qr) = (vec![0f32; cols], vec![0i8; cols]);
         for r in (0..rows).step_by(SAMPLE) {
-            let got = quantise_row(m.f16_row(m.head, cols, r), t16, &mut w, &mut qr);
+            let got = quantise_row(isa, m.f16_row(m.head, cols, r), &mut w, &mut qr);
+            // Every code, with no way out at the first difference: that makes it a vector loop,
+            // and in a file that is accepted there is none.
+            let differ = qr
+                .iter()
+                .zip(&codes[r * cols..(r + 1) * cols])
+                .fold(0u8, |d, (a, &b)| d | (a.cast_unsigned() ^ b));
             let same = got.0.to_bits() == scale[r].to_bits()
                 && got.1.to_bits() == c[r].to_bits()
                 && got.2.to_bits() == sq[r].to_bits()
-                && qr
-                    .iter()
-                    .zip(&codes[r * cols..(r + 1) * cols])
-                    .all(|(a, &b)| a.cast_unsigned() == b);
+                && differ == 0;
             if !same {
                 return Err(format!(
                     "head file row {r} differs from this model quantised by this build"
@@ -335,65 +334,29 @@ fn map_file(f: &std::fs::File) -> std::io::Result<memmap2::Mmap> {
 
 /// One row: `w` (scratch) its `f32` values, `qr` its codes. Returns its scale, its bound
 /// coefficient and `s ‖q‖₂`.
-fn quantise_row(bytes: &[u8], t16: &[f32], w: &mut [f32], qr: &mut [i8]) -> (f32, f32, f32) {
-    for (v, x) in w.iter_mut().zip(bytes.chunks_exact(2)) {
-        *v = t16[usize::from(u16::from_le_bytes([x[0], x[1]]))];
-    }
-    // Fixed-width lanes, so the folds vectorise on every target (a strict-order fold cannot). The
-    // norms' summation order is not part of the bound: its 1e-4 slack covers any.
-    let mut m8 = [0f32; W];
-    let mut bad = [0u32; W];
-    let (wc, wt) = w.as_chunks::<W>();
-    for c in wc {
-        for ((m, b), v) in m8.iter_mut().zip(&mut bad).zip(c) {
-            let a = v.abs();
-            *m = if a > *m { a } else { *m };
-            *b |= u32::from(!a.is_finite());
-        }
-    }
-    let mut amax = m8.iter().fold(0f32, |a, &v| a.max(v));
-    let mut finite = bad.iter().all(|&b| b == 0);
-    for v in wt {
-        amax = amax.max(v.abs());
-        finite &= v.is_finite();
-    }
-    if !finite {
-        // A non-finite weight: the row can never be ruled out.
+fn quantise_row(isa: Isa, bytes: &[u8], w: &mut [f32], qr: &mut [i8]) -> (f32, f32, f32) {
+    // A half's magnitude bits, read as an integer, order as its magnitude does, with infinity
+    // (0x7c00) above every finite one and NaN above that. So one integer maximum over the halves
+    // as they lie says both whether the row is finite and what its largest weight is.
+    let top = bytes.as_chunks::<2>().0.iter().fold(0i16, |m, &b| {
+        let a = i16::from_le_bytes(b) & 0x7fff;
+        if a > m { a } else { m }
+    });
+    if top >= 0x7c00 {
+        // A non-finite weight: the row can never be ruled out. Its codes are zeros, whatever row
+        // the scratch held last.
+        qr.fill(0);
         return (0.0, f32::INFINITY, f32::INFINITY);
     }
-    let sc = amax / 127.0;
+    let sc = half::f16::from_bits(top.cast_unsigned()).to_f32() / 127.0;
     if sc <= 0.0 {
         qr.fill(0);
         return (0.0, 0.0, 0.0);
     }
-    let (mut e8, mut w8, mut q8) = ([0f64; W], [0f64; W], [0f64; W]);
-    let mut lane = |q: &mut i8, v: f32, l: usize| {
-        // Round to nearest, ties to even, by the magic number (`round_ties_even` is a libm call
-        // on a target without SSE4.1); `|v / sc| <= 127.00001`.
-        // Its low mantissa byte is the code.
-        let m = v / sc + MAGIC;
-        *q = m.to_bits().to_le_bytes()[0].cast_signed();
-        let k = f64::from(m - MAGIC);
-        let v = f64::from(v);
-        let e = v - f64::from(sc) * k;
-        e8[l] += e * e;
-        w8[l] += v * v;
-        q8[l] += k * k;
-    };
-    let (qc, qt) = qr.as_chunks_mut::<W>();
-    for (q, c) in qc.iter_mut().zip(wc) {
-        for (l, (q, &v)) in q.iter_mut().zip(c).enumerate() {
-            lane(q, v, l);
-        }
-    }
-    for (l, (q, &v)) in qt.iter_mut().zip(wt).enumerate() {
-        lane(q, v, l);
-    }
-    let (e2, w2, q2) = (
-        e8.iter().sum::<f64>(),
-        w8.iter().sum::<f64>(),
-        q8.iter().sum::<f64>(),
-    );
+    simd::f16_bytes_to_f32(isa, bytes, w);
+    // `|v / sc| <= 127.00001`. The norms' summation order is not part of the bound: its 1e-4
+    // slack covers any.
+    let [e2, w2, q2] = simd::row_codes(isa, w, sc, qr).map(|lanes| lanes.iter().sum::<f64>());
     let sq = f64::from(sc) * q2.sqrt();
     (
         sc,
@@ -433,10 +396,43 @@ impl Scratch {
     }
 }
 
-/// Every row's interval around its exact logit: the upper bounds into `sc.hi`, and with
-/// `keep_lo` the lower bounds into `sc.dots`. Returns the largest lower bound, or `None` when `x`
-/// is all zero or not finite.
-fn intervals(isa: Isa, h8: &HeadQ8, x: &[f32], sc: &mut Scratch, keep_lo: bool) -> Option<f32> {
+/// A chunk's intervals: `dots` (the rows' products) become the lower bounds, `hi` takes the upper
+/// ones, for `(‖x‖₂, ‖e‖₂)`. Returns the largest lower bound; a NaN one is not a bound.
+///
+/// Two passes over slices that cannot overlap, and the second's maximum in fixed lanes, so both
+/// are vector loops on every target. A maximum carried through the first in row order is neither.
+fn bounds(
+    dots: &mut [f32],
+    hi: &mut [f32],
+    scale: &[f32],
+    c: &[f32],
+    sq: &[f32],
+    (xn, en): (f32, f32),
+) -> f32 {
+    let of_row = scale.iter().zip(c.iter().zip(sq));
+    for ((d, h), (&s, (&c, &sq))) in dots.iter_mut().zip(hi).zip(of_row) {
+        let av = *d * s;
+        let b = (c * xn + sq * en) * 1.0001 + 1e-6 * av.abs();
+        *h = av + b;
+        *d = av - b;
+    }
+    let mut most = [f32::NEG_INFINITY; W];
+    let (whole, rest) = dots.as_chunks::<W>();
+    for lo in whole {
+        for (m, &v) in most.iter_mut().zip(lo) {
+            // `f32::max` without its NaN handling, which no single instruction has: a comparison
+            // with a NaN is false, so it is passed over here too.
+            *m = if v > *m { v } else { *m };
+        }
+    }
+    most.iter()
+        .chain(rest)
+        .fold(f32::NEG_INFINITY, |m, &v| m.max(v))
+}
+
+/// Every row's interval around its exact logit: the upper bounds into `sc.hi`, the lower ones into
+/// `sc.dots`. Returns the largest lower bound, or `None` when `x` is all zero or not finite.
+fn intervals(isa: Isa, h8: &HeadQ8, x: &[f32], sc: &mut Scratch) -> Option<f32> {
     let cols = h8.cols;
     assert_eq!(x.len(), cols);
     let x2: f64 = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
@@ -454,8 +450,9 @@ fn intervals(isa: Isa, h8: &HeadQ8, x: &[f32], sc: &mut Scratch, keep_lo: bool) 
         .par_chunks_mut(CHUNK)
         .zip(sc.hi.par_chunks_mut(CHUNK))
         .zip(h8.q.as_slice().par_chunks(CHUNK * cols))
-        .enumerate()
-        .map(|(ci, ((dots, hi), q))| {
+        .zip(h8.scale.par_chunks(CHUNK))
+        .zip(h8.c.par_chunks(CHUNK).zip(h8.sq.par_chunks(CHUNK)))
+        .map(|((((dots, hi), q), scale), (c, sq))| {
             if let Some((t, _)) = int {
                 let mut d = [0i64; CHUNK];
                 let d = &mut d[..dots.len()];
@@ -474,19 +471,7 @@ fn intervals(isa: Isa, h8: &HeadQ8, x: &[f32], sc: &mut Scratch, keep_lo: bool) 
             } else {
                 simd::i8f_matvec(isa, q, x, dots);
             }
-            let base = ci * CHUNK;
-            let mut lo_max = f32::NEG_INFINITY;
-            for (j, (d, h)) in dots.iter_mut().zip(hi.iter_mut()).enumerate() {
-                let r = base + j;
-                let av = *d * h8.scale[r];
-                let b = (h8.c[r] * xn + h8.sq[r] * en) * 1.0001 + 1e-6 * av.abs();
-                *h = av + b;
-                lo_max = lo_max.max(av - b);
-                if keep_lo {
-                    *d = av - b;
-                }
-            }
-            lo_max
+            bounds(dots, hi, scale, c, sq, (xn, en))
         })
         .reduce(|| f32::NEG_INFINITY, f32::max);
 
@@ -504,7 +489,7 @@ pub fn argmax(
     sc: &mut Scratch,
 ) -> Option<(u32, usize)> {
     let cols = h8.cols;
-    let lo_max = intervals(isa, h8, x, sc, false)?;
+    let lo_max = intervals(isa, h8, x, sc)?;
     sc.survivors.clear();
     for (r, &h) in sc.hi.iter().enumerate() {
         // A NaN bound keeps its row.
@@ -546,7 +531,7 @@ pub fn top_k(
     if k == 0 || k >= rows {
         return None;
     }
-    intervals(isa, h8, x, sc, true)?;
+    intervals(isa, h8, x, sc)?;
     // The k-th largest lower bound (a heap pass for small k: no copy of the 128 K bounds).
     let kth = crate::engine::top_k_ids(&sc.dots, k)[k - 1];
     let t = sc.dots[kth as usize];
@@ -623,6 +608,160 @@ impl Lazy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A row quantises to the same codes and the same three numbers, bit for bit, whichever
+    /// twin widens its halves: ordinary rows, every tail length, zeros, subnormals, and rows
+    /// with an infinity or a NaN (signalling or not) anywhere.
+    #[test]
+    fn a_row_quantises_alike_at_every_tier() {
+        let mut rng = crate::tiny::Rng(11);
+        for cols in [1usize, 7, 8, 9, 31, 64, 100, 256] {
+            for odd in [
+                None,
+                Some(0x7c00u16),
+                Some(0xfc00),
+                Some(0x7e00),
+                Some(0x7c01),
+            ] {
+                let mut halves: Vec<u16> = (0..cols)
+                    .map(|i| match i % 11 {
+                        3 => 0x8000,
+                        5 => 0x0001,
+                        _ => half::f16::from_f32(rng.f32(1.5)).to_bits(),
+                    })
+                    .collect();
+                if let Some(h) = odd {
+                    halves[rng.next() as usize % cols] = h;
+                }
+                for h in [halves, vec![0; cols]] {
+                    let bytes: Vec<u8> = h.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    let run = |isa: Isa| {
+                        let (mut w, mut q) = (vec![0f32; cols], vec![9i8; cols]);
+                        let (s, c, n) = quantise_row(isa, &bytes, &mut w, &mut q);
+                        (q, [s, c, n].map(f32::to_bits))
+                    };
+                    let want = run(Isa::SCALAR);
+                    for isa in Isa::all() {
+                        assert_eq!(run(isa), want, "{} cols {cols} {odd:?}", isa.name());
+                    }
+                }
+            }
+        }
+    }
+
+    /// A chunk's intervals are those of the formula a row at a time, at every length and with the
+    /// largest at every place, a NaN passed over.
+    #[test]
+    fn a_chunks_bounds_are_its_rows_bounds() {
+        let noise = |i: usize, s: f32| ((i * 7919 + 13) % 1009) as f32 / 1009.0 * s;
+        let (xn, en) = (37.5f32, 0.25f32);
+        for n in 0..=40 {
+            let scale: Vec<f32> = (0..n).map(|i| 1e-3 + noise(i, 1e-2)).collect();
+            let c: Vec<f32> = (0..n).map(|i| noise(i + 3, 1e-3)).collect();
+            let sq: Vec<f32> = (0..n).map(|i| noise(i + 5, 0.1)).collect();
+            for top in 0..=n {
+                let mut dots: Vec<f32> = (0..n).map(|i| noise(i + 9, 2e3) - 1e3).collect();
+                if top < n {
+                    dots[top] = 9e6;
+                    dots[(top + 1) % n] = f32::NAN;
+                }
+                let (mut lo, mut want) = (Vec::new(), f32::NEG_INFINITY);
+                let mut up = Vec::new();
+                for r in 0..n {
+                    let av = dots[r] * scale[r];
+                    let b = (c[r] * xn + sq[r] * en) * 1.0001 + 1e-6 * av.abs();
+                    up.push((av + b).to_bits());
+                    lo.push((av - b).to_bits());
+                    want = want.max(av - b);
+                }
+                let mut hi = vec![0f32; n];
+                let got = bounds(&mut dots, &mut hi, &scale, &c, &sq, (xn, en));
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "{n} rows, the largest at {top}"
+                );
+                assert_eq!(hi.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), up);
+                assert_eq!(dots.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), lo);
+            }
+        }
+    }
+
+    /// The scale and the finiteness a row's integer maximum gives are those its floats give: for
+    /// every half as the largest of a row, of either sign, at the row's ends and inside it.
+    #[test]
+    fn the_largest_half_is_the_largest_weight() {
+        for h in 0..=u16::MAX {
+            let mut row = [0x0001u16, 0x8000, 0, 0x8001, 0, 0, 0, 0x0001, 0x8000];
+            row[usize::from(h) % 9] = h;
+            let bytes: Vec<u8> = row.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let floats = row.map(|x| half::f16::from_bits(x).to_f32());
+            let (mut w, mut q) = ([0f32; 9], [0i8; 9]);
+            let (s, c, _) = quantise_row(Isa::SCALAR, &bytes, &mut w, &mut q);
+            if floats.iter().all(|v| v.is_finite()) {
+                let most = floats.iter().fold(0f32, |m, v| m.max(v.abs()));
+                assert_eq!(s.to_bits(), (most / 127.0).to_bits(), "{h:#06x}");
+                assert!(c.is_finite());
+            } else {
+                assert!(s == 0.0 && c.is_infinite(), "{h:#06x}");
+            }
+        }
+    }
+
+    /// A model with an infinite weight in a sampled row opens the head file made from it: the row's
+    /// codes do not depend on the row quantised before it.
+    #[test]
+    fn a_head_file_with_a_row_that_is_not_finite_opens() {
+        let mut f = crate::tiny::model_file(3);
+        let (_, dims, _, head) = &mut f.tensors[0];
+        let at = (SAMPLE * dims[0] as usize + 5) * 2;
+        head[at..at + 2].copy_from_slice(&0x7c00u16.to_le_bytes());
+        let m = Model::from_bytes(f.bytes()).expect("the tiny model loads");
+        let built = HeadQ8::build(&m);
+        assert!(built.c[SAMPLE].is_infinite());
+        let name = format!("minerva-head-{}.mnvh", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        built.write(&m, &path).expect("write");
+        let opened = HeadQ8::open(&m, &path);
+        let same = opened.map(|o| o.q.as_slice() == built.q.as_slice());
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(same, Ok(true));
+    }
+
+    /// Every sampled row is checked, all of it: one bit flipped in its first, a middle or its last
+    /// code, or in one of its three numbers, and the file is refused for that row.
+    #[test]
+    fn a_head_file_with_one_changed_bit_in_a_sampled_row_is_refused() {
+        let m = crate::tiny::model(3);
+        let (rows, cols) = (m.cfg.vocab, m.cfg.embd);
+        let name = format!("minerva-head-bits-{}.mnvh", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        HeadQ8::build(&m).write(&m, &path).expect("write");
+        let good = std::fs::read(&path).expect("read");
+        let whole = HeadQ8::open(&m, &path).map(|_| ());
+        let at_codes = (HEADER + 12 * rows).next_multiple_of(PAGE);
+        let mut wrong = Vec::new();
+        for r in (0..rows).step_by(SAMPLE) {
+            let codes = [0, cols / 2, cols - 1].map(|c| at_codes + r * cols + c);
+            let floats = [0, 1, 2].map(|k| HEADER + 4 * (k * rows + r));
+            for at in codes.into_iter().chain(floats) {
+                for bit in [0x01, 0x80] {
+                    let mut bad = good.clone();
+                    bad[at] ^= bit;
+                    std::fs::write(&path, &bad).expect("write bad");
+                    let said = HeadQ8::open(&m, &path).map(|_| ());
+                    let want = format!("head file row {r} differs");
+                    if !matches!(&said, Err(e) if e.starts_with(&want)) {
+                        wrong.push((r, at, bit, said));
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(whole, Ok(()), "the file as written");
+        assert!(rows > 4 * SAMPLE, "a tiny head with few sampled rows");
+        assert!(wrong.is_empty(), "(row, byte, bit, answer): {wrong:?}");
+    }
 
     /// The real model, from `MINERVA_GGUF` (the ignored tests need it).
     fn ours() -> String {

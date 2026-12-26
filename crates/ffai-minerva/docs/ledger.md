@@ -1,7 +1,7 @@
 # Minerva ledger
 
 One line of evidence per brick. Commit hashes refer to the development history, which was
-squashed when Minerva was published; `rusty_ternary` revisions refer to its private repository.
+squashed when Minerva was published; `rusty_ternary` revisions are from before its 0.1.0 release.
 Machine: i7-14650HX (8P+8E, 24 threads, L3 30 MB), 2 x 16 GB DDR5-5600 (dual channel,
 89.6 GB/s theoretical), Windows 11, rustc 1.95.0.
 
@@ -1222,8 +1222,10 @@ The single zero, `i8f_matvec`, is the float screen (`MINERVA_SCREEN=f32`, not th
   The same bits: LoRA hashes unchanged (h2 + 8 `fae5e6bad613bf9c`; p256 + 8 `0588a63983818c75` on
   avx2vnni, scalar and step prefill). Floor still ~3 ms (86 MB at ~30 GB/s); the next lever is
   running the update inside decode's existing q|k|v and gate|up joins, beside the ternary GEMV.
-- **`log_norm`** (128 K `libm::exp` in `f64`, only with `--logprobs` / `n_probs`): no SIMD form
-  that keeps `libm`'s bits on every device; ~0.5 ms a step. **It ran twice a step**: the CLI and
+- **`log_norm`** (128 K `libm::exp` in `f64`, only with `--logprobs` / `n_probs`): ~0.5 ms a step
+  when this audit was made, which found no SIMD form that keeps `libm`'s bits. *Since amended:*
+  there is one. `libm`'s own operations in four AVX2 lanes keep them (`simd::sum_exp`, v10a in
+  `docs/plans/veins-minerva.md`); NEON and wasm still call `libm::exp`. **It ran twice a step**: the CLI and
   the server computed it, then `top_k_logprobs` computed it again. `top_k_logprobs_norm` takes
   it; the `--logprobs` file is byte-identical.
 - **Sampling weights** (`exp_canon` over the top-k candidates, k <= 40 by default) and the

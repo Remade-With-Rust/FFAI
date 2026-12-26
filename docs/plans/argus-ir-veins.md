@@ -459,8 +459,8 @@ scalar loop), `text.rs:1025-1030` (`rope` at seq 1 — an allocation per call
 for 576 floats), `rms_norm` (`xs.contiguous()?` + `w.contiguous()?` clones).
 
 **Mechanism.** Install a counting `GlobalAlloc` in the `prefill` instrument's
-decode region and print allocations per token beside Ir (the rusty_sloth
-method: 30 994 → 2 allocations per 32 tokens came from exactly this census).
+decode region and print allocations per token beside Ir (a
+known method: 30 994 → 2 allocations per 32 tokens came from exactly this census).
 Then: `argmax` on the storage via a `CustomOp1` (or `max_f32` + position —
 `>` keeps the first maximum, which is the tie rule the comment pins); embed
 the single id by a direct row copy; fold `rope` into vein 9's pass; drop the
