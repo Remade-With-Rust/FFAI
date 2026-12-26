@@ -321,15 +321,13 @@ fn lanes_i64(v: __m128i) -> i64 {
     l.into_iter().map(i64::from).sum()
 }
 
-/// int8 x int16 mat-vec: the weights sign-extended to `i16`, `pmaddwd` (pairs into i32). Whether
-/// the rows have a tail is asked once; a head's do not.
+/// int8 x int16 mat-vec: the weights sign-extended to `i16`, `pmaddwd` (pairs into i32).
 ///
 /// # Safety
 /// SSSE3; `q.len() == y.len() * a.len()`, `a.len() <= I16_MAX_COLS`, `|a| <= I16_ACT_MAX`.
 #[target_feature(enable = "ssse3")]
 pub(super) unsafe fn i8i16_matvec_ssse3(q: &[i8], a: &[i16], y: &mut [i64]) {
     let n = a.len();
-    let tail = !n.is_multiple_of(16);
     for (r, out) in y.iter_mut().enumerate() {
         let row = &q[r * n..(r + 1) * n];
         let mut acc = _mm_setzero_si128();
@@ -345,10 +343,7 @@ pub(super) unsafe fn i8i16_matvec_ssse3(q: &[i8], a: &[i16], y: &mut [i64]) {
                 acc = _mm_add_epi32(acc, _mm_add_epi32(d0, d1));
             }
         }
-        *out = lanes_i64(acc);
-        if tail {
-            *out += super::i8i16_tail(row, a, n / 16 * 16);
-        }
+        *out = lanes_i64(acc) + super::i8i16_tail(row, a, n / 16 * 16);
     }
 }
 
@@ -357,7 +352,6 @@ pub(super) unsafe fn i8i16_matvec_ssse3(q: &[i8], a: &[i16], y: &mut [i64]) {
 #[target_feature(enable = "avx2")]
 pub(super) unsafe fn i8i16_matvec_avx2(q: &[i8], a: &[i16], y: &mut [i64]) {
     let n = a.len();
-    let tail = !n.is_multiple_of(16);
     for (r, out) in y.iter_mut().enumerate() {
         let row = &q[r * n..(r + 1) * n];
         let mut acc = _mm256_setzero_si256();
@@ -369,11 +363,9 @@ pub(super) unsafe fn i8i16_matvec_avx2(q: &[i8], a: &[i16], y: &mut [i64]) {
                 acc = _mm256_add_epi32(acc, _mm256_madd_epi16(w, v));
             }
         }
-        *out =
-            lanes_i64(_mm256_castsi256_si128(acc)) + lanes_i64(_mm256_extracti128_si256::<1>(acc));
-        if tail {
-            *out += super::i8i16_tail(row, a, n / 16 * 16);
-        }
+        *out = lanes_i64(_mm256_castsi256_si128(acc))
+            + lanes_i64(_mm256_extracti128_si256::<1>(acc))
+            + super::i8i16_tail(row, a, n / 16 * 16);
     }
 }
 
@@ -384,7 +376,6 @@ pub(super) unsafe fn i8i16_matvec_avx2(q: &[i8], a: &[i16], y: &mut [i64]) {
 #[target_feature(enable = "avx2,avxvnni")]
 pub(super) unsafe fn i8i16_matvec_vnni(q: &[i8], a: &[i16], y: &mut [i64]) {
     let n = a.len();
-    let tail = !n.is_multiple_of(16);
     for (r, out) in y.iter_mut().enumerate() {
         let row = &q[r * n..(r + 1) * n];
         let mut acc = [_mm256_setzero_si256(); 4];
@@ -396,13 +387,10 @@ pub(super) unsafe fn i8i16_matvec_vnni(q: &[i8], a: &[i16], y: &mut [i64]) {
                 acc[i % 4] = _mm256_dpwssd_avx_epi32(acc[i % 4], w, v);
             }
         }
-        let mut sum = 0;
+        let mut sum = super::i8i16_tail(row, a, n / 16 * 16);
         for v in acc {
             sum += lanes_i64(_mm256_castsi256_si128(v));
             sum += lanes_i64(_mm256_extracti128_si256::<1>(v));
-        }
-        if tail {
-            sum += super::i8i16_tail(row, a, n / 16 * 16);
         }
         *out = sum;
     }
