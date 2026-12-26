@@ -7,6 +7,11 @@ rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Remade-With-Rust/FFai"
 authors = ["Remade With Rust"]
+readme = "README.md"
+keywords = ["bitnet", "llm", "ternary", "inference", "gguf"]
+categories = ["science", "wasm"]
+# The measuring instrument needs a model, and the ledger, tools and browser build live in the repository.
+exclude = ["docs/", "tools/", "web/", "examples/ir_minerva.rs"]
 # Not published yet: every dependency is on crates.io now, the release itself is still to be
 # decided. The bench binary lives here, not in ffai-cli.
 publish = false
