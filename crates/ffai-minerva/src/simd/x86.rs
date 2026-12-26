@@ -228,8 +228,7 @@ const GEMV_BATCH: usize = 8;
 /// The codes are split from their byte by one shift a block, not three: with `t = c >> 4`,
 /// `c & 3` and `t & 3` are two groups' codes, `c & 12` and `t & 12` the other two's times 4. Each
 /// kind has its own i16 lanes; the second's are exact multiples of 4, divided once a batch. Eight
-/// blocks a trip, so the widening and the loop's step are paid once for eight. Four rows' lanes
-/// are added up together, as a GEMM tile's are.
+/// blocks a trip, so the widening and the loop's step are paid once for eight.
 ///
 /// # Safety
 /// AVX2; `codes.len() == y.len() * a.len() / 4`, `a.len() % 128 == 0`, every code <= 2.
@@ -240,8 +239,7 @@ pub(super) unsafe fn gemv_avx2(codes: &[u8], a: &[i8], a_sum: i32, y: &mut [i32]
     let blocks = cols / 128;
     let (m1, m4) = (_mm256_set1_epi8(3), _mm256_set1_epi8(12));
     let ones = _mm256_set1_epi16(1);
-    // One row's eight i32 lanes.
-    let lanes = |r: usize| {
+    for (r, out) in y.iter_mut().enumerate() {
         // SAFETY: as `gemv_ssse3`: every read is inside row `r` and the activations (`sum!`
         // takes blocks below `blocks` only).
         unsafe {
@@ -288,26 +286,11 @@ pub(super) unsafe fn gemv_avx2(codes: &[u8], a: &[i8], a_sum: i32, y: &mut [i32]
                 }
                 acc = _mm256_add_epi32(acc, widen(s1, s4));
             }
-            acc
-        }
-    };
-    let a_sum = _mm_set1_epi32(a_sum);
-    let mut r = 0;
-    for out in y.chunks_mut(4) {
-        let mut acc = [_mm256_setzero_si256(); 4];
-        for acc in &mut acc[..out.len()] {
-            *acc = lanes(r);
-            r += 1;
-        }
-        let v = _mm_sub_epi32(_mm256_castsi256_si128(hsum_tile(acc)), a_sum);
-        if let Ok(out) = <&mut [i32; 4]>::try_from(&mut *out) {
-            // SAFETY: `out` is 16 writable bytes.
-            unsafe { _mm_storeu_si128(out.as_mut_ptr().cast(), v) };
-        } else {
-            let mut four = [0i32; 4];
-            // SAFETY: `four` is 16 writable bytes.
-            unsafe { _mm_storeu_si128(four.as_mut_ptr().cast(), v) };
-            out.copy_from_slice(&four[..out.len()]);
+            let h = _mm_add_epi32(
+                _mm256_castsi256_si128(acc),
+                _mm256_extracti128_si256::<1>(acc),
+            );
+            *out = hsum_epi32(h) - a_sum;
         }
     }
 }
