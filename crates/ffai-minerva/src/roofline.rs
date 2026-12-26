@@ -106,7 +106,10 @@ pub fn census(g: &Gguf<'_>) -> Result<ByteCensus, String> {
     for t in &g.tensors {
         // The types this report has a place for. The reader also knows the sizes of others.
         if !matches!(t.ty, TYPE_F32 | TYPE_F16 | TYPE_I2_S) {
-            return Err(format!("{}: type {} is not one of a ternary model's", t.name, t.ty));
+            return Err(format!(
+                "{}: type {} is not one of a ternary model's",
+                t.name, t.ty
+            ));
         }
         let len = t
             .byte_len()

@@ -79,6 +79,7 @@ fn ternary_gemv_matches_the_oracle() {
     let mut rng = Rng(1);
     for (rows, cols) in [
         (1usize, 128usize),
+        (2, 384),
         (3, 256),
         (17, 640),
         (9, 2560),

@@ -725,51 +725,45 @@ unsafe fn gemm_tile_avx2<const T: usize>(
     for r in 0..rows {
         // SAFETY: row `r` and its `T` outputs are inside what the caller vouches for.
         let (row, out) = unsafe { (codes.add(r * (cols / 4)), y.add(r * m)) };
-        // Block `$b`'s four products a token, onto that token's i16 lanes; with `first`, begun
-        // from the block's own first product instead of added to a zero.
-        macro_rules! block {
-            ($s:ident, $b:expr, $first:literal) => {
-                // SAFETY: block `$b` is inside the row and inside every token's activations.
+        let mut acc = [_mm256_setzero_si256(); T];
+        let mut b0 = 0;
+        while b0 < blocks {
+            // Up to I16_BLOCKS blocks summed in i16 before one widen.
+            let b1 = (b0 + I16_BLOCKS).min(blocks);
+            let mut s = [_mm256_setzero_si256(); T];
+            for b in b0..b1 {
+                // SAFETY: block `b` is inside the row and inside every token's activations.
                 unsafe {
-                    let c = _mm256_loadu_si256(row.add($b * 32).cast());
+                    let c = _mm256_loadu_si256(row.add(b * 32).cast());
                     let q0 = _mm256_and_si256(_mm256_srli_epi16::<6>(c), mask);
                     let q1 = _mm256_and_si256(_mm256_srli_epi16::<4>(c), mask);
                     let q2 = _mm256_and_si256(_mm256_srli_epi16::<2>(c), mask);
                     let q3 = _mm256_and_si256(c, mask);
-                    for (t, s) in $s.iter_mut().enumerate() {
-                        let ab = a.add(t * cols + $b * 128);
-                        let p = _mm256_maddubs_epi16(q0, _mm256_loadu_si256(ab.cast()));
-                        *s = if $first { p } else { _mm256_add_epi16(*s, p) };
-                        for (g, q) in [(1, q1), (2, q2), (3, q3)] {
-                            let v = _mm256_loadu_si256(ab.add(g * 32).cast());
-                            *s = _mm256_add_epi16(*s, _mm256_maddubs_epi16(q, v));
-                        }
+                    for (t, s) in s.iter_mut().enumerate() {
+                        let ab = a.add(t * cols + b * 128);
+                        *s = _mm256_add_epi16(
+                            *s,
+                            _mm256_maddubs_epi16(q0, _mm256_loadu_si256(ab.cast())),
+                        );
+                        *s = _mm256_add_epi16(
+                            *s,
+                            _mm256_maddubs_epi16(q1, _mm256_loadu_si256(ab.add(32).cast())),
+                        );
+                        *s = _mm256_add_epi16(
+                            *s,
+                            _mm256_maddubs_epi16(q2, _mm256_loadu_si256(ab.add(64).cast())),
+                        );
+                        *s = _mm256_add_epi16(
+                            *s,
+                            _mm256_maddubs_epi16(q3, _mm256_loadu_si256(ab.add(96).cast())),
+                        );
                     }
                 }
-            };
-        }
-        // Up to I16_BLOCKS blocks summed in i16, then widened.
-        macro_rules! batch {
-            ($b0:expr) => {{
-                let mut s = [_mm256_setzero_si256(); T];
-                block!(s, $b0, true);
-                for b in $b0 + 1..($b0 + I16_BLOCKS).min(blocks) {
-                    block!(s, b, false);
-                }
-                for s in &mut s {
-                    *s = _mm256_madd_epi16(*s, ones);
-                }
-                s
-            }};
-        }
-        // `cols` is at least one block, so the first batch is never empty.
-        let mut acc = batch!(0);
-        let mut b0 = I16_BLOCKS;
-        while b0 < blocks {
-            for (acc, s) in acc.iter_mut().zip(batch!(b0)) {
-                *acc = _mm256_add_epi32(*acc, s);
             }
-            b0 += I16_BLOCKS;
+            for (acc, s) in acc.iter_mut().zip(s) {
+                *acc = _mm256_add_epi32(*acc, _mm256_madd_epi16(s, ones));
+            }
+            b0 = b1;
         }
         // SAFETY: the caller's outputs hold `T` tokens a row.
         unsafe { store_tile::<T>(out, _mm256_sub_epi32(hsum_tile(acc), sums)) };
