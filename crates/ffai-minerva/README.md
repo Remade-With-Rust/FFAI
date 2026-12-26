@@ -81,6 +81,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## What 0.2.0 made faster
+
+| operation | one core | four virtual cores |
+|---|---:|---:|
+| reading a prompt, Intel | **−22 to −26 %** | −19 to −22 % |
+| reading a prompt, AMD | **−34 %** | −31 % |
+| writing text, Intel | **−21 %** | −7 to −8 % |
+| writing text, AMD | −3 % | −2 to −4 % |
+| chat with sampling, Intel | **−21 %** | −7 to −9 % |
+| chat with sampling, AMD | −3 to −4 % | −2 to −4 % |
+| log-probabilities, Intel | −16 to −17 % | −7 to −8 % |
+| log-probabilities, AMD | −1 % | −4 to −5 % |
+| loading a model | −30 to −31 % | −30 to −31 % |
+| preparing the output layer, once per model | −50 to −62 % | −57 to −66 % |
+| splitting a text into tokens | −59 to −61 % | not timed |
+| choosing the next token | −87 to −88 % | not timed |
+
+Measured on GitHub's runners in December 2026 with Microsoft's BitNet b1.58 2B-4T:
+the version that was in this repository before against 0.2.0, 100 pairs of runs
+each, taken in turn on the same machine. The machines were two Intel Xeon (6973P-C
+and 6975P-C) and two AMD EPYC 7763. ARM and the browser were not timed. The output
+is the same as before.
+
 ## How it is checked
 
 - **Against bitnet.cpp.** Minerva's tokens are fed through bitnet.cpp's own
