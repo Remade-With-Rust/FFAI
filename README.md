@@ -75,6 +75,10 @@ have not been repeated.
 | `ffai-diana` 0.11.3 | depth map | **−38 %** | −41 % |
 | `ffai-diana` 0.11.3 | detection | **−4 to −7 %** | −7 to −14 % |
 | `ffai-argus` 0.11.0 | short caption, picture to text | **−15 to −22 %** | −44 to −46 % |
+| `ffai-minerva` 0.2.0 | reading a prompt | **−22 to −34 %** | −19 to −31 % |
+| `ffai-minerva` 0.2.0 | writing text, Intel | **−21 %** | −7 to −8 % |
+| `ffai-minerva` 0.2.0 | writing text, AMD | −3 % | −2 to −4 % |
+| `ffai-minerva` 0.2.0 | loading a model | **−30 to −31 %** | −30 to −31 % |
 
 Earlier releases were counted rather than timed (callgrind instructions on one
 core, or bytes written):
