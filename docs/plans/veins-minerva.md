@@ -7,6 +7,57 @@ candidate, check its line in the baseline census; where the census disagrees, th
 
 Line numbers are those of the instrument's commit.
 
+<!-- results -->
+## Results
+
+Instructions counted with callgrind on one PC, one thread, each commit against the counted commit before it on
+the same machine. A win saves at least 0.1 % and 20,000 instructions on one public operation, makes no other more than 0.02 % worse and
+leaves the printed results as they were. A larger rise marked "noise" was counted repeatedly on both sides, and the 95 % interval of the
+difference reaches zero; other rises beside a win are explained in the notes. These are instruction counts, not times.
+
+| id | vein | commit | largest saving | largest loss | verdict |
+|---|---|---|---|---|---|
+| v13a | V13 | 9dd1aec a prefill's last block stops at its keys and values | `prefill` −229,279,766 (−3.17 %) | none above 0.02 % | win |
+| v14a | V14 | 03862cf the prompt GEMM's tail tokens share one tile | `prefill` −406,298,528 (−5.80 %) | none above 0.02 % | win |
+| v14b | V14 | 5bb4284 the AVX2 GEMV takes four blocks a trip | `decode` −13,444,800 (−0.73 %) | none above 0.02 % | win |
+| v11d | V11 | 7b96c60 the GEMV multiplies half the codes at 4 times their value | `decode` −219,606,720 (−12.09 %) | none above 0.02 % | win |
+| v06b | V06 | fba74df the top-k scan compares each value with the root's alone | `sample` −24,667,944 (−13.61 %) | none above 0.02 % | win |
+| v15a | V15 | b28e755 the top-k scan passes over 32 values at a time | `sample` −142,883,364 (−91.25 %) | none above 0.02 % | win |
+| v08c | V08 | 6eac283 the loader's check for code 3 runs in AVX2 | `load` −166,890,374 (−12.17 %) | none above 0.02 % | win |
+| v03a | V03 | 7ec5cb7 the merge table forms each merged pair in one buffer | `load` −130,164,002 (−10.80 %) | `tokenize` +898,095 (+0.89 %) | gain on one mode, loss on another |
+| v04a | V04 | 2b7c320 a token's chars become bytes through a flat table | `load` −127,696,365 (−11.88 %) | none above 0.02 % | win |
+| v04b | V04 | 6b835ff the search for special tokens reads bytes, not chars | `tokenize` −17,927,945 (−17.72 %) | none above 0.02 % | win |
+| v11a | V11 | b7960d3 the head's quantiser widens its halves with the f16 twin | `head` −2,453,024,136 (−26.82 %) | none above 0.02 % | win |
+| v07a | V07 | 28a1388 the prompt GEMM runs each token tile down all its rows | `prefill` −54,520,208 (−0.83 %) | none above 0.02 % | win |
+| v12a | V12 | b5d1c66 the GEMM tile's sums start from values, not from zeros | `tokenize` −38,060 (−0.05 %) | `prefill` +76,515,384 (+1.17 %) | no gain, some modes worse |
+| v09a | V09 | 5d8de86 a GEMM tile adds its eight totals up together | `prefill` −119,152,536 (−1.80 %) | `tokenize` +23,175 (+0.03 %), noise | win |
+| v05a | V05 | a4c510f the GEMM subtracts the activation sums as it stores | `prefill` −36,415,192 (−0.56 %) | none above 0.02 % | win |
+| v02b | V03 | 772e69d the words of a text share one pair of buffers | `tokenize` −7,151,232 (−8.58 %) | none above 0.02 % | win |
+| v02b-fix |  | f3cb7a0 v02b is V03's win: the ledger row, and what stays open | none | `tokenize` +115,232 (+0.15 %) | not a candidate |
+| v08a | V08 | d21fbe8 a prefill's sums become floats eight rows by eight tokens | `prefill` −301,454,509 (−4.66 %) | none above 0.02 % | win |
+| v13b | V09 | a3296c7 a row's scale comes from one integer maximum over its halves | `head` −347,317,248 (−5.19 %) | none above 0.02 % | win |
+| v09b | V09 | ac9fb2f the GEMV adds four rows' lanes up together | none | `decode` +1,332,480 (+0.08 %) | no gain, some modes worse |
+| v06a | V06 | 4db5643 the head screen's bounds walk slices, not indices | `decode` −6,547,726 (−0.41 %) | none above 0.02 % | win |
+| v09d | V09 | 998b661 the head screen's bounds are two vector loops | `chat` −13,699,300 (−0.86 %) | none above 0.02 % | win |
+| v12b | V12 | 7b89f78 the screen's product asks once whether its rows have a tail | `load` −1,535 (−0.00 %) | `decode` +10,793,544 (+0.68 %) | no gain, some modes worse |
+| v08d | V08 | 2b73a0d the head's quantiser codes eight weights a step | `head` −4,831,403,520 (−76.14 %) | none above 0.02 % | win |
+| v15d | V15 | d4fdacb a head file's sampled codes are compared without an early exit | `load` −28,965,824 (−3.50 %) | none above 0.02 % | win |
+| v10b | V10 | 5e730df the sampler's exponential rounds without a libm call | `sample` −46,176 (−0.34 %) | none above 0.02 % | win |
+| v10a | V10 | a19bec8 the logits' normaliser takes four libm exponentials a step | `logprobs` −23,373,686 (−1.69 %) | none above 0.02 % | win |
+| v02a | V02 | 8c5617a a streamed token of whole chars is copied once | `tokenize` −5,011,813 (−6.57 %) | none above 0.02 % | win |
+| v02d | V02 | 91de806 the splitter reads the text where it lies | `tokenize` −3,491,635 (−4.90 %) | none above 0.02 % | win |
+| v04c | V04 | eee28cf a char's class is asked once, and by comparison for ASCII | none | `tokenize` +1,053,312 (+1.56 %) | no gain, some modes worse |
+| v07d | V07 | e36328f the encoder's rare arms leave its hot paths' frames | `tokenize` −568,975 (−0.83 %) | none above 0.02 % | win |
+| v05b | V05 | aa055d1 a merge looks up two pairs, not the whole word's | `tokenize` −10,319,832 (−15.13 %) | none above 0.02 % | win |
+| v15c | V15 | 24c645f the tokenizer's tables hash with a multiply a word | `tokenize` −23,027,003 (−39.77 %) | none above 0.02 % | win |
+| tip-r2 |  | d4076dd the second round of the instruction campaign, queued | `tokenize` −78,416 (−0.22 %) | none above 0.02 % | not a candidate |
+| v10a-fix |  | a68b375 v10a each lane of the four exponentials is compared with libm | none | none above 0.02 % | not a candidate |
+
+Counted as one idea: v09a and v09b.
+
+With at most two wins a vein, 24 count towards 30.
+<!-- /results -->
+
 ## The instrument
 
 `crates/ffai-minerva/examples/ir_minerva.rs`, on the real 2B ternary model. Expected sizes:
@@ -218,29 +269,29 @@ attention weights.
 
 The thin veins are V01 (one candidate, possibly nothing), V10 (one solid candidate) and V13 (two).
 
-## Batch 1, built (status: queued, not counted)
+## Batch 1, as built (counted since: see Results)
 
-One commit each, in this order; every commit's count is read against the one before it. **No
-number below has been measured.** The verdict column is filled when the counts are back.
+One commit each, in this order; every commit's count is read against the one before it. The
+remarks were written before the counts came back; the verdicts are those of the Results section.
 
 | id | vein | what changed | verdict |
 |---|---|---|---|
-| v13a | V13 | the last block of a prefill, or of a step that needs no logits, stops at its keys and values | queued |
-| v14a | V14 | the GEMM's leftover tokens run as one tile of exactly that many (x86 tiers) | queued |
-| v14b | V14 | the AVX2 GEMV takes several blocks a trip with one widening for all | queued |
-| v11d | V11 | the AVX2 GEMV multiplies half the codes at 4 times their value: one shift a block for three; the VNNI one shifts nothing | queued |
-| v06b | V06 | the top-k scan compares each value with the heap root's value alone | queued |
-| v15a | V15 | the top-k scan asks 32 values at once whether any could enter | queued |
-| v08c | V08 | the loader's search for code 3 has an AVX2 twin | queued |
-| v03a | V03 | the merge table forms each merged pair in one reused buffer | queued |
-| v04a | V04 | chars of the byte alphabet map back through a flat table, not a hash map | queued |
-| v04b | V04 | the search for special tokens scans bytes against a 256-entry table (v12c folded in) | queued |
-| v11a | V11 | the head's quantiser widens its halves with the shared f16 twin | queued |
-| v07a | V07 | GEMM tiles outside, rows inside (AVX2 and AVX-VNNI) | queued |
-| v12a | V12 | the AVX2 tile's sums start from the first product and the first batch, not from zeros | queued |
-| v09a | V09 | a tile's eight totals are added up together and stored once | queued |
-| v05a | V05 | the tile subtracts the activation sums as it stores; the second pass is gone | queued |
-| v02b | V03 | the words of a text share one pair of encoding buffers | queued |
+| v13a | V13 | the last block of a prefill, or of a step that needs no logits, stops at its keys and values | win |
+| v14a | V14 | the GEMM's leftover tokens run as one tile of exactly that many (x86 tiers) | win |
+| v14b | V14 | the AVX2 GEMV takes several blocks a trip with one widening for all | win |
+| v11d | V11 | the AVX2 GEMV multiplies half the codes at 4 times their value: one shift a block for three; the VNNI one shifts nothing | win |
+| v06b | V06 | the top-k scan compares each value with the heap root's value alone | win |
+| v15a | V15 | the top-k scan asks 32 values at once whether any could enter | win |
+| v08c | V08 | the loader's search for code 3 has an AVX2 twin | win |
+| v03a | V03 | the merge table forms each merged pair in one reused buffer | not credited: tokenize +0.89 % |
+| v04a | V04 | chars of the byte alphabet map back through a flat table, not a hash map | win |
+| v04b | V04 | the search for special tokens scans bytes against a 256-entry table (v12c folded in) | win |
+| v11a | V11 | the head's quantiser widens its halves with the shared f16 twin | win |
+| v07a | V07 | GEMM tiles outside, rows inside (AVX2 and AVX-VNNI) | win |
+| v12a | V12 | the AVX2 tile's sums start from the first product and the first batch, not from zeros | no gain |
+| v09a | V09 | a tile's eight totals are added up together and stored once | win |
+| v05a | V05 | the tile subtracts the activation sums as it stores; the second pass is gone | win |
+| v02b | V03 | the words of a text share one pair of encoding buffers | win |
 
 Notes for reading the counts:
 
@@ -268,31 +319,31 @@ Fixed on the way, after the wins:
   before it. Streamed text now equals the text decoded whole. Only replies with invalid UTF-8 move.
 - The SIMD module notes denied a fused multiply-add that three kernels use, exactly.
 
-## Round 2: queued, not counted
+## Round 2, as built (counted since: see Results)
 
-One commit each, on top of batch 1, in this order. **No number here has been measured**: neither
-the base nor batch 1 had been counted when these were built, so the sites were chosen from the map
+One commit each, on top of batch 1, in this order. Neither the base nor
+batch 1 had been counted when these were built, so the sites were chosen from the map
 above, by arithmetic, and no candidate was dropped on a census. The third column is what each vein
-now holds; the verdicts are filled in when the counts are back.
+now holds; the verdicts are those of the Results section.
 
 | id | vein | what changed | verdict |
 |---|---|---|---|
-| v08a | V08 | a prefill's sums become floats eight rows by eight tokens (AVX2) | queued |
-| v13b | V09 | a head row's scale and finiteness come from one integer maximum over its halves | queued |
-| v09b | V09 | the AVX2 GEMV adds four rows' lanes up together | queued |
-| v06a | V06 | the screen's bounds walk slices beside the products: no index, no bounds check | queued |
-| v09d | V09 | those bounds are two vector loops, the maximum in eight lanes | queued |
-| v12b | V12 | the int8 x int16 product asks once, not once a row, whether there is a tail | queued |
-| v08d | V08 | the head's quantiser codes eight weights a step (AVX2 + FMA) | queued |
-| v15d | V15 | a head file's sampled codes are compared without an early exit | queued |
-| v10b | V10 | the sampler's exponential rounds by a constant, not by a libm call | queued |
-| v10a | V10 | `log_norm` and `top_k` take four of libm's exponentials at a time (AVX2 + FMA) | queued |
-| v02a | V02 | a streamed token of whole chars is checked and copied once | queued |
-| v02d | V02 | the splitter reads the text where it lies (v03b in the map) | queued |
-| v04c | V04 | a char's class is asked once, by comparison for ASCII | queued |
-| v07d | V07 | the encoder's two rare arms are out of line | queued |
-| v05b | V05 | a merge looks up the two pairs beside it, not every pair of the word | queued |
-| v15c | V15 | the tokenizer's tables hash with a multiply a word | queued |
+| v08a | V08 | a prefill's sums become floats eight rows by eight tokens (AVX2) | win |
+| v13b | V09 | a head row's scale and finiteness come from one integer maximum over its halves | win |
+| v09b | V09 | the AVX2 GEMV adds four rows' lanes up together | no gain |
+| v06a | V06 | the screen's bounds walk slices beside the products: no index, no bounds check | win |
+| v09d | V09 | those bounds are two vector loops, the maximum in eight lanes | win |
+| v12b | V12 | the int8 x int16 product asks once, not once a row, whether there is a tail | no gain |
+| v08d | V08 | the head's quantiser codes eight weights a step (AVX2 + FMA) | win |
+| v15d | V15 | a head file's sampled codes are compared without an early exit | win |
+| v10b | V10 | the sampler's exponential rounds by a constant, not by a libm call | win |
+| v10a | V10 | `log_norm` and `top_k` take four of libm's exponentials at a time (AVX2 + FMA) | win |
+| v02a | V02 | a streamed token of whole chars is checked and copied once | win |
+| v02d | V02 | the splitter reads the text where it lies (v03b in the map) | win |
+| v04c | V04 | a char's class is asked once, by comparison for ASCII | no gain |
+| v07d | V07 | the encoder's two rare arms are out of line | win |
+| v05b | V05 | a merge looks up the two pairs beside it, not every pair of the word | win |
+| v15c | V15 | the tokenizer's tables hash with a multiply a word | win |
 
 What each vein holds:
 
@@ -377,5 +428,4 @@ hash, not this one with a secret start.
 
 Lints: `clippy-r2` checks the default lints only. This crate is its own workspace, sets no lint
 policy in its manifest and is in no clippy job of CI, so a green run says nothing about `pedantic` or
-`nursery`. Both groups are now queued, as warnings, at the campaign's base (`pedantic-base`) and at
-the tip (`pedantic-r3`); only what is new between the two is this campaign's.
+`nursery`. Both groups were run as warnings at the campaign's base (123 warnings) and at the tip (126).
