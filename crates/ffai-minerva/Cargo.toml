@@ -1,7 +1,7 @@
 [package]
 name = "ffai-minerva"
 description = "Minerva — FFai's CPU/WASM inference engine for ternary (BitNet b1.58) language models, pure Rust"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -12,9 +12,6 @@ keywords = ["bitnet", "llm", "ternary", "inference", "gguf"]
 categories = ["science", "wasm"]
 # The measuring instrument needs a model, and the ledger, tools and browser build live in the repository.
 exclude = ["docs/", "tools/", "web/", "examples/ir_minerva.rs"]
-# Not published yet: every dependency is on crates.io now, the release itself is still to be
-# decided. The bench binary lives here, not in ffai-cli.
-publish = false
 
 # Its own workspace, excluded from the root one (see the root Cargo.toml).
 [workspace]

@@ -5,9 +5,8 @@ members = ["crates/*"]
 # Inside the workspace it would be built for the host by `cargo build
 # --workspace` and fail; excluded, `dx` owns it entirely.
 #
-# Minerva (the BitNet b1.58 engine) is its own workspace with its own lockfile
-# and is not published yet. It was kept apart while its format crate,
-# `rusty_ternary`, was not public; that crate is on crates.io now.
+# Minerva (the BitNet b1.58 engine) is its own workspace with its own lockfile,
+# so release-plz does not see it: publish it from its own folder.
 exclude = ["demo-ui", "crates/ffai-minerva"]
 
 [workspace.package]

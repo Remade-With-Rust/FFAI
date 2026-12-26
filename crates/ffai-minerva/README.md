@@ -27,18 +27,17 @@ part of **[Remade With Rust](https://github.com/Remade-With-Rust)** by
 ## Use it
 
 ```sh
-git clone https://github.com/Remade-With-Rust/FFAI && cd FFAI/crates/ffai-minerva
-cargo build --release
+cargo install ffai-minerva      # the programs `minerva` and `minerva-server`
 
-target/release/minerva chat --gguf model-i2_s.gguf
-target/release/minerva-server -m model-i2_s.gguf --port 8080
-target/release/minerva generate --gguf model-i2_s.gguf --ids prompt.ids --new 128
+minerva chat --gguf model-i2_s.gguf
+minerva-server -m model-i2_s.gguf --port 8080
+minerva generate --gguf model-i2_s.gguf --ids prompt.ids --new 128
 ```
 
 `minerva prepare-head` writes a small file beside the model once, so later starts
 skip building it.
 
-From Rust ([`examples/quickstart.rs`](https://github.com/Remade-With-Rust/FFAI/blob/master/crates/ffai-minerva/examples/quickstart.rs)):
+From Rust, after `cargo add ffai-minerva` ([`examples/quickstart.rs`](https://github.com/Remade-With-Rust/FFAI/blob/master/crates/ffai-minerva/examples/quickstart.rs)):
 
 ```rust,no_run
 use ffai_minerva::engine::Session;
@@ -81,10 +80,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
-
-## What the latest version made faster
-
-@@TIMINGS@@
 
 ## How it is checked
 
