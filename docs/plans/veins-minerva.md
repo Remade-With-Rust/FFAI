@@ -56,6 +56,23 @@ difference reaches zero; other rises beside a win are explained in the notes. Th
 Counted as one idea: v09a and v09b.
 
 With at most two wins a vein, 24 count towards 30.
+
+### After the campaign: four changes taken out
+
+v12a, v12b, v09b and v04c counted worse, so their code is no longer in the crate; a test size that came with
+v12a stays. The whole crate was then counted again on one GitHub runner, one thread, AVX2 tier: the version
+before the campaign, the campaign's tip, and the tip without the four. All three print the same results.
+
+| mode | before the campaign | with the four | without them | against before | what taking them out saved |
+|---|---|---|---|---|---|
+| `prefill` | 7,231,179,344 | 6,210,373,409 | 6,074,856,273 | −15.99 % | −2.18 % |
+| `decode` | 1,827,942,971 | 1,589,533,005 | 1,577,113,713 | −13.72 % | −0.78 % |
+| `chat` | 1,846,216,297 | 1,592,784,248 | 1,580,364,956 | −14.40 % | −0.78 % |
+| `logprobs` | 1,568,702,993 | 1,362,167,561 | 1,361,334,521 | −13.22 % | −0.06 % |
+| `load` | 1,380,120,205 | 598,845,668 | 598,845,665 | −56.61 % | 0 |
+| `head` | 9,145,207,685 | 1,511,538,935 | 1,511,538,935 | −83.47 % | 0 |
+| `tokenize` (median of 10) | 102,325,938 | 36,729,681 | 35,870,865 | −64.94 % | −2.34 % |
+| `sample` | 181,278,946 | 13,478,180 | 13,478,180 | −92.56 % | 0 |
 <!-- /results -->
 
 ## The instrument
