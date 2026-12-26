@@ -1,7 +1,7 @@
 # Minerva ledger
 
 One line of evidence per brick. Commit hashes refer to the development history, which was
-squashed when Minerva was published; `rusty_ternary` revisions refer to its private repository.
+squashed when Minerva was published; `rusty_ternary` revisions are from before its 0.1.0 release.
 Machine: i7-14650HX (8P+8E, 24 threads, L3 30 MB), 2 x 16 GB DDR5-5600 (dual channel,
 89.6 GB/s theoretical), Windows 11, rustc 1.95.0.
 

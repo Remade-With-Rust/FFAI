@@ -267,9 +267,10 @@ minerva generate --gguf model-i2_s.gguf --ids prompt.ids --new 64 --lora adapter
 minerva score --gguf model-i2_s.gguf --ids prompt.ids --target answer.ids
 ```
 
-Minerva builds on its own, outside the workspace, and is not on crates.io yet:
-its format crate, `rusty_ternary`, is not public. Every measurement, including
-the refuted ideas, is in [its ledger](crates/ffai-minerva/docs/ledger.md).
+Minerva builds on its own, outside the workspace, and is not on crates.io yet.
+Its format crate is [`rusty_ternary`](https://crates.io/crates/rusty_ternary).
+Every measurement, including the refuted ideas, is in
+[its ledger](crates/ffai-minerva/docs/ledger.md).
 
 ## The analyzer: `ffai bench`
 

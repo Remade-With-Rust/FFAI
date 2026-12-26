@@ -104,6 +104,10 @@ pub fn census(g: &Gguf<'_>) -> Result<ByteCensus, String> {
     let has_output = g.tensor("output.weight").is_some();
     c.tied = !has_output;
     for t in &g.tensors {
+        // The types this report has a place for. The reader also knows the sizes of others.
+        if !matches!(t.ty, TYPE_F32 | TYPE_F16 | TYPE_I2_S) {
+            return Err(format!("{}: type {} is not one of a ternary model's", t.name, t.ty));
+        }
         let len = t
             .byte_len()
             .ok_or_else(|| format!("{}: type {} has no size rule", t.name, t.ty))?
@@ -280,6 +284,21 @@ mod tests {
         let v: Vec<u64> = (1..=21).collect();
         assert_eq!(sum(&v), 231);
         assert_eq!(sum(&[]), 0);
+    }
+
+    /// A type whose size the reader knows but this report has no place for is refused, not counted
+    /// at another type's size.
+    #[test]
+    fn census_refuses_a_type_a_ternary_model_does_not_hold() {
+        use rusty_ternary::gguf::TYPE_BF16;
+        let mut file = crate::tiny::model_file(5);
+        let good = file.bytes();
+        assert!(census(&Gguf::parse(&good).unwrap()).is_ok());
+        let embd = file.tensors.iter_mut().find(|t| t.0 == "token_embd.weight");
+        embd.unwrap().2 = TYPE_BF16;
+        let bad = file.bytes();
+        let e = census(&Gguf::parse(&bad).unwrap()).unwrap_err();
+        assert!(e.contains("token_embd.weight"), "{e}");
     }
 
     #[test]
