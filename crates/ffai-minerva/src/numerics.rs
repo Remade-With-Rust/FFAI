@@ -385,6 +385,10 @@ mod tests {
     /// [`exp_canon`] as it is defined, with the rounding by name.
     fn exp_by_round_ties_even(x: f32) -> f32 {
         use exp_consts::{C1, C2, HI, LO, LOG2E, P};
+        #[expect(
+            clippy::manual_clamp,
+            reason = "a NaN must become LO; `clamp` keeps it"
+        )]
         let x = x.max(LO).min(HI);
         let n = (x * LOG2E).round_ties_even();
         let r = (x - n * C1) - n * C2;
