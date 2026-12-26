@@ -584,40 +584,24 @@ impl StreamDecoder {
     }
 }
 
-/// What the splitter asks of a char.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Class {
-    /// `\p{L}`
-    Letter,
-    /// `\p{N}`
-    Number,
-    /// `\s`
-    Space,
-    Other,
+fn is_letter(c: char) -> bool {
+    matches!(
+        get_general_category(c),
+        GeneralCategory::UppercaseLetter
+            | GeneralCategory::LowercaseLetter
+            | GeneralCategory::TitlecaseLetter
+            | GeneralCategory::ModifierLetter
+            | GeneralCategory::OtherLetter
+    )
 }
 
-/// ASCII by comparisons, the rest by the Unicode tables.
-fn class(c: char) -> Class {
-    if c.is_ascii() {
-        return match c {
-            'a'..='z' | 'A'..='Z' => Class::Letter,
-            '0'..='9' => Class::Number,
-            '\t'..='\r' | ' ' => Class::Space,
-            _ => Class::Other,
-        };
-    }
-    match get_general_category(c) {
-        GeneralCategory::UppercaseLetter
-        | GeneralCategory::LowercaseLetter
-        | GeneralCategory::TitlecaseLetter
-        | GeneralCategory::ModifierLetter
-        | GeneralCategory::OtherLetter => Class::Letter,
+fn is_number(c: char) -> bool {
+    matches!(
+        get_general_category(c),
         GeneralCategory::DecimalNumber
-        | GeneralCategory::LetterNumber
-        | GeneralCategory::OtherNumber => Class::Number,
-        _ if c.is_whitespace() => Class::Space,
-        _ => Class::Other,
-    }
+            | GeneralCategory::LetterNumber
+            | GeneralCategory::OtherNumber
+    )
 }
 
 fn is_newline(c: char) -> bool {
@@ -668,24 +652,19 @@ fn first_word(text: &str, c: char) -> usize {
             return 2;
         }
     }
-    let (kind, next) = (class(c), next.map(class));
-    let letter = |x: char| class(x) == Class::Letter;
     // [^\r\n\p{L}\p{N}]?\p{L}+
-    let lead = kind != Class::Number && !is_newline(c);
-    if kind == Class::Letter || (lead && next == Some(Class::Letter)) {
-        return one + run(after, letter);
+    let lead = !is_newline(c) && !is_letter(c) && !is_number(c);
+    if is_letter(c) || (lead && next.is_some_and(is_letter)) {
+        return one + run(after, is_letter);
     }
     // \p{N}{1,3}
-    if kind == Class::Number {
-        let more = after
-            .chars()
-            .take(2)
-            .take_while(|&x| class(x) == Class::Number);
+    if is_number(c) {
+        let more = after.chars().take(2).take_while(|&x| is_number(x));
         return one + more.map(char::len_utf8).sum::<usize>();
     }
     // ` ?[^\s\p{L}\p{N}]+[\r\n]*`
-    let other = |x: char| class(x) == Class::Other;
-    if kind == Class::Other || (c == ' ' && next == Some(Class::Other)) {
+    let other = |x: char| !x.is_whitespace() && !is_letter(x) && !is_number(x);
+    if other(c) || (c == ' ' && next.is_some_and(other)) {
         let end = one + run(after, other);
         return end + run(&text[end..], is_newline);
     }
@@ -718,39 +697,6 @@ mod tests {
         assert_eq!(split_llama3("ok!!! ?"), vec!["ok", "!!!", " ?"]);
         assert_eq!(split_llama3("a\n  b"), vec!["a", "\n", " ", " b"]);
         assert_eq!(split_llama3(""), Vec::<&str>::new());
-    }
-
-    fn is_letter(c: char) -> bool {
-        matches!(
-            get_general_category(c),
-            GeneralCategory::UppercaseLetter
-                | GeneralCategory::LowercaseLetter
-                | GeneralCategory::TitlecaseLetter
-                | GeneralCategory::ModifierLetter
-                | GeneralCategory::OtherLetter
-        )
-    }
-
-    fn is_number(c: char) -> bool {
-        matches!(
-            get_general_category(c),
-            GeneralCategory::DecimalNumber
-                | GeneralCategory::LetterNumber
-                | GeneralCategory::OtherNumber
-        )
-    }
-
-    #[test]
-    fn every_chars_class_is_the_unicode_tables() {
-        for c in '\0'..=char::MAX {
-            let want = match (is_letter(c), is_number(c), c.is_whitespace()) {
-                (true, ..) => Class::Letter,
-                (_, true, _) => Class::Number,
-                (.., true) => Class::Space,
-                _ => Class::Other,
-            };
-            assert_eq!(class(c), want, "{c:?}");
-        }
     }
 
     /// The splitter as first gated on the reference data, over the text's chars by index.
