@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.8](https://github.com/Remade-With-Rust/FFAI/compare/ffai-cli-v0.11.7...ffai-cli-v0.11.8) - 2026-12-29
+
+### Other
+
+- update Cargo.lock dependencies
+
 ## [0.11.7](https://github.com/Remade-With-Rust/FFAI/compare/ffai-cli-v0.11.6...ffai-cli-v0.11.7) - 2026-12-26
 
 ### Other
